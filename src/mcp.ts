@@ -271,7 +271,9 @@ export function createRecalloomServer(env:Env,scopes:string[],actor='oauth-clien
     },async (raw:any)=>{
       try {
         if(!scopes.includes('notes:read')||(write&&!scopes.includes('notes:write')))
-          throw new StorageError('INSUFFICIENT_SCOPE','This operation requires notes:'+ (write?'write':'read'));
+          throw new StorageError('INSUFFICIENT_SCOPE',write
+            ? 'This operation requires notes:read and notes:write. Reconnect Recalloom and approve write access on the OAuth consent page.'
+            : 'This operation requires notes:read');
         const data=schema.parse(raw);
         const value=await action(data);
         if(write)onWrite?.();

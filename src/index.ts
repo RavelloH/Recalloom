@@ -57,11 +57,12 @@ async function authorize(request:Request,env:Env):Promise<Response>{
       const parsed=await oauth.parseAuthRequest(request);
       const details=await oauth.describeConsent(parsed);
       const consent=await oauth.beginConsent(parsed);
-      const scope=details.scope.length?details.scope:SCOPES;
+      // Offer read/write by default even when discovery led the client to request read only.
+      // The owner can deselect write on the consent page; existing grants are unaffected.
       const callbackOrigin = new URL(parsed.redirectUri).origin;
       const res = page(
         'Recalloom OAuth',
-        consentForm(request, details.clientName, details.redirectHost, consent.handle, scope, '', details.clientDomain, details.redirectIsLoopback),
+        consentForm(request, details.clientName, details.redirectHost, consent.handle, SCOPES, '', details.clientDomain, details.redirectIsLoopback),
         200,
         callbackOrigin
       );
@@ -89,16 +90,19 @@ async function authorize(request:Request,env:Env):Promise<Response>{
       await env.OAUTH_KV.put(attemptsKey,String(attempts+1),{expirationTtl:AUTH_FAILURE_TTL});
       const parsed = await oauth.parseAuthRequest(request);
       const details = await oauth.describeConsent(parsed);
-      const scopes = details.scope.length ? details.scope : SCOPES;
+      // Preserve the owner's selection on a failed password attempt.
       return page(
         '授权密钥不正确',
-        consentForm(request, details.clientName, details.redirectHost, handle, scopes, '授权密钥不正确，请重试或取消。', details.clientDomain, details.redirectIsLoopback),
+        consentForm(request, details.clientName, details.redirectHost, handle, form.getAll('scope'), '授权密钥不正确，请重试或取消。', details.clientDomain, details.redirectIsLoopback),
         401,
         new URL(parsed.redirectUri).origin
       );
     }
     const details=await oauth.describeConsent(await oauth.parseAuthRequest(request));
-    const approved=await oauth.approveConsent(request,handle,{scope:form.getAll('scope').map(String)});
+    const selectedScopes=form.getAll('scope');
+    if(!selectedScopes.includes('notes:read')||selectedScopes.some(scope=>!SCOPES.includes(scope)))
+      return page('授权失败','<h1>授权权限无效</h1><p>请从客户端重新开始连接。</p>',400);
+    const approved=await oauth.approveConsent(request,handle,{scope:selectedScopes});
     const actorId=crypto.randomUUID();
     await env.DB.prepare('INSERT INTO oauth_actor_names(actor_id,client_name,created_at) VALUES(?,?,?)')
       .bind(actorId,details.clientName.trim().slice(0,200)||'Unnamed Agent',new Date().toISOString()).run();

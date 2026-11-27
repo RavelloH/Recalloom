@@ -31,7 +31,9 @@ test('OAuth consent form explicitly preserves original authorization query on PO
   assert.match(html,/<form method="post" action="\/authorize\?response_type=code&#38;client_id=test-client&#38;scope=notes%3Aread%20notes%3Awrite">/);
   assert.match(html,/name="handle" value="test-handle"/);
   assert.match(html,/name="scope" value="notes:read"/);
-  assert.match(html,/name="scope" value="notes:write"/);
+  assert.match(html,/type="checkbox" name="scope" value="notes:write" checked/);
+  assert.match(html,/type="hidden" name="scope" value="notes:read"/);
+  assert.match(html,/type="checkbox" checked disabled/);
 });
 
 test('OAuth consent sanitizes client-supplied display fields on retry', () => {
@@ -41,6 +43,8 @@ test('OAuth consent sanitizes client-supplied display fields on retry', () => {
   assert.match(html,/&#60;script&#62;/);
   assert.match(html,/Bad &#60;secret&#62;/);
   assert.match(html,/role="alert"/);
+  assert.match(html,/type="checkbox" name="scope" value="notes:write">/);
+  assert.doesNotMatch(html,/value="notes:write" checked/);
 });
 
 test('OAuth page escapes untrusted title', async () => {

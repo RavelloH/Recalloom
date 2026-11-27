@@ -43,12 +43,14 @@ async function main(){
   const url=new URL('/authorize',base);
   for(const [k,v] of Object.entries({
     client_id:clientId,redirect_uri:callback,response_type:'code',
-    scope:'notes:read notes:write',resource:base+'/mcp',
+    // Discovery-driven clients may request read only. The owner can grant write in the UI.
+    scope:'notes:read',resource:base+'/mcp',
     code_challenge:challenge,code_challenge_method:'S256',state:'recalloom-oauth-e2e'
   }))url.searchParams.set(k,v);
   const path=url.pathname+url.search;
   const consent=await request(path);
   status(consent,200,'show consent');
+  assert.match(consent.body,/type="checkbox" name="scope" value="notes:write" checked/,'read-only request offers write by default');
   const handle=/<input type="hidden" name="handle" value="([^"]+)"/.exec(consent.body)?.[1];
   assert.ok(handle,'consent transaction handle present');
   const cookie=(consent.headers.get('set-cookie')??'').split(';')[0];
@@ -56,6 +58,8 @@ async function main(){
   const bad=await formPost(path,{handle,secret:'bad e2e password',decision:'approve','scope':'notes:read'},headers);
   status(bad,401,'bad secret rejected');
   assert.match(bad.body,/授权密钥不正确/);
+  assert.match(bad.body,/value="notes:write">/,'retry preserves unchecked write');
+  assert.doesNotMatch(bad.body,/value="notes:write" checked/);
   const allowed=await formPost(path,new URLSearchParams([['handle',handle],['secret',secret],['decision','approve'],['scope','notes:read'],['scope','notes:write']]),headers);
   status(allowed,302,'complete authorization');
   const redirect=new URL(allowed.headers.get('location')??'');
@@ -70,6 +74,7 @@ async function main(){
   status(token,200,'exchange PKCE authorization code');
   assert.ok(token.data.access_token);
   assert.ok(token.data.refresh_token);
+  assert.deepEqual(new Set(token.data.scope.split(' ')),new Set(['notes:read','notes:write']),'consent grants both despite read-only request');
   const mcp=await request('/mcp',{
     method:'POST',
     headers:{'authorization':'Bearer '+token.data.access_token,'content-type':'application/json',accept:'application/json, text/event-stream','mcp-protocol-version':'2025-06-18'},
@@ -80,6 +85,7 @@ async function main(){
   const refresh=await formPost('/oauth/token',{grant_type:'refresh_token',client_id:clientId,refresh_token:token.data.refresh_token,resource:base+'/mcp'});
   status(refresh,200,'refresh OAuth token');
   assert.ok(refresh.data.access_token);
+  assert.deepEqual(new Set(refresh.data.scope.split(' ')),new Set(['notes:read','notes:write']),'refresh retains write');
   // Replay may revoke the related grant as a theft-detection measure; check it last.
   const replay=await formPost('/oauth/token',{grant_type:'authorization_code',client_id:clientId,redirect_uri:callback,code,code_verifier:verifier,resource:base+'/mcp'});
   assert.equal(replay.status,400,'authorization code cannot be reused');
@@ -95,12 +101,13 @@ async function main(){
   const readUrl=new URL('/authorize',base);
   for(const [key,value] of Object.entries({
     client_id:readClient.data.client_id,redirect_uri:callback,response_type:'code',
-    scope:'notes:read',resource:base+'/mcp',
+    scope:'notes:read notes:write',resource:base+'/mcp',
     code_challenge:challenge,code_challenge_method:'S256',state:'read-only-e2e'
   }))readUrl.searchParams.set(key,value);
   const readPath=readUrl.pathname+readUrl.search;
   const readConsent=await request(readPath);
   status(readConsent,200,'read-only consent');
+  assert.match(readConsent.body,/value="notes:write" checked/);
   const readHandle=/<input type="hidden" name="handle" value="([^"]+)"/.exec(readConsent.body)?.[1];
   assert.ok(readHandle);
   const readApproval=await formPost(readPath,{
@@ -114,6 +121,10 @@ async function main(){
     redirect_uri:callback,code:readCode,code_verifier:verifier,resource:base+'/mcp'
   });
   status(readToken,200,'exchange read-only token');
+  assert.equal(readToken.data.scope,'notes:read','owner can narrow a read/write request');
+  const readRefresh=await formPost('/oauth/token',{grant_type:'refresh_token',client_id:readClient.data.client_id,refresh_token:readToken.data.refresh_token,resource:base+'/mcp'});
+  status(readRefresh,200,'refresh read-only token');
+  assert.equal(readRefresh.data.scope,'notes:read','refresh must not upgrade permission');
   const readMcpHeaders={
     authorization:'Bearer '+readToken.data.access_token,
     'content-type':'application/json',
