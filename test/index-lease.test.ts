@@ -344,3 +344,38 @@ test('queue send failure and expired wake recover without losing durable jobs',a
  await consumeIndexWake(f.env,messages[1]!);
  assert.equal(f.sql.prepare('SELECT state FROM index_jobs WHERE record_id=?').get(record.id)!.state,'done');
 });
+
+test('garbage collection retains async deletions and never deletes published IDs',async()=>{
+ const f=fixture();
+ const record=await createRecord(f.env,{name:'gc.md',content:'body'});
+ await processIndexJobs(f.env,1);
+ const live=[...f.vectors.keys()][0]!;
+ f.vectors.set('obsolete',{id:'obsolete',values:Array(512).fill(.1)});
+ f.sql.prepare('INSERT INTO index_vector_garbage(id,chunk_ids,not_before) VALUES(?,?,?)')
+   .run('test-gc',JSON.stringify([live,'obsolete']),'2000-01-01');
+ const del=f.env.VECTORIZE.deleteByIds;
+ f.env.VECTORIZE.deleteByIds=async ids=>{assert.deepEqual(ids,['obsolete']);return {mutationId:'pending',ids,count:ids.length};};
+ await cleanupIndexVectors(f.env);
+ assert.ok(f.vectors.has(live));
+ assert.ok(f.sql.prepare("SELECT id FROM index_vector_garbage WHERE id='test-gc'").get());
+ f.env.VECTORIZE.deleteByIds=del;
+ f.sql.prepare("UPDATE index_vector_garbage SET not_before='2000-01-01'").run();
+ await cleanupIndexVectors(f.env);
+ assert.ok(f.vectors.has(live));
+ assert.equal(f.vectors.has('obsolete'),false);
+ assert.equal(f.sql.prepare("SELECT id FROM index_vector_garbage WHERE id='test-gc'").get(),undefined);
+});
+test('queue schedules a short delayed retry without polling idle work',async()=>{
+ const f=fixture();
+ await createRecord(f.env,{name:'retry.md',content:'body'});
+ f.sql.prepare("UPDATE index_jobs SET state='retry',next_retry_at=?").run(new Date(Date.now()+10000).toISOString());
+ const messages:Array<{message:IndexWakeMessage;delay?:number}>=[];
+ f.env.INDEX_QUEUE={send:async(message:IndexWakeMessage,options?:{delaySeconds?:number})=>{
+   messages.push({message,delay:options?.delaySeconds});
+ }} as unknown as Env['INDEX_QUEUE'];
+ await scheduleIndexWork(f.env);
+ assert.equal(messages.length,1);
+ assert.ok(messages[0]!.delay!>=9&&messages[0]!.delay!<=10);
+ await scheduleIndexWork(f.env);
+ assert.equal(messages.length,1);
+});

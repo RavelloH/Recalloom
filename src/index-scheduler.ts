@@ -6,11 +6,15 @@ const iso=()=>new Date().toISOString();
 const WAKE_LEASE_MS=120_000;
 const CONSUMER_SLICE_MS=30_000;
 
-async function hasDueWork(env:Env){
- const row=await env.DB.prepare(`SELECT 1 AS due FROM index_jobs
-   WHERE state='pending' OR (state='retry' AND next_retry_at<=?)
-     OR (state='running' AND lease_expires_at<?) LIMIT 1`).bind(iso(),iso()).first<{due:number}>();
- return Boolean(row);
+async function nextWakeDelay(env:Env){
+ const now=iso();
+ const row=await env.DB.prepare(`SELECT MIN(CASE WHEN state='pending' THEN ?
+    WHEN state='retry' THEN next_retry_at ELSE lease_expires_at END) AS due FROM index_jobs
+    WHERE state IN ('pending','retry','running')`).bind(now).first<{due:string|null}>();
+ if(!row?.due)return null;
+ const delay=Math.max(0,Math.ceil((Date.parse(row.due)-Date.now())/1000));
+ // Long retry/lease recovery is still handled by Cron; no idle polling.
+ return Number.isFinite(delay)&&delay<=60?delay:null;
 }
 async function releaseWake(env:Env,token:string){
  await env.DB.prepare("UPDATE index_wake SET state='idle',token=NULL,expires_at=NULL WHERE id=1 AND token=?").bind(token).run();
@@ -22,14 +26,15 @@ async function releaseWake(env:Env,token:string){
 export async function scheduleIndexWork(env:Env){
  if(env.INDEX_BACKGROUND_ENABLED==='false')return;
  if(!env.INDEX_QUEUE){await drainIndexJobs(env);return;}
- if(!await hasDueWork(env))return;
+ const delay=await nextWakeDelay(env);
+ if(delay===null)return;
  const token=crypto.randomUUID(),now=iso();
  const claimed=await env.DB.prepare(`UPDATE index_wake SET token=?,state='queued',expires_at=?
    WHERE id=1 AND (state='idle' OR expires_at<=?)`)
-  .bind(token,new Date(Date.now()+WAKE_LEASE_MS).toISOString(),now).run();
+  .bind(token,new Date(Date.now()+WAKE_LEASE_MS+delay*1000).toISOString(),now).run();
  if(!claimed.meta.changes)return;
  try{
-  await env.INDEX_QUEUE.send({token});
+  await env.INDEX_QUEUE.send({token},delay?{delaySeconds:delay}:undefined);
  }catch(error){
   await releaseWake(env,token);
   console.warn('Index queue unavailable; using bounded local drain',String(error).slice(0,200));

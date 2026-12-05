@@ -51,9 +51,26 @@ export async function cleanupIndexVectors(env: Env) {
   ).bind(iso()).all<{ id: string; chunk_ids: string }>()).results;
   for (const row of rows) try {
     const ids = JSON.parse(row.chunk_ids) as string[];
-    for (let i = 0; i < ids.length; i += 100)
-      await env.VECTORIZE.deleteByIds(ids.slice(i, i + 100));
-    await env.DB.prepare('DELETE FROM index_vector_garbage WHERE id=?').bind(row.id).run();
+    if(!Array.isArray(ids)||ids.some(id=>typeof id!=='string'))throw Error('Invalid index garbage manifest');
+    // Protect published IDs even if a legacy or interrupted writer left a bad
+    // garbage manifest. Generation-local IDs are never recycled.
+    const live=(await env.DB.prepare(
+      'SELECT chunk_id FROM search_chunks WHERE chunk_id IN (SELECT value FROM json_each(?))'
+    ).bind(JSON.stringify(ids)).all<{chunk_id:string}>()).results;
+    const liveIds=new Set(live.map(x=>x.chunk_id));
+    const obsolete=ids.filter(id=>!liveIds.has(id));
+    let pending=false;
+    for (let i = 0; i < obsolete.length; i += 100){
+      const batch=obsolete.slice(i,i+100);
+      await env.VECTORIZE.deleteByIds(batch);
+      if((await env.VECTORIZE.getByIds(batch)).length)pending=true;
+    }
+    // Delete is asynchronous. Keep the durable responsibility until the IDs
+    // are actually absent; late submissions are protected by the plan grace.
+    if(pending){
+      await env.DB.prepare('UPDATE index_vector_garbage SET chunk_ids=?,not_before=?,last_error=NULL WHERE id=?')
+        .bind(JSON.stringify(obsolete),new Date(Date.now()+60_000).toISOString(),row.id).run();
+    }else await env.DB.prepare('DELETE FROM index_vector_garbage WHERE id=?').bind(row.id).run();
   } catch (error) {
     await env.DB.prepare('UPDATE index_vector_garbage SET last_error=? WHERE id=?')
       .bind(String(error).slice(0, 800), row.id).run();
@@ -75,7 +92,7 @@ export async function processIndexJobs(
   const jobs = (await env.DB.prepare(
     `SELECT id,record_id,revision,generation,attempts,stage,indexed_revision,vector_generation
      FROM index_jobs WHERE (state='pending' OR (state='retry' AND next_retry_at<=?))
-     AND (? IS NULL OR record_id=?) ORDER BY updated_at,created_at LIMIT ?`
+     AND (? IS NULL OR record_id=?) ORDER BY COALESCE(started_at,updated_at,created_at),created_at LIMIT ?`
   ).bind(timestamp, recordId ?? null, recordId ?? null,
     Math.max(1, Math.min(10, limit))).all<Job>()).results;
   const results: Array<{ id: string; chunks?: number; skipped?: string; error?: string }> = [];
@@ -232,6 +249,7 @@ export async function processIndexJobs(
           madeProgress=true;
           batchCount++;
         }
+        if(batchCount>=MAX_EMBEDDING_BATCHES&&total>96)throw new IndexYield('Embedding materialized; continuation required');
         vectors=hashes.map(hash=>byHash.get(hash)!);
         let uploadPlan=await env.DB.prepare(
           'SELECT plan_id,prefix,total,uploaded,verified FROM index_upload_checkpoints WHERE record_id=? AND generation=?'
@@ -272,6 +290,11 @@ export async function processIndexJobs(
           };
           for(let i=activePlan.uploaded;i<ids.length;i+=VECTOR_BATCH_SIZE){
             nextBatch();
+            await tagBatch(env,[
+              tagGuard(env,guardCondition,guardArgs(record.name)),
+              env.DB.prepare('UPDATE index_vector_garbage SET not_before=? WHERE id=?')
+                .bind(new Date(Date.now()+3_600_000).toISOString(),activePlan.plan_id)
+            ]);
             await withinBudget(()=>env.VECTORIZE.upsert(ids.slice(i,i+VECTOR_BATCH_SIZE).map((id,j)=>({
               id,values:vectors[i+j]!,
               metadata:{record_id:record.id,revision:record.revision,chunk_index:i+j}
@@ -360,7 +383,7 @@ export async function processIndexJobs(
          next_retry_at=CASE WHEN generation<>? OR (?=0 AND attempts>=5) THEN NULL ELSE ? END,
          last_error=?,lease_token=NULL,lease_expires_at=NULL WHERE id=? AND lease_token=?`
       ).bind(job.generation, Number(madeProgress), job.generation, Number(madeProgress), job.generation, job.generation, Number(madeProgress),
-        new Date(Date.now() + Math.min(3600, 30 * 2 ** job.attempts) * 1000).toISOString(),
+        new Date(Date.now() + (error instanceof StorageError&&error.code==='INDEX_VECTORS_PENDING' ? 10 : Math.min(3600, 30 * 2 ** (madeProgress?0:job.attempts))) * 1000).toISOString(),
         superseded ? null : message.slice(0, 800), job.id, token).run();
       await logRun(env, token, job, superseded ? 'superseded' : 'failed',
         total, Date.now() - start, superseded ? null : message.slice(0, 800));
