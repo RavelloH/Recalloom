@@ -58,7 +58,7 @@ async function main(){
  const restored=await api('/api/memory/snapshot/import',{method:'POST',body:{bundle:backup.data,dryRun:false}});
  expect(restored,200,'import (no-op apart from skipped)');
  expect(await api('/api/memory/entries/'+pref.data.items[0].id),404,'still forgotten after restore');
- const tampered=structuredClone(backup.data);tampered.data.entries[0].content='forged';
+ const tampered=structuredClone(backup.data);tampered.data.revisions[0].content='forged';
  expect(await api('/api/memory/snapshot/import',{method:'POST',body:{bundle:tampered}}),400,'tampered snapshot rejected');
  console.log('PASS Memory Web API E2E: session/CSRF, create, identity normalization, supersede, force filter, history, snapshot export, forget, import preview without resurrection, tamper detection');
 }

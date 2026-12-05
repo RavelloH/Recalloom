@@ -61,33 +61,19 @@ CREATE TABLE memory_events (
   actor_id TEXT NOT NULL, reason TEXT NOT NULL CHECK(length(reason)<=500), recorded_at TEXT NOT NULL
 );
 CREATE INDEX memory_events_entry ON memory_events(scope_id,entry_id,seq);
-CREATE TABLE memory_contents (
-  scope_id TEXT NOT NULL, entry_id TEXT NOT NULL,
-  content TEXT NOT NULL CHECK(length(content)>0 AND length(CAST(content AS BLOB))<=16384),
-  content_sha256 TEXT NOT NULL CHECK(length(content_sha256)=64),
-  body_revision INTEGER NOT NULL CHECK(body_revision>=1),
-  PRIMARY KEY(scope_id,entry_id),
-  FOREIGN KEY(scope_id,entry_id) REFERENCES memory_entries(scope_id,id) ON DELETE CASCADE
-);
-CREATE TABLE memory_histories (
-  scope_id TEXT NOT NULL, entry_id TEXT NOT NULL, metadata TEXT NOT NULL,
-  PRIMARY KEY(scope_id,entry_id),
-  FOREIGN KEY(scope_id,entry_id) REFERENCES memory_entries(scope_id,id) ON DELETE CASCADE
-);
-CREATE TABLE memory_body_revisions (
-  scope_id TEXT NOT NULL, entry_id TEXT NOT NULL, body_revision INTEGER NOT NULL CHECK(body_revision>=1),
-  content_sha256 TEXT NOT NULL CHECK(length(content_sha256)=64),
-  recorded_at TEXT NOT NULL,
-  PRIMARY KEY(scope_id,entry_id,body_revision),
-  FOREIGN KEY(scope_id,entry_id) REFERENCES memory_entries(scope_id,id) ON DELETE CASCADE
-);
+-- One immutable row per semantic revision, holding that revision's full body.
+-- Memory bodies are short and rarely rewritten, so no text-version deltas are kept:
+-- recall reads only the current revision; history and point-in-time reads are direct.
 CREATE TABLE memory_revisions (
   scope_id TEXT NOT NULL, entry_id TEXT NOT NULL, semantic_revision INTEGER NOT NULL CHECK(semantic_revision>=1),
-  body_revision INTEGER NOT NULL, change_kind TEXT NOT NULL CHECK(change_kind IN ('create','correct','supersede','refine','invalidate')),
+  body_revision INTEGER NOT NULL CHECK(body_revision>=1),
+  content TEXT NOT NULL CHECK(length(content)>0 AND length(CAST(content AS BLOB))<=16384),
+  content_sha256 TEXT NOT NULL CHECK(length(content_sha256)=64),
+  change_kind TEXT NOT NULL CHECK(change_kind IN ('create','correct','supersede','refine','invalidate')),
   snapshot_json TEXT NOT NULL CHECK(json_valid(snapshot_json)), actor_id TEXT NOT NULL,
   reason TEXT NOT NULL, mutation_id TEXT NOT NULL, recorded_at TEXT NOT NULL,
   PRIMARY KEY(scope_id,entry_id,semantic_revision),
-  FOREIGN KEY(scope_id,entry_id,body_revision) REFERENCES memory_body_revisions(scope_id,entry_id,body_revision) ON DELETE CASCADE
+  FOREIGN KEY(scope_id,entry_id) REFERENCES memory_entries(scope_id,id) ON DELETE CASCADE
 );
 CREATE TABLE memory_assertions (
   scope_id TEXT NOT NULL, entry_id TEXT NOT NULL, semantic_revision INTEGER NOT NULL,

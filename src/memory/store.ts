@@ -1,6 +1,6 @@
 import {z} from 'zod';
 import type {Env} from '../types.js';
-import {initialVersion,nextVersion,historicalVersion,sha256} from '../version.js';
+import {sha256} from '../version.js';
 import {memoryIdSchema,memoryPlanSchema,effectiveNormativeForce,type MemoryOperation,type MemoryPlan,type NormativeForce} from './model.js';
 import {instantSchema,intervalSchema,unknownInterval,type Interval} from './time.js';
 import {MemoryError,now,q,guard,requireScope,scopeGuard,type MemoryAccess} from './access.js';
@@ -10,15 +10,15 @@ type Row={
  id:string;type:string;title:string;subject_id:string|null;attribute_key:string|null;qualifier_key:string|null;
  identity_key:string|null;cardinality:string;status:string;freshness:string;core_policy:string;normative_force:NormativeForce;
  body_revision:number;semantic_revision:number;state_revision:number;
- content:string;content_sha256:string;metadata:string;time_json:string;
+ content:string;content_sha256:string;time_json:string;
 };
 type SourceRow={id:string;actor_id:string;source_kind:string;basis:string;content_sha256:string;observed_at:string|null;recorded_at:string};
 type ReceiptItem={id:string;op:MemoryOperation['op'];stateRevision:number;semanticRevision:number;bodyRevision:number;changed:boolean};
 type Receipt={mutationId:string;items:ReceiptItem[]};
-const SELECT_ENTRY=`SELECT e.*,c.content,c.content_sha256,h.metadata,a.time_json
+// The current body is the body of the current semantic revision.
+const SELECT_ENTRY=`SELECT e.*,r.content,r.content_sha256,a.time_json
  FROM memory_entries e
- JOIN memory_contents c ON c.scope_id=e.scope_id AND c.entry_id=e.id AND c.body_revision=e.body_revision
- JOIN memory_histories h ON h.scope_id=e.scope_id AND h.entry_id=e.id
+ JOIN memory_revisions r ON r.scope_id=e.scope_id AND r.entry_id=e.id AND r.semantic_revision=e.semantic_revision
  JOIN memory_assertions a ON a.scope_id=e.scope_id AND a.entry_id=e.id AND a.semantic_revision=e.semantic_revision`;
 function assertCurrent(row:Row|undefined,op:Exclude<MemoryOperation,{op:'create'}>):Row{
  if(!row||row.status==='withdrawn')throw new MemoryError('MEMORY_NOT_FOUND');
@@ -102,9 +102,9 @@ async function receipt(env:Env,a:MemoryAccess,plan:MemoryPlan,digest:string):Pro
  if(r.actor_id!==a.actorId||r.payload_hash!==digest)throw new MemoryError('IDEMPOTENCY_CONFLICT');
  return JSON.parse(r.receipt_json) as Receipt;
 }
-const revision=(env:Env,a:MemoryAccess,id:string,sem:number,body:number,kind:string,snapshot:unknown,reason:string,mutation:string,ts:string)=>
- q(env,`INSERT INTO memory_revisions(scope_id,entry_id,semantic_revision,body_revision,change_kind,snapshot_json,actor_id,reason,mutation_id,recorded_at)
- VALUES(?,?,?,?,?,?,?,?,?,?)`,a.scopeId,id,sem,body,kind,JSON.stringify(snapshot),a.actorId,reason,mutation,ts);
+const revision=(env:Env,a:MemoryAccess,id:string,sem:number,body:number,content:string,hash:string,kind:string,snapshot:unknown,reason:string,mutation:string,ts:string)=>
+ q(env,`INSERT INTO memory_revisions(scope_id,entry_id,semantic_revision,body_revision,content,content_sha256,change_kind,snapshot_json,actor_id,reason,mutation_id,recorded_at)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,a.scopeId,id,sem,body,content,hash,kind,JSON.stringify(snapshot),a.actorId,reason,mutation,ts);
 
 /** Atomic domain mutation. No index, HTTP, or LLM side effects are invoked here.
  * Model input must be bound to a verified candidate/source range by the caller
@@ -146,15 +146,12 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown)
    const identity=op.cardinality==='single'&&subjectId&&attributeKey?
     await sha256(JSON.stringify([subjectId,attributeKey,qualifierKey])):null;
    const force=effectiveNormativeForce(op.type,op.normativeForce,op.title,op.content);
-   const body=initialVersion(op.content),hash=await sha256(op.content);
+   const hash=await sha256(op.content);
    const snapshot={type:op.type,title:op.title,subjectId,attributeKey,qualifierKey,cardinality:op.cardinality,normativeForce:force,status,time};
    statements.push(...historyGuard(env,a.scopeId,identity,time),
     q(env,`INSERT INTO memory_entries(scope_id,id,type,title,subject_id,attribute_key,qualifier_key,identity_key,cardinality,normative_force,status,freshness,body_revision,semantic_revision,state_revision,created_at,updated_at,last_verified_at)
      VALUES(?,?,?,?,?,?,?,?,?,?,?,'verified',1,1,1,?,?,?)`,a.scopeId,id,op.type,op.title,subjectId,attributeKey,qualifierKey,identity,op.cardinality,force,status,ts,ts,verifiedAt),
-    q(env,'INSERT INTO memory_contents(scope_id,entry_id,content,content_sha256,body_revision) VALUES(?,?,?,?,1)',a.scopeId,id,body.content,hash),
-    q(env,'INSERT INTO memory_histories(scope_id,entry_id,metadata) VALUES(?,?,?)',a.scopeId,id,body.metadata),
-    q(env,'INSERT INTO memory_body_revisions(scope_id,entry_id,body_revision,content_sha256,recorded_at) VALUES(?,?,1,?,?)',a.scopeId,id,hash,ts),
-    revision(env,a,id,1,1,'create',snapshot,'',plan.mutationId,ts),
+    revision(env,a,id,1,1,op.content,hash,'create',snapshot,'',plan.mutationId,ts),
     assertion(env,a.scopeId,id,1,op.historical?'valid_history':'current',time),
     evidence(env,a,id,1,op.sourceIds,ts));
    items.push({id,op:op.op,stateRevision:1,semanticRevision:1,bodyRevision:1,changed:true});
@@ -201,12 +198,7 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown)
     nextInterval=oldInterval;newDisposition='retired_unknown';status='retired';
     break;
   }
-  if(contentChanged){
-   const hash=await sha256(nextContent),version=nextVersion({content:row.content,metadata:row.metadata},nextContent,bodyRev);
-   statements.push(q(env,'UPDATE memory_contents SET content=?,content_sha256=?,body_revision=? WHERE scope_id=? AND entry_id=?',nextContent,hash,bodyRev,a.scopeId,id),
-    q(env,'UPDATE memory_histories SET metadata=? WHERE scope_id=? AND entry_id=?',version.metadata,a.scopeId,id),
-    q(env,'INSERT INTO memory_body_revisions(scope_id,entry_id,body_revision,content_sha256,recorded_at) VALUES(?,?,?,?,?)',a.scopeId,id,bodyRev,hash,ts));
-  }
+  const nextHash=contentChanged?await sha256(nextContent):row.content_sha256;
   const snapshot={type:row.type,title:nextTitle,subjectId:row.subject_id,attributeKey:row.attribute_key,
    qualifierKey:row.qualifier_key,cardinality:row.cardinality,normativeForce:nextForce,status,time:nextInterval};
   statements.push(updateAssertion(env,a.scopeId,id,row.semantic_revision,oldDisposition,oldInterval),
@@ -214,7 +206,7 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown)
    q(env,`UPDATE memory_entries SET title=?,status=?,normative_force=?,body_revision=?,semantic_revision=?,state_revision=?,freshness='verified',
      updated_at=?,last_verified_at=MAX(COALESCE(last_verified_at,''),?) WHERE scope_id=? AND id=?`,
      nextTitle,status,nextForce,bodyRev,sem,state,ts,novelVerifiedAt,a.scopeId,id),
-   revision(env,a,id,sem,bodyRev,op.op,snapshot,op.reason,plan.mutationId,ts),
+   revision(env,a,id,sem,bodyRev,nextContent,nextHash,op.op,snapshot,op.reason,plan.mutationId,ts),
    assertion(env,a.scopeId,id,sem,newDisposition,nextInterval),
    evidence(env,a,id,sem,op.sourceIds,ts));
   // Refinement retains the previous independently supported evidence, but
@@ -244,22 +236,18 @@ export async function readMemoryEntry(env:Env,a:MemoryAccess,id:string){
  const row=await q(env,SELECT_ENTRY+" WHERE e.scope_id=? AND e.id=? AND e.status<>'withdrawn' AND EXISTS(SELECT 1 FROM memory_scopes scope WHERE scope.id=e.scope_id AND scope.epoch=? AND scope.status='active')",a.scopeId,id,a.scopeEpoch).first<Row>();
  if(!row)throw new MemoryError('MEMORY_NOT_FOUND');
  if(await sha256(row.content)!==row.content_sha256)throw new MemoryError('MEMORY_CONTENT_CORRUPT');
- const {metadata:_,time_json,...rest}=row;
+ const {time_json,...rest}=row;
  return {...rest,time:intervalSchema.parse(JSON.parse(time_json))};
 }
-type RevisionRow={entry_id:string;semantic_revision:number;body_revision:number;content_sha256:string;content:string;metadata:string;disposition:string;time_json:string;snapshot_json:string;change_kind:string};
-const SELECT_REVISION=`SELECT r.entry_id,r.semantic_revision,r.body_revision,r.snapshot_json,r.change_kind,
- b.content_sha256,c.content,h.metadata,s.disposition,s.time_json
+type RevisionRow={entry_id:string;semantic_revision:number;body_revision:number;content_sha256:string;content:string;disposition:string;time_json:string;snapshot_json:string;change_kind:string};
+const SELECT_REVISION=`SELECT r.entry_id,r.semantic_revision,r.body_revision,r.content,r.content_sha256,r.snapshot_json,r.change_kind,
+ s.disposition,s.time_json
  FROM memory_revisions r JOIN memory_entries e ON e.scope_id=r.scope_id AND e.id=r.entry_id
- JOIN memory_body_revisions b ON b.scope_id=r.scope_id AND b.entry_id=r.entry_id AND b.body_revision=r.body_revision
- JOIN memory_contents c ON c.scope_id=r.scope_id AND c.entry_id=r.entry_id
- JOIN memory_histories h ON h.scope_id=r.scope_id AND h.entry_id=r.entry_id
  JOIN memory_assertions s ON s.scope_id=r.scope_id AND s.entry_id=r.entry_id AND s.semantic_revision=r.semantic_revision
  JOIN memory_scopes scope ON scope.id=r.scope_id`;
 async function hydrateRevision(row:RevisionRow){
- const content=historicalVersion({content:row.content,metadata:row.metadata},row.body_revision);
- if(await sha256(content)!==row.content_sha256)throw new MemoryError('MEMORY_CONTENT_CORRUPT');
- return {id:row.entry_id,semanticRevision:row.semantic_revision,bodyRevision:row.body_revision,content,disposition:row.disposition,
+ if(await sha256(row.content)!==row.content_sha256)throw new MemoryError('MEMORY_CONTENT_CORRUPT');
+ return {id:row.entry_id,semanticRevision:row.semantic_revision,bodyRevision:row.body_revision,content:row.content,disposition:row.disposition,
  time:intervalSchema.parse(JSON.parse(row.time_json)),snapshot:JSON.parse(row.snapshot_json),changeKind:row.change_kind};
 }
 /** Explicit audit read. Never use this function as a default current recall. */

@@ -200,7 +200,8 @@ async function main(){
   const memoryTools=await memoryMcp(11,'tools/list',{});status(memoryTools,200,'Memory-only tools/list');
   assert.match(memoryTools.body,/"memory_list"/);assert.doesNotMatch(memoryTools.body,/"browse"|"create_folder"/,'knowledge tools hidden without notes:read');
   const memoryList=await memoryMcp(12,'tools/call',{name:'memory_list',arguments:{}});status(memoryList,200,'memory_list call');
-  assert.match(memoryList.body,/\\"items\\":\[\]/,'Memory list works through the real OAuth grant');
+  assert.match(memoryList.body,/\\"items\\":\[/,'Memory list works through the real OAuth grant');
+  assert.doesNotMatch(memoryList.body,/"isError":true/,'Memory list is not an error');
   const hiddenKnowledge=await memoryMcp(13,'tools/call',{name:'browse',arguments:{}});
   assert.doesNotMatch(hiddenKnowledge.body,/"items"/,'knowledge tools cannot be called without notes:read');
   const readOnlyMemory=await request('/mcp',{method:'POST',headers:readMcpHeaders,body:JSON.stringify({jsonrpc:'2.0',id:14,method:'tools/call',params:{name:'memory_list',arguments:{}}})});

@@ -96,7 +96,7 @@ test('forgetting is previewed, permanent, keeps shared sources, and blocks sourc
  assert.equal(f.count('memory_entries'),2);
  await assert.rejects(forgetMemoryEntry(f.env,f.owner,id,{expectedStateRevision:1,confirm:'yes',dryRun:false}));
  await forgetMemoryEntry(f.env,f.owner,id,{expectedStateRevision:1,confirm:'FORGET',dryRun:false});
- for(const table of ['memory_entries','memory_contents','memory_histories','memory_body_revisions','memory_revisions','memory_assertions','memory_evidence'])
+ for(const table of ['memory_entries','memory_revisions','memory_assertions','memory_evidence'])
   assert.equal(f.count(table,(table==='memory_entries'?'id':'entry_id')+`='${id}'`),0,table);
  assert.equal(f.count('memory_sources',"id='private'"),0);
  assert.equal(f.count('memory_sources',"id='shared'"),1);

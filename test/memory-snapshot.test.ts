@@ -32,7 +32,7 @@ test('restore drill: export then import into an empty instance reproduces entrie
  assert.equal(preview.dryRun,true);assert.equal(preview.entries,2);assert.equal(preview.conflictCount,0);
  assert.equal(target.count('memory_entries'),0,'preview writes nothing');
  await importMemorySnapshot(target.env,target.owner,snapshot,false);
- for(const table of ['memory_entries','memory_contents','memory_histories','memory_body_revisions','memory_revisions','memory_assertions','memory_sources','memory_evidence','memory_key_aliases','memory_tombstones','memory_mutations'])
+ for(const table of ['memory_entries','memory_revisions','memory_assertions','memory_sources','memory_evidence','memory_key_aliases','memory_tombstones','memory_mutations'])
   assert.deepEqual(tableDump(target,table),tableDump(f,table),table);
  assert.equal((await readMemoryEntry(target.env,target.owner,atlas)).content,'Atlas RAM is 16GB');
  const history=await memoryEntryHistory(target.env,target.owner,atlas);
@@ -61,7 +61,7 @@ test('tampering and malformed bundles are rejected before touching the database'
  const {f}=await populated();
  const snapshot=await exportMemorySnapshot(f.env,f.owner);
  const target=fixture();
- const edited=structuredClone(snapshot);edited.data.entries[0]!.content='forged';
+ const edited=structuredClone(snapshot);edited.data.revisions[0]!.content='forged';
  await assert.rejects(importMemorySnapshot(target.env,target.owner,edited),err('SNAPSHOT_HASH_MISMATCH'));
  // A consistent re-hash still fails content verification.
  const {sha256}=await import('../src/version.js');

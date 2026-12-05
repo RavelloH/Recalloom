@@ -1,6 +1,6 @@
 import {z} from 'zod';
 import type {Env} from '../types.js';
-import {historicalVersion,sha256} from '../version.js';
+import {sha256} from '../version.js';
 import {MemoryError,now,q,guard,requireScope,scopeGuard,type MemoryAccess} from './access.js';
 
 /* recalloom-memory-snapshot-v1: an independent, owner-only backup of one Memory scope.
@@ -14,9 +14,8 @@ const str=z.string(),nstr=z.string().nullable(),int=z.number().int();
 const rows={
  entries:z.object({id:str,type:str,title:str,subject_id:nstr,attribute_key:nstr,qualifier_key:nstr,identity_key:nstr,cardinality:str,origin:str,
   status:str,freshness:str,core_policy:str,normative_force:str,applies_scope:str,body_revision:int,semantic_revision:int,state_revision:int,
-  created_at:str,updated_at:str,last_verified_at:nstr,content:str,content_sha256:str,metadata:str}).strict(),
- bodyRevisions:z.object({entry_id:str,body_revision:int,content_sha256:str,recorded_at:str}).strict(),
- revisions:z.object({entry_id:str,semantic_revision:int,body_revision:int,change_kind:str,snapshot_json:str,actor_id:str,reason:str,mutation_id:str,recorded_at:str}).strict(),
+  created_at:str,updated_at:str,last_verified_at:nstr}).strict(),
+ revisions:z.object({entry_id:str,semantic_revision:int,body_revision:int,content:str,content_sha256:str,change_kind:str,snapshot_json:str,actor_id:str,reason:str,mutation_id:str,recorded_at:str}).strict(),
  assertions:z.object({entry_id:str,semantic_revision:int,disposition:str,start_kind:str,valid_from:nstr,end_kind:str,valid_until:nstr,time_json:str}).strict(),
  sources:z.object({id:str,actor_id:str,source_kind:str,basis:str,content:str,content_sha256:str,observed_at:nstr,recorded_at:str}).strict(),
  evidence:z.object({entry_id:str,semantic_revision:int,source_id:str,recorded_at:str}).strict(),
@@ -33,11 +32,9 @@ export type MemorySnapshot=z.infer<typeof bundleSchema>;
 
 const SELECTS:Record<keyof SnapshotData,string>={
  entries:`SELECT e.id,e.type,e.title,e.subject_id,e.attribute_key,e.qualifier_key,e.identity_key,e.cardinality,e.origin,e.status,e.freshness,e.core_policy,
-  e.normative_force,e.applies_scope,e.body_revision,e.semantic_revision,e.state_revision,e.created_at,e.updated_at,e.last_verified_at,c.content,c.content_sha256,h.metadata
-  FROM memory_entries e JOIN memory_contents c ON c.scope_id=e.scope_id AND c.entry_id=e.id JOIN memory_histories h ON h.scope_id=e.scope_id AND h.entry_id=e.id
-  WHERE e.scope_id=? ORDER BY e.id`,
- bodyRevisions:'SELECT entry_id,body_revision,content_sha256,recorded_at FROM memory_body_revisions WHERE scope_id=? ORDER BY entry_id,body_revision',
- revisions:'SELECT entry_id,semantic_revision,body_revision,change_kind,snapshot_json,actor_id,reason,mutation_id,recorded_at FROM memory_revisions WHERE scope_id=? ORDER BY entry_id,semantic_revision',
+  e.normative_force,e.applies_scope,e.body_revision,e.semantic_revision,e.state_revision,e.created_at,e.updated_at,e.last_verified_at
+  FROM memory_entries e WHERE e.scope_id=? ORDER BY e.id`,
+ revisions:'SELECT entry_id,semantic_revision,body_revision,content,content_sha256,change_kind,snapshot_json,actor_id,reason,mutation_id,recorded_at FROM memory_revisions WHERE scope_id=? ORDER BY entry_id,semantic_revision',
  assertions:'SELECT entry_id,semantic_revision,disposition,start_kind,valid_from,end_kind,valid_until,time_json FROM memory_assertions WHERE scope_id=? ORDER BY entry_id,semantic_revision',
  sources:'SELECT id,actor_id,source_kind,basis,content,content_sha256,observed_at,recorded_at FROM memory_sources WHERE scope_id=? ORDER BY id',
  evidence:'SELECT entry_id,semantic_revision,source_id,recorded_at FROM memory_evidence WHERE scope_id=? ORDER BY entry_id,semantic_revision,source_id',
@@ -69,23 +66,18 @@ async function verifyBundle(bundle:MemorySnapshot){
  if(d.entries.length>MAX_ENTRIES)throw new MemoryError('SNAPSHOT_TOO_LARGE');
  const entries=new Map(d.entries.map(e=>[e.id,e])),sources=new Set(d.sources.map(s=>s.id));
  if(entries.size!==d.entries.length||sources.size!==d.sources.length)throw new MemoryError('SNAPSHOT_INVALID','Duplicate IDs');
- const bodies=new Set(d.bodyRevisions.map(b=>b.entry_id+'#'+b.body_revision)),revs=new Set(d.revisions.map(r=>r.entry_id+'#'+r.semantic_revision));
+ const revs=new Set(d.revisions.map(r=>r.entry_id+'#'+r.semantic_revision));
  const bad=(why:string)=>{throw new MemoryError('SNAPSHOT_INVALID',why);};
- for(const r of d.revisions)if(!bodies.has(r.entry_id+'#'+r.body_revision))bad('revision without body');
+ for(const r of d.revisions){
+  if(!entries.has(r.entry_id))bad('revision without entry');
+  if(await sha256(r.content)!==r.content_sha256)bad('revision content hash');
+ }
  for(const s of d.assertions)if(!revs.has(s.entry_id+'#'+s.semantic_revision))bad('assertion without revision');
  for(const v of d.evidence)if(!revs.has(v.entry_id+'#'+v.semantic_revision)||!sources.has(v.source_id))bad('dangling evidence');
- for(const e of d.entries){
-  if(!revs.has(e.id+'#'+e.semantic_revision)||!bodies.has(e.id+'#'+e.body_revision))bad('entry without current revision');
-  if(await sha256(e.content)!==e.content_sha256)bad('entry content hash');
- }
- for(const b of d.bodyRevisions){
-  const e=entries.get(b.entry_id);if(!e)bad('body revision without entry');
-  // Every historical body is reconstructed from text-version history and verified.
-  if(await sha256(historicalVersion({content:e!.content,metadata:e!.metadata},b.body_revision))!==b.content_sha256)bad('historical body hash');
- }
+ for(const e of d.entries)if(!revs.has(e.id+'#'+e.semantic_revision))bad('entry without current revision');
  for(const s of d.sources)if(await sha256(s.content)!==s.content_sha256)bad('source content hash');
- for(const t of [d.revisions,d.assertions,d.evidence,d.bodyRevisions,d.events] as {entry_id:string}[][])
-  for(const r of t)if(!entries.has(r.entry_id)&&t!==d.events)bad('row without entry');
+ for(const t of [d.assertions,d.evidence] as {entry_id:string}[][])
+  for(const r of t)if(!entries.has(r.entry_id))bad('row without entry');
 }
 
 /** Preview (default) or import. Entries/sources tombstoned in the target are skipped
@@ -100,7 +92,7 @@ export async function importMemorySnapshot(env:Env,a:MemoryAccess,raw:unknown,dr
  const ids=d.entries.map(e=>e.id),sourceIds=d.sources.map(s=>s.id);
  const [tomb,existingEntries,existingSources,identities]=await Promise.all([
   q(env,'SELECT kind,id FROM memory_tombstones WHERE scope_id=?',a.scopeId).all<{kind:string;id:string}>(),
-  q(env,`SELECT e.id,e.state_revision,c.content_sha256 FROM memory_entries e JOIN memory_contents c ON c.scope_id=e.scope_id AND c.entry_id=e.id
+  q(env,`SELECT e.id,e.state_revision,c.content_sha256 FROM memory_entries e JOIN memory_revisions c ON c.scope_id=e.scope_id AND c.entry_id=e.id AND c.semantic_revision=e.semantic_revision
    WHERE e.scope_id=? AND e.id IN (SELECT value FROM json_each(?))`,a.scopeId,JSON.stringify(ids)).all<{id:string;state_revision:number;content_sha256:string}>(),
   q(env,'SELECT id,content_sha256 FROM memory_sources WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify(sourceIds)).all<{id:string;content_sha256:string}>(),
   q(env,"SELECT id,identity_key FROM memory_entries WHERE scope_id=? AND status='active' AND identity_key IS NOT NULL",a.scopeId).all<{id:string;identity_key:string}>()
@@ -115,10 +107,11 @@ export async function importMemorySnapshot(env:Env,a:MemoryAccess,raw:unknown,dr
   if(forgotten.has('entry:'+e.id)||taintedEntries.has(e.id)){skip.add(e.id);forgottenSkipped.entries++;}
  }
  const existing=new Map(existingEntries.results.map(r=>[r.id,r]));
+ const currentHash=new Map(d.revisions.map(r=>[r.entry_id+'#'+r.semantic_revision,r.content_sha256]));
  for(const e of d.entries){
   if(skip.has(e.id))continue;
   const found=existing.get(e.id);
-  if(found){if(found.state_revision===e.state_revision&&found.content_sha256===e.content_sha256)skip.add(e.id);else conflicts.push({kind:'entry',id:e.id});}
+  if(found){if(found.state_revision===e.state_revision&&found.content_sha256===currentHash.get(e.id+'#'+e.semantic_revision))skip.add(e.id);else conflicts.push({kind:'entry',id:e.id});}
  }
  const incomingSources=new Map(d.sources.map(x=>[x.id,x]));
  for(const s of existingSources.results){
@@ -149,12 +142,9 @@ export async function importMemorySnapshot(env:Env,a:MemoryAccess,raw:unknown,dr
   q(env,`INSERT INTO memory_entries(scope_id,id,type,title,subject_id,attribute_key,qualifier_key,identity_key,cardinality,origin,status,freshness,core_policy,normative_force,applies_scope,
    body_revision,semantic_revision,state_revision,created_at,updated_at,last_verified_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
    S,e.id,e.type,e.title,e.subject_id,e.attribute_key,e.qualifier_key,e.identity_key,e.cardinality,e.origin,e.status,e.freshness,e.core_policy,e.normative_force,e.applies_scope,
-   e.body_revision,e.semantic_revision,e.state_revision,e.created_at,e.updated_at,e.last_verified_at),
-  q(env,'INSERT INTO memory_contents(scope_id,entry_id,content,content_sha256,body_revision) VALUES(?,?,?,?,?)',S,e.id,e.content,e.content_sha256,e.body_revision),
-  q(env,'INSERT INTO memory_histories(scope_id,entry_id,metadata) VALUES(?,?,?)',S,e.id,e.metadata));
- for(const b of rowsOf(d.bodyRevisions))statements.push(q(env,'INSERT INTO memory_body_revisions(scope_id,entry_id,body_revision,content_sha256,recorded_at) VALUES(?,?,?,?,?)',S,b.entry_id,b.body_revision,b.content_sha256,b.recorded_at));
- for(const r of rowsOf(d.revisions))statements.push(q(env,`INSERT INTO memory_revisions(scope_id,entry_id,semantic_revision,body_revision,change_kind,snapshot_json,actor_id,reason,mutation_id,recorded_at)
-  VALUES(?,?,?,?,?,?,?,?,?,?)`,S,r.entry_id,r.semantic_revision,r.body_revision,r.change_kind,r.snapshot_json,r.actor_id,r.reason,r.mutation_id,r.recorded_at));
+   e.body_revision,e.semantic_revision,e.state_revision,e.created_at,e.updated_at,e.last_verified_at));
+ for(const r of rowsOf(d.revisions))statements.push(q(env,`INSERT INTO memory_revisions(scope_id,entry_id,semantic_revision,body_revision,content,content_sha256,change_kind,snapshot_json,actor_id,reason,mutation_id,recorded_at)
+  VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,S,r.entry_id,r.semantic_revision,r.body_revision,r.content,r.content_sha256,r.change_kind,r.snapshot_json,r.actor_id,r.reason,r.mutation_id,r.recorded_at));
  for(const s of rowsOf(d.assertions))statements.push(q(env,`INSERT INTO memory_assertions(scope_id,entry_id,semantic_revision,disposition,start_kind,valid_from,end_kind,valid_until,time_json)
   VALUES(?,?,?,?,?,?,?,?,?)`,S,s.entry_id,s.semantic_revision,s.disposition,s.start_kind,s.valid_from,s.end_kind,s.valid_until,s.time_json));
  for(const v of rowsOf(d.evidence))statements.push(q(env,'INSERT INTO memory_evidence(scope_id,entry_id,semantic_revision,source_id,recorded_at) VALUES(?,?,?,?,?)',S,v.entry_id,v.semantic_revision,v.source_id,v.recorded_at));

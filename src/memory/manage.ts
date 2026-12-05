@@ -1,6 +1,6 @@
 import {z} from 'zod';
 import type {Env} from '../types.js';
-import {historicalVersion,sha256} from '../version.js';
+import {sha256} from '../version.js';
 import {intervalSchema} from './time.js';
 import {memoryKeySchema,memoryTypes,normativeForces} from './model.js';
 import {MemoryError,now,q,guard,requireScope,scopeGuard,batchOrExplain,type MemoryAccess} from './access.js';
@@ -33,7 +33,7 @@ export async function listMemoryEntries(env:Env,a:MemoryAccess,raw:unknown){
  const after=decodeCursor(input.cursor),like=input.query?'%'+input.query.replace(/[\\%_]/g,m=>'\\'+m)+'%':null;
  const rows=(await q(env,`SELECT e.id,e.type,e.title,e.subject_id,e.attribute_key,e.qualifier_key,e.cardinality,e.status,e.freshness,e.core_policy,
    e.normative_force,e.state_revision,e.semantic_revision,e.body_revision,e.updated_at,e.last_verified_at,substr(c.content,1,240) AS excerpt
-  FROM memory_entries e JOIN memory_contents c ON c.scope_id=e.scope_id AND c.entry_id=e.id
+  FROM memory_entries e JOIN memory_revisions c ON c.scope_id=e.scope_id AND c.entry_id=e.id AND c.semantic_revision=e.semantic_revision
   WHERE e.scope_id=? AND (?='all' OR e.status=?) AND (? IS NULL OR e.type=?) AND (? IS NULL OR e.normative_force=?)
    AND (? IS NULL OR e.title LIKE ? ESCAPE '\\' OR c.content LIKE ? ESCAPE '\\')
    AND (? IS NULL OR e.updated_at<? OR (e.updated_at=? AND e.id<?))
@@ -49,19 +49,16 @@ export async function listMemoryEntries(env:Env,a:MemoryAccess,raw:unknown){
 }
 
 type HistoryRow={semantic_revision:number;body_revision:number;change_kind:string;snapshot_json:string;actor_id:string;reason:string;
- mutation_id:string;recorded_at:string;disposition:string;time_json:string;content_sha256:string};
+ mutation_id:string;recorded_at:string;disposition:string;time_json:string;content:string;content_sha256:string};
 /** Full audit history of one entry, including corrected errors (labelled by disposition).
- * Bodies are reconstructed from text-version history and verified against stored hashes. */
+ * Each revision stores its full body; bodies are verified against stored hashes. */
 export async function memoryEntryHistory(env:Env,a:MemoryAccess,id:string,limit=20){
  await requireScope(env,a);
- const current=await q(env,`SELECT e.status,c.content,h.metadata FROM memory_entries e
-  JOIN memory_contents c ON c.scope_id=e.scope_id AND c.entry_id=e.id JOIN memory_histories h ON h.scope_id=e.scope_id AND h.entry_id=e.id
-  WHERE e.scope_id=? AND e.id=?`,a.scopeId,id).first<{status:string;content:string;metadata:string}>();
+ const current=await q(env,'SELECT status FROM memory_entries WHERE scope_id=? AND id=?',a.scopeId,id).first<{status:string}>();
  if(!current||(a.grantId&&current.status==='withdrawn'))throw new MemoryError('MEMORY_NOT_FOUND');
  const rows=(await q(env,`SELECT r.semantic_revision,r.body_revision,r.change_kind,r.snapshot_json,r.actor_id,r.reason,r.mutation_id,r.recorded_at,
-   s.disposition,s.time_json,b.content_sha256
+   s.disposition,s.time_json,r.content,r.content_sha256
   FROM memory_revisions r JOIN memory_assertions s ON s.scope_id=r.scope_id AND s.entry_id=r.entry_id AND s.semantic_revision=r.semantic_revision
-  JOIN memory_body_revisions b ON b.scope_id=r.scope_id AND b.entry_id=r.entry_id AND b.body_revision=r.body_revision
   WHERE r.scope_id=? AND r.entry_id=? ORDER BY r.semantic_revision DESC LIMIT ?`,a.scopeId,id,Math.min(Math.max(limit,1),50)).all<HistoryRow>()).results;
  const sources=(await q(env,`SELECT v.semantic_revision,s.id,s.source_kind,s.basis,s.observed_at,s.recorded_at
   FROM memory_evidence v JOIN memory_sources s ON s.scope_id=v.scope_id AND s.id=v.source_id WHERE v.scope_id=? AND v.entry_id=?
@@ -69,7 +66,7 @@ export async function memoryEntryHistory(env:Env,a:MemoryAccess,id:string,limit=
  const events=(await q(env,'SELECT kind,actor_id,reason,recorded_at FROM memory_events WHERE scope_id=? AND entry_id=? ORDER BY seq DESC LIMIT 20',a.scopeId,id)
   .all<{kind:string;actor_id:string;reason:string;recorded_at:string}>()).results;
  const revisions=await Promise.all(rows.map(async r=>{
-  const content=historicalVersion({content:current.content,metadata:current.metadata},r.body_revision);
+  const content=r.content;
   if(await sha256(content)!==r.content_sha256)throw new MemoryError('MEMORY_CONTENT_CORRUPT');
   return {semanticRevision:r.semantic_revision,bodyRevision:r.body_revision,changeKind:r.change_kind,disposition:r.disposition,
    time:intervalSchema.parse(JSON.parse(r.time_json)),snapshot:JSON.parse(r.snapshot_json),actorId:r.actor_id,reason:r.reason,
