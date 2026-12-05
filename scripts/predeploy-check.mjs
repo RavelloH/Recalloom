@@ -16,6 +16,13 @@ if(queueName&&!/^[a-zA-Z0-9_-]{1,63}$/.test(queueName)){
   console.error('RECALLOOM_INDEX_QUEUE must be an existing Cloudflare queue name.');
   process.exit(1);
 }
+// Optional dedicated Memory index (512d cosine, metadata indexes scope/gen). Unset keeps
+// Memory working with D1-only recall; existing instances are unaffected.
+const memoryIndex=process.env.RECALLOOM_MEMORY_INDEX?.trim();
+if(memoryIndex&&!/^[a-z0-9][a-z0-9-]{0,62}$/.test(memoryIndex)){
+  console.error('RECALLOOM_MEMORY_INDEX must be an existing Vectorize index name.');
+  process.exit(1);
+}
 const config=JSON.parse(readFileSync('wrangler.jsonc', 'utf8'));
 if (config.name!=='recalloom') {
   console.error('Unexpected Worker name; refusing to generate deployment configuration.');
@@ -28,6 +35,10 @@ if(queueName){
     producers:[{binding:'INDEX_QUEUE',queue:queueName}],
     consumers:[{queue:queueName,max_batch_size:1,max_batch_timeout:1,max_concurrency:2,max_retries:3}]
   };
+}
+if(memoryIndex){
+  if(memoryIndex===config.vectorize[0].index_name){console.error('The Memory index must be separate from the Knowledge index.');process.exit(1);}
+  config.vectorize=[...config.vectorize.filter(v=>v.binding!=='MEMORY_VECTORIZE'),{binding:'MEMORY_VECTORIZE',index_name:memoryIndex}];
 }
 writeFileSync('wrangler.deploy.jsonc', JSON.stringify(config,null,2)+'\n');
 console.log('Deployment config ready for recalloom (IDs kept out of Git).');

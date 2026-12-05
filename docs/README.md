@@ -8,6 +8,10 @@
 - [本地开发、测试和质量检查](development.md)
 - [应用架构与模块边界](architecture.md)
 
+## Agent 记忆
+
+- [记忆数据模型、授权、Provider API 与 Hermes 接入](memory.md)
+
 ## Agent 信息流
 
 - [Feed 数据模型、投稿协议与真实数据评测](feed.md)
