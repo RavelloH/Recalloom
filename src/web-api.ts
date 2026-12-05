@@ -41,7 +41,7 @@ const tagParams=z.object({id:tagId});
 const tagFields={kind:z.enum(['smart','fixed']).optional(),name:z.string().min(1).max(64),description:z.string().max(2000).optional(),color:z.enum(tagColors).optional(),aliases:z.array(z.string().min(1).max(64)).optional()};
 const idSchema=z.object({id:uuid});
 const noStore={'cache-control':'no-store','x-content-type-options':'nosniff','referrer-policy':'no-referrer'};
-const err=(code:string,status:400|401|403|404|405|409|413|429|500|503=400,message?:string,details?:unknown)=>Response.json({code,...(message?{message}:{}),...(details===undefined?{}:{details})},{status,headers:noStore});
+const err=(code:string,status:400|401|403|404|405|409|413|422|429|500|503=400,message?:string,details?:unknown)=>Response.json({code,...(message?{message}:{}),...(details===undefined?{}:{details})},{status,headers:noStore});
 const parseQuery=<T extends z.ZodTypeAny>(url:string,schema:T):z.infer<T>=>{
   const entries=new URL(url).searchParams;
   return schema.parse(Object.fromEntries(entries.entries()));

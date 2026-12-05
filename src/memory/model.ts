@@ -18,7 +18,7 @@ export const memoryKeySchema=z.string().max(200).transform(normalizeKey)
 // Prohibitions must reach the constraint channel even when the model labels them as a
 // preference or forgets normativeForce. Over-recalling a rule is cheaper than missing one.
 // Exclusions avoid common false friends: 不要求/不要紧, 不得不, 别人/特别/区别.
-const PROHIBITION=/(禁止|严禁|切勿|请勿|不准|不许|不得(?!不)|不能再|不要(?!求|紧|脸)|(?<![特区分级类差告识])别(?=再|去|直接|动|碰|用|把|让|在|给|改|删|提交|部署|推送)|\bnever\b|\bdo not\b|\bdon['’]t\b|\bmust not\b|\bnot allowed\b|\bforbidden\b)/iu;
+const PROHIBITION=/(禁止|严禁|切勿|请勿|不准|不许|不得(?!不)|不能再|暂不|先不要|先不|不开始|不要(?!求|紧|脸)|(?<![特区分级类差告识])别(?=再|去|直接|动|碰|用|把|让|在|给|改|删|提交|部署|推送)|\bnever\b|\bdo not\b|\bdon['’]t\b|\bmust not\b|\bnot allowed\b|\bforbidden\b)/iu;
 const forceRank:Record<NormativeForce,number>={none:0,prefer:1,should:2,must:3,must_not:3};
 export function effectiveNormativeForce(type:typeof memoryTypes[number],declared:NormativeForce,title:string,content:string):NormativeForce{
  if(type==='episode'||forceRank[declared]>=forceRank.should)return declared;

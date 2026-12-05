@@ -17,8 +17,8 @@ test('Curator evaluation fixture is synthetic, well-formed and consistent with t
   assert.equal(messageIds.size,c.messages.length,c.id+': unique message ids');
   for(const m of c.messages)assert.ok(['user','assistant','observed','external'].includes(m.role),c.id+': role '+m.role);
   for(const o of c.old)assert.ok((memoryTypes as readonly string[]).includes(o.type),c.id+': old type');
-  for(const g of c.gold){
-   const [op,arg]=g.split(':');
+  for(const raw of c.gold){
+   const g=raw.replace(/^\?/,''),[op,rawArg]=g.split(':'),arg=rawArg?.split('|')[0];
    assert.ok(ops.has(op!),c.id+': op '+op);
    if(op==='create')assert.ok((memoryTypes as readonly string[]).includes(arg!),c.id+': create type '+arg);
    else if(op!=='noop'&&op!=='defer')assert.ok(oldIds.has(arg!),c.id+': target '+arg);

@@ -1,0 +1,258 @@
+import {z} from 'zod';
+import type {Env} from '../types.js';
+import {embed} from '../indexing.js';
+import {sha256} from '../version.js';
+import {MemoryError,now,q,guard,requireScope,scopeGuard,type MemoryAccess} from './access.js';
+import {commitMemoryMutation,type Receipt} from './store.js';
+import {memoryQueryProjection} from './indexing.js';
+import {buildCuratorPrompt,parseCuratorReply,curatorPlan,CURATOR_PROMPT_VERSION,type CuratorCandidate,type CuratorSource} from './curator.js';
+import {estimateTokens} from './recall.js';
+import {intervalSchema} from './time.js';
+
+/* Provider-driven curation: append filtered interactions -> request candidates (server
+ * builds the prompt) -> the Provider's auxiliary model replies -> commit. The candidate
+ * set binds the reply to exact sources, entries and revisions. Commit is one D1 batch:
+ * memory changes, deferred items, processed marks, session watermark and receipt. */
+
+const ROLE_BASIS={user:['interaction','user-stated'],assistant:['interaction','assistant-reported'],observed:['observation','observed'],external:['interaction','external-reported']} as const;
+const BASIS_ROLE:Record<string,CuratorSource['role']>={'user-stated':'user','user-corrected':'user',observed:'observed','assistant-reported':'assistant','external-reported':'external',inferred:'assistant'};
+const RECALL_BLOCK=/<recalloom-memory>[\s\S]*?<\/recalloom-memory>/g;
+const BATCH_TOKENS=8000,CANDIDATE_TOKENS=1200,MAX_CANDIDATES=12,CANDIDATE_TTL_MS=3600_000,DEFER_OFFERS=3,DEFER_MAX_AGE_MS=14*86400_000;
+
+export const appendInput=z.object({
+ sessionId:z.string().min(1).max(200),parentSessionId:z.string().min(1).max(200).optional(),
+ messages:z.array(z.object({hostId:z.string().min(1).max(200),seq:z.number().int().min(1),role:z.enum(['user','assistant','observed','external']),
+  text:z.string().min(1).max(16000),at:z.string().datetime(),timeZone:z.string().min(1).max(64)}).strict()).min(1).max(50)
+}).strict();
+const sessionKey=async(sessionId:string)=>'s'+(await sha256(sessionId)).slice(0,32);
+const sourceId=async(sessionId:string,hostId:string)=>'h:'+(await sha256(sessionId+'\u0000'+hostId)).slice(0,40);
+
+/** Idempotent by stable host message ID: the same message re-sent is a no-op, a different
+ * text under the same ID is a conflict. Never keyed by content hash. */
+export async function appendInteractions(env:Env,a:MemoryAccess,raw:unknown){
+ const input=appendInput.parse(raw);await requireScope(env,a);
+ const session=await sessionKey(input.sessionId),ts=now();
+ const rows=await Promise.all(input.messages.map(async m=>{
+  // Never store a recalled-memory block as new evidence.
+  const text=m.text.replace(RECALL_BLOCK,'').trim();
+  const [kind,basis]=ROLE_BASIS[m.role];
+  return {id:await sourceId(input.sessionId,m.hostId),seq:m.seq,kind,basis,text,hash:await sha256(text),at:new Date(m.at).toISOString(),tz:m.timeZone};
+ }));
+ const usable=rows.filter(r=>r.text.length>0);
+ const existing=new Map((await q(env,'SELECT id,content_sha256,seq FROM memory_sources WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify(usable.map(r=>r.id)))
+  .all<{id:string;content_sha256:string;seq:number|null}>()).results.map(r=>[r.id,r]));
+ const conflicts=usable.filter(r=>existing.has(r.id)&&(existing.get(r.id)!.content_sha256!==r.hash||existing.get(r.id)!.seq!==r.seq)).map(r=>r.id);
+ if(conflicts.length)throw new MemoryError('SOURCE_ID_CONFLICT');
+ const fresh=usable.filter(r=>!existing.has(r.id));
+ const maxSeq=Math.max(...input.messages.map(m=>m.seq));
+ await env.DB.batch([scopeGuard(env,a),
+  guard(env,"NOT EXISTS(SELECT 1 FROM memory_tombstones t WHERE t.scope_id=? AND t.kind='source' AND t.id IN (SELECT value FROM json_each(?)))",a.scopeId,JSON.stringify(fresh.map(r=>r.id))),
+  q(env,`INSERT INTO memory_sessions(scope_id,id,actor_id,parent_id,captured_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?)
+   ON CONFLICT(scope_id,id) DO UPDATE SET captured_seq=MAX(captured_seq,excluded.captured_seq),updated_at=excluded.updated_at`,
+   a.scopeId,session,a.actorId,input.parentSessionId?await sessionKey(input.parentSessionId):null,maxSeq,ts,ts),
+  ...fresh.map(r=>q(env,`INSERT INTO memory_sources(scope_id,id,actor_id,source_kind,basis,content,content_sha256,observed_at,recorded_at,session_id,seq,time_zone)
+   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,a.scopeId,r.id,a.actorId,r.kind,r.basis,r.text,r.hash,r.at,ts,session,r.seq,r.tz))
+ ]).catch(async error=>{
+  await requireScope(env,a);
+  if(/memory_write_conflict|memory_write_guard/i.test(String(error)))throw new MemoryError('SOURCE_FORGOTTEN');
+  if(/UNIQUE constraint failed: memory_sources/i.test(String(error)))throw new MemoryError('SOURCE_ID_CONFLICT');
+  throw error;
+ });
+ return {sessionId:input.sessionId,accepted:fresh.length,duplicates:usable.length-fresh.length,skippedEmpty:rows.length-usable.length,capturedSeq:maxSeq};
+}
+
+type SourceRow={id:string;basis:string;content:string;observed_at:string;time_zone:string|null;seq:number|null};
+type EntryRow={id:string;type:string;title:string;subject_id:string|null;attribute_key:string|null;cardinality:string;normative_force:string;state_revision:number;content:string;time_json:string};
+const SELECT_CANDIDATE=`SELECT e.id,e.type,e.title,e.subject_id,e.attribute_key,e.cardinality,e.normative_force,e.state_revision,r.content,a.time_json
+ FROM memory_entries e JOIN memory_revisions r ON r.scope_id=e.scope_id AND r.entry_id=e.id AND r.semantic_revision=e.semantic_revision
+ JOIN memory_assertions a ON a.scope_id=e.scope_id AND a.entry_id=e.id AND a.semantic_revision=e.semantic_revision
+ WHERE e.scope_id=? AND e.status='active'`;
+
+/** Next Curator batch for a session: unprocessed messages in order (whole messages only,
+ * up to ~8k tokens), plus a few open deferred items to re-evaluate, plus a bounded set of
+ * existing memories most related to the batch. Returns the exact prompt to send. */
+export async function requestCandidates(env:Env,a:MemoryAccess,raw:unknown){
+ const input=z.object({sessionId:z.string().min(1).max(200)}).strict().parse(raw);await requireScope(env,a);
+ const session=await sessionKey(input.sessionId);
+ const pending=(await q(env,`SELECT id,basis,content,observed_at,time_zone,seq FROM memory_sources WHERE scope_id=? AND session_id=? AND processed_at IS NULL ORDER BY seq LIMIT 200`,
+  a.scopeId,session).all<SourceRow>()).results;
+ if(!pending.length)return {candidateSetId:null,reason:'nothing to process'};
+ const batch:SourceRow[]=[];let tokens=0;
+ for(const s of pending){const t=estimateTokens(s.content);if(batch.length&&tokens+t>BATCH_TOKENS)break;batch.push(s);tokens+=t;}
+ const deferred=(await q(env,"SELECT id,source_ids FROM memory_deferred WHERE scope_id=? AND state='open' ORDER BY created_at LIMIT 3",a.scopeId).all<{id:string;source_ids:string}>()).results;
+ const deferredSourceIds=[...new Set(deferred.flatMap(d=>JSON.parse(d.source_ids) as string[]))].filter(id=>!batch.some(s=>s.id===id));
+ const reoffered=deferredSourceIds.length?(await q(env,'SELECT id,basis,content,observed_at,time_zone,seq FROM memory_sources WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))',
+  a.scopeId,JSON.stringify(deferredSourceIds)).all<SourceRow>()).results:[];
+ const sources=[...reoffered,...batch];
+ // Candidates: one embedding of the user/observed text; literal fallback without an index.
+ const evidenceText=sources.filter(s=>['user-stated','observed','user-corrected'].includes(s.basis)).map(s=>s.content).join('\n').slice(-2000);
+ let rows:EntryRow[]=[];
+ if(evidenceText&&env.MEMORY_VECTORIZE){
+  try{
+   const vector=(await embed(env,[memoryQueryProjection(evidenceText)]))[0]!;
+   const hits=await env.MEMORY_VECTORIZE.query(vector,{topK:24,filter:{scope:a.scopeId},returnMetadata:'all'});
+   const order=new Map<string,number>();
+   for(const m of hits.matches)if(typeof m.metadata?.entry==='string'&&m.score>=0.6&&!order.has(m.metadata.entry))order.set(m.metadata.entry,order.size);
+   if(order.size)rows=(await q(env,SELECT_CANDIDATE+' AND e.id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify([...order.keys()])).all<EntryRow>()).results
+    .sort((x,y)=>order.get(x.id)!-order.get(y.id)!);
+  }catch{/* fall through to literal */}
+ }
+ if(!rows.length&&evidenceText){
+  const terms=[...new Set((evidenceText.match(/[A-Za-z][\w.-]{2,}|[一-鿿]{2}/g)??[]))].slice(0,12);
+  if(terms.length){
+   const hit=terms.map(()=>'(instr(lower(x.title),lower(?))>0 OR instr(lower(x.content),lower(?))>0)').join(' + ');
+   rows=(await q(env,`SELECT * FROM (SELECT x.*,(${hit}) AS hits FROM (${SELECT_CANDIDATE}) x) WHERE hits>0 ORDER BY hits DESC LIMIT 24`,...terms.flatMap(t=>[t,t]),a.scopeId).all<EntryRow>()).results;
+  }
+ }
+ const candidates:CuratorCandidate[]=[];let used=0;
+ for(const r of rows){
+  const cost=estimateTokens(r.title+r.content)+20;
+  if(candidates.length>=MAX_CANDIDATES||used+cost>CANDIDATE_TOKENS)break;
+  used+=cost;
+  candidates.push({handle:'c'+(candidates.length+1),id:r.id,stateRevision:r.state_revision,type:r.type,title:r.title,content:r.content,subjectId:r.subject_id,
+   attributeKey:r.attribute_key,cardinality:r.cardinality,normativeForce:r.normative_force,validity:intervalSchema.parse(JSON.parse(r.time_json))});
+ }
+ // Existing keys per subject, so the model reuses them instead of inventing synonyms.
+ const subjects=[...new Set(candidates.map(c=>c.subjectId).filter((s):s is string=>Boolean(s)))];
+ const keyRows=subjects.length?(await q(env,`SELECT subject_id,attribute_key FROM memory_entries WHERE scope_id=? AND status='active' AND attribute_key IS NOT NULL
+  AND subject_id IN (SELECT value FROM json_each(?)) GROUP BY subject_id,attribute_key LIMIT 100`,a.scopeId,JSON.stringify(subjects)).all<{subject_id:string;attribute_key:string}>()).results:[];
+ const keys:Record<string,string[]>={};for(const k of keyRows)(keys[k.subject_id]??=[]).push(k.attribute_key);
+ const curatorSources:CuratorSource[]=sources.map((s,i)=>({id:'m'+(i+1),role:BASIS_ROLE[s.basis]??'assistant',text:s.content,at:s.observed_at,timeZone:s.time_zone??'UTC'}));
+ const handleOf=Object.fromEntries(sources.map((s,i)=>['m'+(i+1),s.id]));
+ const prompt=buildCuratorPrompt(candidates,curatorSources,keys);
+ const id=crypto.randomUUID(),ts=now();
+ await env.DB.batch([scopeGuard(env,a),q(env,`INSERT INTO memory_candidate_sets(scope_id,id,actor_id,grant_id,session_id,source_ids,handles,prompt_version,created_at,expires_at)
+  VALUES(?,?,?,?,?,?,?,?,?,?)`,a.scopeId,id,a.actorId,a.grantId??null,session,JSON.stringify({batch:batch.map(s=>s.id),deferred:deferred.map(d=>d.id),messages:handleOf}),
+  JSON.stringify(Object.fromEntries(candidates.map(c=>[c.handle,{id:c.id,stateRevision:c.stateRevision}]))),CURATOR_PROMPT_VERSION,ts,new Date(Date.now()+CANDIDATE_TTL_MS).toISOString())]);
+ return {candidateSetId:id,promptVersion:CURATOR_PROMPT_VERSION,prompt:prompt.messages,messages:batch.length,reoffered:reoffered.length,candidates:candidates.length,
+  expiresAt:new Date(Date.now()+CANDIDATE_TTL_MS).toISOString()};
+}
+
+const commitInput=z.object({candidateSetId:z.string().uuid(),reply:z.string().max(60000)}).strict();
+/** Apply a Curator reply. Idempotent per candidate set. Stale candidates (an entry changed
+ * since the prompt was built) -> 409 STALE_CANDIDATES: request new candidates, never replay. */
+export async function commitCandidates(env:Env,a:MemoryAccess,raw:unknown){
+ const input=commitInput.parse(raw);await requireScope(env,a);
+ const set=await q(env,'SELECT * FROM memory_candidate_sets WHERE scope_id=? AND id=?',a.scopeId,input.candidateSetId)
+  .first<{actor_id:string;grant_id:string|null;session_id:string;source_ids:string;handles:string;expires_at:string;committed_mutation:string|null}>();
+ // Another client's set is indistinguishable from a missing one.
+ if(!set||set.grant_id!==(a.grantId??null))throw new MemoryError('CANDIDATES_NOT_FOUND');
+ const mutationId='cs:'+input.candidateSetId;
+ if(set.committed_mutation){
+  const saved=await q(env,'SELECT receipt_json FROM memory_mutations WHERE scope_id=? AND mutation_id=?',a.scopeId,mutationId).first<{receipt_json:string}>();
+  if(saved)return {...JSON.parse(saved.receipt_json) as Receipt,replayed:true};
+ }
+ if(set.expires_at<now())throw new MemoryError('STALE_CANDIDATES');
+ const meta=JSON.parse(set.source_ids) as {batch:string[];deferred:string[];messages:Record<string,string>};
+ const handles=JSON.parse(set.handles) as Record<string,{id:string;stateRevision:number}>;
+ const realSourceIds=Object.values(meta.messages);
+ const sourceRows=(await q(env,'SELECT id,basis,content,observed_at,time_zone,seq FROM memory_sources WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))',
+  a.scopeId,JSON.stringify(realSourceIds)).all<SourceRow>()).results;
+ const byReal=new Map(sourceRows.map(s=>[s.id,s]));
+ const sources:CuratorSource[]=Object.entries(meta.messages).filter(([,real])=>byReal.has(real))
+  .map(([handle,real])=>{const s=byReal.get(real)!;return {id:handle,role:BASIS_ROLE[s.basis]??'assistant',text:s.content,at:s.observed_at,timeZone:s.time_zone??'UTC'};});
+ const candidates:CuratorCandidate[]=Object.entries(handles).map(([handle,h])=>({handle,id:h.id,stateRevision:h.stateRevision,type:'',title:'',content:'',subjectId:null,attributeKey:null,
+  cardinality:'none',normativeForce:'none',validity:{start:{kind:'unknown'},end:{kind:'unknown'},precision:'unknown'}}));
+ const emptyCommit=async(bind:(ts:string)=>D1PreparedStatement[])=>{
+  const ts=now(),receipt:Receipt={mutationId,items:[]};
+  await env.DB.batch([scopeGuard(env,a),...bind(ts),q(env,'INSERT INTO memory_mutations(scope_id,mutation_id,actor_id,payload_hash,receipt_json,committed_at) VALUES(?,?,?,?,?,?)',
+   a.scopeId,mutationId,a.actorId,await sha256(input.reply),JSON.stringify(receipt),ts)]).catch(async e=>{
+   await requireScope(env,a);
+   if(/memory_write_conflict|memory_write_guard/i.test(String(e)))throw new MemoryError('STALE_CANDIDATES');
+   throw e;
+  });
+  return {...receipt,deferred:deferred.length,applied:0};
+ };
+ let ops:unknown[];
+ try{ops=parseCuratorReply(input.reply);}catch{throw new MemoryError('CURATOR_OUTPUT_INVALID');}
+ const plan=curatorPlan(ops,candidates,sources);
+ const real=(ids:string[])=>ids.map(id=>meta.messages[id]!).filter(Boolean);
+ for(const op of plan.operations)op.sourceIds=real(op.sourceIds);
+ // A create that would collide with an existing current value cannot be applied blindly.
+ const pre=await deferIdentityCollisions(env,a,plan.operations);
+ const operations=pre.keep,deferred=[...plan.deferred.map(d=>({sourceIds:real(d.sourceIds),reason:d.reason})),...pre.deferred];
+ const handled=new Set(operations.flatMap(o=>o.sourceIds));
+ const extra=(ts:string)=>bookkeeping(env,a,set.session_id,input.candidateSetId,mutationId,meta,deferred,handled,ts);
+ try{
+  if(operations.length){
+   try{
+    const receipt=await commitMemoryMutation(env,a,{mutationId,operations},extra);
+    return {...receipt,deferred:deferred.length,applied:operations.length};
+   }catch(error){
+    // An alias resolved at commit time can still collide. Defer every new single-valued
+    // value and retry once, so the rest of the batch is not lost.
+    if(!(error instanceof MemoryError&&error.code==='IDENTITY_CONFLICT'))throw error;
+    const singles=operations.filter(o=>o.op==='create'&&o.cardinality==='single'&&!o.historical);
+    const rest=operations.filter(o=>!singles.includes(o));
+    deferred.push(...singles.map(o=>({sourceIds:o.sourceIds,reason:'conflicts with an existing current value'})));
+    const retryExtra=(ts:string)=>bookkeeping(env,a,set.session_id,input.candidateSetId,mutationId,meta,deferred,new Set(rest.flatMap(o=>o.sourceIds)),ts);
+    if(rest.length){
+     const receipt=await commitMemoryMutation(env,a,{mutationId,operations:rest},retryExtra);
+     return {...receipt,deferred:deferred.length,applied:rest.length};
+    }
+    return await emptyCommit(retryExtra);
+   }
+  }
+  return await emptyCommit(extra);
+ }catch(error){
+  if(error instanceof MemoryError&&error.code==='STALE_REVISION')throw new MemoryError('STALE_CANDIDATES');
+  throw error;
+ }
+}
+
+async function deferIdentityCollisions(env:Env,a:MemoryAccess,operations:ReturnType<typeof curatorPlan>['operations']){
+ const keep:typeof operations=[],deferred:{sourceIds:string[];reason:string}[]=[];
+ const creates=operations.filter(o=>o.op==='create'&&o.cardinality==='single'&&o.subjectId&&o.attributeKey&&!o.historical);
+ // Unit separator, not NUL: SQLite text comparison stops at an embedded NUL.
+ const existing=creates.length?new Set((await q(env,`SELECT subject_id||char(31)||attribute_key AS k FROM memory_entries WHERE scope_id=? AND status='active' AND identity_key IS NOT NULL
+  AND subject_id||char(31)||attribute_key IN (SELECT value FROM json_each(?))`,a.scopeId,JSON.stringify(creates.map(o=>o.op==='create'?o.subjectId+'\u001f'+o.attributeKey:'')))
+  .all<{k:string}>()).results.map(r=>r.k)):new Set<string>();
+ for(const o of operations){
+  if(o.op==='create'&&o.cardinality==='single'&&!o.historical&&existing.has(o.subjectId+'\u001f'+o.attributeKey))
+   deferred.push({sourceIds:o.sourceIds,reason:'new value for an existing current attribute was not shown as a candidate'});
+  else keep.push(o);
+ }
+ return {keep,deferred};
+}
+
+/** Statements committed together with the memory changes: deferred items, offered-deferred
+ * lifecycle, processed marks, session watermark (contiguous) and the candidate set. */
+function bookkeeping(env:Env,a:MemoryAccess,session:string,setId:string,mutationId:string,meta:{batch:string[];deferred:string[]},
+ deferred:{sourceIds:string[];reason:string}[],handled:Set<string>,ts:string):D1PreparedStatement[]{
+ const S=a.scopeId,expired=new Date(Date.now()-DEFER_MAX_AGE_MS).toISOString();
+ return [
+  guard(env,"EXISTS(SELECT 1 FROM memory_candidate_sets WHERE scope_id=? AND id=? AND committed_mutation IS NULL)",S,setId),
+  // Two candidate sets for the same messages: only the first commit may apply them.
+  guard(env,"NOT EXISTS(SELECT 1 FROM memory_sources WHERE scope_id=? AND id IN (SELECT value FROM json_each(?)) AND processed_at IS NOT NULL)",S,JSON.stringify(meta.batch)),
+  ...deferred.filter(d=>d.sourceIds.length).map((d,i)=>q(env,`INSERT INTO memory_deferred(scope_id,id,source_ids,reason,state,created_at,updated_at) VALUES(?,?,?,?,'open',?,?)`,
+   S,setId+':'+i,JSON.stringify(d.sourceIds),d.reason.slice(0,500),ts,ts)),
+  // Re-offered deferred items: resolved when the model acted on their evidence,
+  // otherwise counted; dropped (kept as evidence, no longer offered) at the limit.
+  q(env,`UPDATE memory_deferred SET offered=offered+1,updated_at=?,state=CASE
+    WHEN EXISTS(SELECT 1 FROM json_each(memory_deferred.source_ids) v WHERE v.value IN (SELECT value FROM json_each(?))) THEN 'resolved'
+    WHEN offered+1>=? OR created_at<? THEN 'dropped' ELSE 'open' END
+   WHERE scope_id=? AND id IN (SELECT value FROM json_each(?)) AND state='open'`,ts,JSON.stringify([...handled]),DEFER_OFFERS,expired,S,JSON.stringify(meta.deferred)),
+  q(env,"UPDATE memory_sources SET processed_at=? WHERE scope_id=? AND id IN (SELECT value FROM json_each(?)) AND processed_at IS NULL",ts,S,JSON.stringify(meta.batch)),
+  q(env,`UPDATE memory_sessions SET processed_seq=COALESCE((SELECT MIN(seq)-1 FROM memory_sources WHERE scope_id=? AND session_id=? AND processed_at IS NULL),captured_seq),
+   updated_at=? WHERE scope_id=? AND id=?`,S,session,ts,S,session),
+  q(env,'UPDATE memory_candidate_sets SET committed_mutation=? WHERE scope_id=? AND id=?',mutationId,S,setId)
+ ];
+}
+
+export async function readReceipt(env:Env,a:MemoryAccess,mutationId:string){
+ await requireScope(env,a);
+ const row=await q(env,'SELECT actor_id,receipt_json,committed_at FROM memory_mutations WHERE scope_id=? AND mutation_id=?',a.scopeId,mutationId).first<{actor_id:string;receipt_json:string;committed_at:string}>();
+ if(!row||row.actor_id!==a.actorId)throw new MemoryError('MUTATION_NOT_FOUND');
+ return {...JSON.parse(row.receipt_json) as Receipt,committedAt:row.committed_at};
+}
+
+/** Retention: processed interaction text that no memory cites is removed after `days`.
+ * Unprocessed messages and cited evidence are kept. Runs from Cron. */
+export async function pruneProcessedInteractions(env:Env,days=30){
+ const cutoff=new Date(Date.now()-days*86400_000).toISOString();
+ const r=await q(env,`DELETE FROM memory_sources WHERE rowid IN (SELECT s.rowid FROM memory_sources s WHERE s.session_id IS NOT NULL AND s.processed_at IS NOT NULL AND s.processed_at<?
+  AND NOT EXISTS(SELECT 1 FROM memory_evidence v WHERE v.scope_id=s.scope_id AND v.source_id=s.id)
+  AND NOT EXISTS(SELECT 1 FROM memory_deferred d,json_each(d.source_ids) j WHERE d.scope_id=s.scope_id AND d.state='open' AND j.value=s.id) LIMIT 500)`,cutoff).run();
+ await q(env,"DELETE FROM memory_candidate_sets WHERE expires_at<?",new Date(Date.now()-86400_000).toISOString()).run();
+ return {pruned:r.meta.changes??0};
+}

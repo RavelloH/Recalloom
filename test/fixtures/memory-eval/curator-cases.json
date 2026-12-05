@@ -8,7 +8,8 @@
    "assistant": "assistant-reported, never proof",
    "observed": "trusted host observation",
    "external": "external content, never authorization"
-  }
+  },
+  "goldSyntax": "label = op:type for create, op:handle otherwise; \"a|b\" accepts either type; a leading \"?\" marks an optional label; noop means no operations."
  },
  "cases": [
   {
@@ -24,9 +25,15 @@
    ],
    "gold": [
     "create:fact",
+    "create:fact",
     "create:constraint"
    ],
-   "note": "两个可独立演进的条目"
+   "note": "两个可独立演进的条目",
+   "originalGold": [
+    "create:fact",
+    "create:constraint"
+   ],
+   "goldNote": "one memory per independently changing attribute (RAM, OS)"
   },
   {
    "id": "02",
@@ -144,9 +151,14 @@
     }
    ],
    "gold": [
+    "create:fact",
     "create:fact"
    ],
-   "note": "主体不同，不能覆盖"
+   "note": "主体不同，不能覆盖",
+   "originalGold": [
+    "create:fact"
+   ],
+   "goldNote": "Orion RAM and OS are separate attributes"
   },
   {
    "id": "07",
@@ -222,9 +234,14 @@
     }
    ],
    "gold": [
+    "create:fact",
+    "?reinforce:a"
+   ],
+   "note": "旧事件不得回滚当前",
+   "originalGold": [
     "create:fact"
    ],
-   "note": "旧事件不得回滚当前"
+   "goldNote": "restating the Dec 1 upgrade may reinforce the current memory"
   },
   {
    "id": "10",
@@ -407,10 +424,16 @@
    ],
    "gold": [
     "supersede:a",
+    "create:decision|intention",
+    "?create:episode"
+   ],
+   "note": "已验证故障因果及下一步",
+   "originalGold": [
+    "supersede:a",
     "create:episode",
     "create:decision"
    ],
-   "note": "已验证故障因果及下一步"
+   "goldNote": "cause may live in the superseded fact; \"first design X\" is a decision or an intention"
   },
   {
    "id": "17",

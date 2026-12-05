@@ -18,7 +18,10 @@ const rows={
   created_at:str,updated_at:str,last_verified_at:nstr}).strict(),
  revisions:z.object({entry_id:str,semantic_revision:int,body_revision:int,content:str,content_sha256:str,change_kind:str,snapshot_json:str,actor_id:str,reason:str,mutation_id:str,recorded_at:str}).strict(),
  assertions:z.object({entry_id:str,semantic_revision:int,disposition:str,start_kind:str,valid_from:nstr,end_kind:str,valid_until:nstr,time_json:str}).strict(),
- sources:z.object({id:str,actor_id:str,source_kind:str,basis:str,content:str,content_sha256:str,observed_at:nstr,recorded_at:str}).strict(),
+ sources:z.object({id:str,actor_id:str,source_kind:str,basis:str,content:str,content_sha256:str,observed_at:nstr,recorded_at:str,
+  session_id:nstr,seq:int.nullable(),time_zone:nstr,processed_at:nstr}).strict(),
+ sessions:z.object({id:str,actor_id:str,parent_id:nstr,captured_seq:int,processed_seq:int,created_at:str,updated_at:str}).strict(),
+ deferred:z.object({id:str,source_ids:str,reason:str,state:str,offered:int,created_at:str,updated_at:str}).strict(),
  evidence:z.object({entry_id:str,semantic_revision:int,source_id:str,recorded_at:str}).strict(),
  aliases:z.object({kind:str,alias:str,canonical:str,created_at:str}).strict(),
  tombstones:z.object({kind:str,id:str,forgotten_at:str}).strict(),
@@ -37,7 +40,9 @@ const SELECTS:Record<keyof SnapshotData,string>={
   FROM memory_entries e WHERE e.scope_id=? ORDER BY e.id`,
  revisions:'SELECT entry_id,semantic_revision,body_revision,content,content_sha256,change_kind,snapshot_json,actor_id,reason,mutation_id,recorded_at FROM memory_revisions WHERE scope_id=? ORDER BY entry_id,semantic_revision',
  assertions:'SELECT entry_id,semantic_revision,disposition,start_kind,valid_from,end_kind,valid_until,time_json FROM memory_assertions WHERE scope_id=? ORDER BY entry_id,semantic_revision',
- sources:'SELECT id,actor_id,source_kind,basis,content,content_sha256,observed_at,recorded_at FROM memory_sources WHERE scope_id=? ORDER BY id',
+ sources:'SELECT id,actor_id,source_kind,basis,content,content_sha256,observed_at,recorded_at,session_id,seq,time_zone,processed_at FROM memory_sources WHERE scope_id=? ORDER BY id',
+ sessions:'SELECT id,actor_id,parent_id,captured_seq,processed_seq,created_at,updated_at FROM memory_sessions WHERE scope_id=? ORDER BY id',
+ deferred:'SELECT id,source_ids,reason,state,offered,created_at,updated_at FROM memory_deferred WHERE scope_id=? ORDER BY id',
  evidence:'SELECT entry_id,semantic_revision,source_id,recorded_at FROM memory_evidence WHERE scope_id=? ORDER BY entry_id,semantic_revision,source_id',
  aliases:'SELECT kind,alias,canonical,created_at FROM memory_key_aliases WHERE scope_id=? ORDER BY kind,alias',
  tombstones:'SELECT kind,id,forgotten_at FROM memory_tombstones WHERE scope_id=? ORDER BY kind,id',
@@ -126,7 +131,8 @@ export async function importMemorySnapshot(env:Env,a:MemoryAccess,raw:unknown,dr
  }
  // Sources only used by skipped entries are not imported either.
  const keepEntries=d.entries.filter(e=>!skip.has(e.id)),keep=new Set(keepEntries.map(e=>e.id));
- const neededSources=new Set(d.evidence.filter(v=>keep.has(v.entry_id)).map(v=>v.source_id));
+ // Interaction sources travel even without citing memories (they may be unprocessed).
+ const neededSources=new Set([...d.evidence.filter(v=>keep.has(v.entry_id)).map(v=>v.source_id),...d.sources.filter(x=>x.session_id!==null).map(x=>x.id)]);
  const keepSources=d.sources.filter(s=>!skipSources.has(s.id)&&neededSources.has(s.id));
  const preview={dryRun,format:bundle.format,sha256:bundle.sha256,entries:keepEntries.length,sources:keepSources.length,
   skippedIdentical:skip.size-forgottenSkipped.entries,skippedForgotten:forgottenSkipped,conflicts:conflicts.slice(0,50),conflictCount:conflicts.length};
@@ -137,8 +143,13 @@ export async function importMemorySnapshot(env:Env,a:MemoryAccess,raw:unknown,dr
   // The target must not have forgotten anything we are about to write since the preview.
   guard(env,`NOT EXISTS(SELECT 1 FROM memory_tombstones t WHERE t.scope_id=? AND ((t.kind='entry' AND t.id IN (SELECT value FROM json_each(?)))
    OR (t.kind='source' AND t.id IN (SELECT value FROM json_each(?)))))`,S,JSON.stringify([...keep]),JSON.stringify(keepSources.map(s=>s.id)))];
- for(const s of keepSources)statements.push(q(env,`INSERT INTO memory_sources(scope_id,id,actor_id,source_kind,basis,content,content_sha256,observed_at,recorded_at) VALUES(?,?,?,?,?,?,?,?,?)`,
-  S,s.id,s.actor_id,s.source_kind,s.basis,s.content,s.content_sha256,s.observed_at,s.recorded_at));
+ for(const s of keepSources)statements.push(q(env,`INSERT INTO memory_sources(scope_id,id,actor_id,source_kind,basis,content,content_sha256,observed_at,recorded_at,session_id,seq,time_zone,processed_at)
+  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,S,s.id,s.actor_id,s.source_kind,s.basis,s.content,s.content_sha256,s.observed_at,s.recorded_at,s.session_id,s.seq,s.time_zone,s.processed_at));
+ // Session watermarks and deferred items restore as-is; existing ones win.
+ for(const x of d.sessions)statements.push(q(env,'INSERT OR IGNORE INTO memory_sessions(scope_id,id,actor_id,parent_id,captured_seq,processed_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+  S,x.id,x.actor_id,x.parent_id,x.captured_seq,x.processed_seq,x.created_at,x.updated_at));
+ for(const x of d.deferred)statements.push(q(env,'INSERT OR IGNORE INTO memory_deferred(scope_id,id,source_ids,reason,state,offered,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+  S,x.id,x.source_ids,x.reason,x.state,x.offered,x.created_at,x.updated_at));
  for(const e of keepEntries)statements.push(
   q(env,`INSERT INTO memory_entries(scope_id,id,type,title,subject_id,attribute_key,qualifier_key,identity_key,cardinality,origin,status,freshness,core_policy,normative_force,applies_scope,
    body_revision,semantic_revision,state_revision,created_at,updated_at,last_verified_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,

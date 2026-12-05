@@ -18,6 +18,7 @@ import { page, escapeHtml, consentPage } from './auth-page.js';
 import {OAUTH_SCOPES,validateScopeSelection,initialScopeSelection} from './oauth-scopes.js';
 import {oauthMemoryAccess} from './memory/auth.js';
 import {handleProviderRequest,PROVIDER_PREFIX} from './memory/provider-api.js';
+import {pruneProcessedInteractions} from './memory/curation.js';
 
 const MAX_AUTH_FAILURES=8;
 const AUTH_FAILURE_TTL=3600;
@@ -200,6 +201,7 @@ export default {
     ctx.waitUntil(drainMemoryIndex(env));
     ctx.waitUntil(cleanupIndexVectors(env).catch(e=>console.error('Index maintenance failed',e)));
     const time=new Date(event.scheduledTime);
+    if(time.getUTCHours()===0&&time.getUTCMinutes()===0)ctx.waitUntil(pruneProcessedInteractions(env).catch(e=>console.error('Memory retention cleanup failed',e)));
     if(time.getUTCHours()===0&&time.getUTCMinutes()===0)ctx.waitUntil(pruneIndexRuns(env).catch(e=>console.error('Index history cleanup failed',e)));
     ctx.waitUntil(cleanupWebAuth(env).catch(e=>console.error('Recalloom Web auth cleanup failed',e)));
   }

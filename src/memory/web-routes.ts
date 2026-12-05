@@ -70,13 +70,15 @@ memoryWebApi.post('/entries/:id/forget',async c=>json(await forgetMemoryEntry(c.
 memoryWebApi.post('/aliases',async c=>json(await registerKeyAlias(c.env,await access(c),await body(c.req.raw,z.unknown()))));
 
 /** HTTP status for domain errors. Cross-scope and forgotten IDs are indistinguishable (404). */
-export function memoryErrorStatus(code:string):400|401|403|404|409|413{
+export function memoryErrorStatus(code:string):400|401|403|404|409|413|422{
  if(code==='MEMORY_NOT_FOUND')return 404;
  if(code==='MEMORY_ACCESS_REVOKED')return 401;
  if(code==='OWNER_REQUIRED'||code==='INSUFFICIENT_SCOPE')return 403;
  if(code==='PAYLOAD_TOO_LARGE')return 413;
  if(['STALE_REVISION','IDEMPOTENCY_CONFLICT','IDENTITY_CONFLICT','HISTORY_CONFLICT','SOURCE_ID_CONFLICT','SOURCE_FORGOTTEN',
-  'MEMORY_ALREADY_WITHDRAWN','MEMORY_NOT_WITHDRAWN','MEMORY_NOT_ACTIVE','ALIAS_CYCLE','SNAPSHOT_CONFLICT','SNAPSHOT_CHANGED'].includes(code))return 409;
+  'MEMORY_ALREADY_WITHDRAWN','MEMORY_NOT_WITHDRAWN','MEMORY_NOT_ACTIVE','ALIAS_CYCLE','SNAPSHOT_CONFLICT','SNAPSHOT_CHANGED','STALE_CANDIDATES'].includes(code))return 409;
+ if(code==='CANDIDATES_NOT_FOUND'||code==='MUTATION_NOT_FOUND')return 404;
+ if(code==='CURATOR_OUTPUT_INVALID')return 422;
  if(code==='SNAPSHOT_TOO_LARGE')return 413;
  return 400;
 }

@@ -15,7 +15,7 @@ type Row={
 };
 type SourceRow={id:string;actor_id:string;source_kind:string;basis:string;content_sha256:string;observed_at:string|null;recorded_at:string};
 type ReceiptItem={id:string;op:MemoryOperation['op'];stateRevision:number;semanticRevision:number;bodyRevision:number;changed:boolean};
-type Receipt={mutationId:string;items:ReceiptItem[]};
+export type Receipt={mutationId:string;items:ReceiptItem[]};
 // The current body is the body of the current semantic revision.
 const SELECT_ENTRY=`SELECT e.*,r.content,r.content_sha256,a.time_json
  FROM memory_entries e
@@ -62,7 +62,9 @@ export async function registerMemorySource(env:Env,a:MemoryAccess,input:unknown)
  return {id:s.id,changed:true};
 }
 const strong=(source:SourceRow)=>['user-stated','user-corrected','observed'].includes(source.basis);
-const correction=(source:SourceRow)=>['user-corrected','observed'].includes(source.basis);
+// A correction must come from the user (or a trusted observation), never from the assistant
+// or external content. In conversations the user's own words arrive as user-stated.
+const correction=(source:SourceRow)=>['user-stated','user-corrected','observed'].includes(source.basis);
 function assertion(env:Env,scope:string,id:string,rev:number,disposition:string,time:Interval){
  return q(env,`INSERT INTO memory_assertions(scope_id,entry_id,semantic_revision,disposition,start_kind,valid_from,end_kind,valid_until,time_json)
   VALUES(?,?,?,?,?,?,?,?,?)`,scope,id,rev,disposition,time.start.kind,time.start.kind==='known'?time.start.at:null,
@@ -111,7 +113,7 @@ const revision=(env:Env,a:MemoryAccess,id:string,sem:number,body:number,content:
  * Model input must be bound to a verified candidate/source range by the caller
  * before this service is exposed to automatic Curator writes.
  */
-export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown):Promise<Receipt>{
+export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown,extra?:(ts:string)=>D1PreparedStatement[]):Promise<Receipt>{
  const plan=memoryPlanSchema.parse(input),digest=await sha256(JSON.stringify(plan));
  await requireScope(env,a);
  const previous=await receipt(env,a,plan,digest);if(previous)return previous;
@@ -224,6 +226,8 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown)
  const result:Receipt={mutationId:plan.mutationId,items};
  statements.push(q(env,'INSERT INTO memory_mutations(scope_id,mutation_id,actor_id,payload_hash,receipt_json,committed_at) VALUES(?,?,?,?,?,?)',
   a.scopeId,plan.mutationId,a.actorId,digest,JSON.stringify(result),ts));
+ // Callers may bind bookkeeping (watermarks, deferred items) to the same transaction.
+ if(extra)statements.push(...extra(ts));
  try{await env.DB.batch(statements);}
  catch(error){
   await requireScope(env,a);

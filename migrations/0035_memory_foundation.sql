@@ -136,3 +136,40 @@ CREATE TABLE memory_vector_garbage (
   vector_id TEXT PRIMARY KEY, scope_id TEXT NOT NULL, created_at TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0, next_retry_at TEXT
 );
+-- Host conversation containers (Hermes sessions). A session is only a source container;
+-- it never implies a scene. Sequence numbers come from the host's durable ledger.
+CREATE TABLE memory_sessions (
+  scope_id TEXT NOT NULL REFERENCES memory_scopes(id) ON DELETE RESTRICT,
+  id TEXT NOT NULL, actor_id TEXT NOT NULL, parent_id TEXT,
+  captured_seq INTEGER NOT NULL DEFAULT 0, processed_seq INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  PRIMARY KEY(scope_id,id), CHECK(processed_seq<=captured_seq)
+);
+-- Interaction sources gain a host position and a processing state. Existing manual
+-- sources keep NULLs. Unprocessed interactions are never cleaned up.
+ALTER TABLE memory_sources ADD COLUMN session_id TEXT;
+ALTER TABLE memory_sources ADD COLUMN seq INTEGER;
+ALTER TABLE memory_sources ADD COLUMN time_zone TEXT;
+ALTER TABLE memory_sources ADD COLUMN processed_at TEXT;
+CREATE UNIQUE INDEX memory_sources_position ON memory_sources(scope_id,session_id,seq) WHERE session_id IS NOT NULL;
+CREATE INDEX memory_sources_pending ON memory_sources(scope_id,session_id,processed_at,seq);
+-- A candidate set binds one Curator call to: grant, sources, and the exact entries and
+-- revisions shown to the model under short handles. Commit accepts only these.
+CREATE TABLE memory_candidate_sets (
+  scope_id TEXT NOT NULL REFERENCES memory_scopes(id) ON DELETE RESTRICT,
+  id TEXT NOT NULL, actor_id TEXT NOT NULL, grant_id TEXT, session_id TEXT NOT NULL,
+  source_ids TEXT NOT NULL CHECK(json_valid(source_ids)),
+  handles TEXT NOT NULL CHECK(json_valid(handles)),
+  prompt_version TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, committed_mutation TEXT,
+  PRIMARY KEY(scope_id,id)
+);
+-- Evidence the Curator could not safely apply. Re-offered with later batches; after the
+-- retry limit or age it is dropped (kept as evidence, no longer offered). No human queue.
+CREATE TABLE memory_deferred (
+  scope_id TEXT NOT NULL REFERENCES memory_scopes(id) ON DELETE RESTRICT,
+  id TEXT NOT NULL, source_ids TEXT NOT NULL CHECK(json_valid(source_ids)),
+  reason TEXT NOT NULL CHECK(length(reason)<=500), state TEXT NOT NULL CHECK(state IN ('open','resolved','dropped')),
+  offered INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  PRIMARY KEY(scope_id,id)
+);
+CREATE INDEX memory_deferred_open ON memory_deferred(scope_id,state,created_at);
