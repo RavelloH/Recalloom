@@ -36,6 +36,8 @@ const EMBEDDING_BATCH_SIZE = 8;
 // Keep D1 calls bounded per invocation, even for a document with hundreds of chunks.
 const MAX_EMBEDDING_BATCHES = 12;
 const VECTOR_BATCH_SIZE = 32;
+// Actual Vectorize Worker getByIds API accepts at most 20 IDs.
+const VECTOR_READ_BATCH_SIZE = 20;
 const MAX_VECTOR_BATCHES = 8;
 class IndexYield extends Error {}
 const validVector=(value:unknown):value is number[]=>Array.isArray(value)&&
@@ -60,8 +62,8 @@ export async function cleanupIndexVectors(env: Env) {
     const liveIds=new Set(live.map(x=>x.chunk_id));
     const obsolete=ids.filter(id=>!liveIds.has(id));
     let pending=false;
-    for (let i = 0; i < obsolete.length; i += 100){
-      const batch=obsolete.slice(i,i+100);
+    for (let i = 0; i < obsolete.length; i += VECTOR_READ_BATCH_SIZE){
+      const batch=obsolete.slice(i,i+VECTOR_READ_BATCH_SIZE);
       await env.VECTORIZE.deleteByIds(batch);
       if((await env.VECTORIZE.getByIds(batch)).length)pending=true;
     }
@@ -302,9 +304,9 @@ export async function processIndexJobs(
             await saveWatermark('uploaded',Math.min(i+VECTOR_BATCH_SIZE,total));
           }
           await progress('verifying',activePlan.verified);
-          for(let i=activePlan.verified;i<ids.length;i+=VECTOR_BATCH_SIZE){
+          for(let i=activePlan.verified;i<ids.length;i+=VECTOR_READ_BATCH_SIZE){
             nextBatch();
-            const expected=ids.slice(i,i+VECTOR_BATCH_SIZE);
+            const expected=ids.slice(i,i+VECTOR_READ_BATCH_SIZE);
             const stored=await withinBudget(()=>env.VECTORIZE.getByIds(expected));
             const byId=new Map(stored.map(item=>[item.id,item]));
             if(expected.some((id,j)=>{
@@ -313,7 +315,7 @@ export async function processIndexJobs(
                 (item.metadata!=null&&(item.metadata.record_id!==record.id||
                   Number(item.metadata.revision)!==record.revision||Number(item.metadata.chunk_index)!==i+j));
             }))throw new StorageError('INDEX_VECTORS_PENDING');
-            await saveWatermark('verified',Math.min(i+VECTOR_BATCH_SIZE,total));
+            await saveWatermark('verified',Math.min(i+VECTOR_READ_BATCH_SIZE,total));
           }
           checkBudget();
           const statements = [

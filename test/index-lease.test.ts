@@ -19,7 +19,7 @@ function fixture(){
  async run(){const result=sql.prepare(query).run(...args as never[]);return {results:[],meta:{changes:Number(result.changes)}};}};return statement;};
  const embeddings:Array<{model:string;input:{input:string[];dimensions:number}}>=[];
  const vectors=new Map<string,unknown>();let beforeEmbed:(()=>Promise<void>)|undefined;
- const env={DB:{prepare,async batch(commands:Array<ReturnType<typeof prepare>>){sql.exec('BEGIN');try{const results=[];for(const command of commands)results.push(await command.run());sql.exec('COMMIT');return results;}catch(e){sql.exec('ROLLBACK');throw e;}}},AI:{async run(_model:string,input:{input:string[];dimensions:number}){embeddings.push({model:_model,input});await beforeEmbed?.();return {data:input.input.map(()=>({embedding:Array(512).fill(.1)}))};}},VECTORIZE:{async upsert(values:Array<{id:string}>){for(const value of values)vectors.set(value.id,value);return {mutationId:'test'};},async deleteByIds(ids:string[]){ids.forEach(id=>vectors.delete(id));},async query(){return {matches:[]};},async getByIds(ids:string[]){return ids.map(id=>vectors.get(id)).filter(Boolean);},async describe(){return {vectorCount:vectors.size,dimensions:512};}}} as unknown as Env;
+ const env={DB:{prepare,async batch(commands:Array<ReturnType<typeof prepare>>){sql.exec('BEGIN');try{const results=[];for(const command of commands)results.push(await command.run());sql.exec('COMMIT');return results;}catch(e){sql.exec('ROLLBACK');throw e;}}},AI:{async run(_model:string,input:{input:string[];dimensions:number}){embeddings.push({model:_model,input});await beforeEmbed?.();return {data:input.input.map(()=>({embedding:Array(512).fill(.1)}))};}},VECTORIZE:{async upsert(values:Array<{id:string}>){for(const value of values)vectors.set(value.id,value);return {mutationId:'test'};},async deleteByIds(ids:string[]){ids.forEach(id=>vectors.delete(id));},async query(){return {matches:[]};},async getByIds(ids:string[]){assert.ok(ids.length<=20,"Vectorize getByIds accepts at most 20 IDs");return ids.map(id=>vectors.get(id)).filter(Boolean);},async describe(){return {vectorCount:vectors.size,dimensions:512};}}} as unknown as Env;
  return {env,sql,vectors,embeddings,onEmbed:(fn?:()=>Promise<void>)=>{beforeEmbed=fn;}};
 }
 
@@ -269,7 +269,7 @@ test('large embedding work yields with durable progress and no failure budget ch
  assert.equal(f.sql.prepare('SELECT COUNT(*) AS n FROM index_embedding_checkpoints').get()!.n,96);
  const seen=new Set(f.embeddings.flatMap(x=>x.input.input));
  const before=f.embeddings.length;
- await processIndexJobs(f.env,1);
+ for(let i=0;i<10&&f.sql.prepare('SELECT state FROM index_jobs').get()!.state==='pending';i++)await processIndexJobs(f.env,1);
  assert.equal(f.sql.prepare('SELECT state FROM index_jobs').get()!.state,'done');
  assert.ok(f.embeddings.slice(before).flatMap(x=>x.input.input).every(x=>!seen.has(x)));
 });
@@ -378,4 +378,14 @@ test('queue schedules a short delayed retry without polling idle work',async()=>
  assert.ok(messages[0]!.delay!>=9&&messages[0]!.delay!<=10);
  await scheduleIndexWork(f.env);
  assert.equal(messages.length,1);
+});
+
+test('large garbage manifest reads respect Vectorize 20-ID limit',async()=>{
+ const f=fixture(),ids=Array.from({length:45},(_,i)=>'obsolete-'+i);
+ for(const id of ids)f.vectors.set(id,{id,values:Array(512).fill(.1)});
+ f.sql.prepare('INSERT INTO index_vector_garbage(id,chunk_ids,not_before) VALUES(?,?,?)')
+   .run('large-gc',JSON.stringify(ids),'2000-01-01');
+ await cleanupIndexVectors(f.env);
+ assert.equal(f.vectors.size,0);
+ assert.equal(f.sql.prepare("SELECT id FROM index_vector_garbage WHERE id='large-gc'").get(),undefined);
 });
