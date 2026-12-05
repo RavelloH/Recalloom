@@ -30,10 +30,13 @@ test('OAuth consent form explicitly preserves original authorization query on PO
   const html=consentForm(request,'ChatGPT','chatgpt.com','test-handle',['notes:read','notes:write']);
   assert.match(html,/<form method="post" action="\/authorize\?response_type=code&#38;client_id=test-client&#38;scope=notes%3Aread%20notes%3Awrite">/);
   assert.match(html,/name="handle" value="test-handle"/);
-  assert.match(html,/name="scope" value="notes:read"/);
+  // Every scope is an owner-controlled checkbox; the server enforces at least one read
+  // and write-implies-read. Memory is offered but not preselected here.
+  assert.match(html,/type="checkbox" name="scope" value="notes:read" checked/);
   assert.match(html,/type="checkbox" name="scope" value="notes:write" checked/);
-  assert.match(html,/type="hidden" name="scope" value="notes:read"/);
-  assert.match(html,/type="checkbox" checked disabled/);
+  assert.match(html,/type="checkbox" name="scope" value="memory:read">/);
+  assert.match(html,/type="checkbox" name="scope" value="memory:write">/);
+  assert.doesNotMatch(html,/type="hidden" name="scope"/);
 });
 
 test('OAuth consent sanitizes client-supplied display fields on retry', () => {

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { InMemoryTransport, LATEST_PROTOCOL_VERSION,createMcpHandler,PROTOCOL_VERSION_META_KEY,CLIENT_CAPABILITIES_META_KEY } from '@modelcontextprotocol/server';
 import { createRecalloomServer } from '../src/mcp.js';
-import { SERVER_INSTRUCTIONS, TOOL_GUIDANCE } from '../src/mcp-guidance.js';
+import { SERVER_INSTRUCTIONS, TOOL_GUIDANCE, MEMORY_TOOLS } from '../src/mcp-guidance.js';
 import {getHelp,HELP_TOPICS} from '../src/help/index.js';
 import type { Env } from '../src/types.js';
 
@@ -83,8 +83,10 @@ test('MCP initialize advertises server usage instructions and tools/list exposes
     const actions=suggestionSchema.anyOf??suggestionSchema.oneOf;
     assert.deepEqual(new Set(actions.map((variant:any)=>variant.properties.action.const)),new Set(['accept_all','restore']));
 
-    assert.equal(tools.length,Object.keys(TOOL_GUIDANCE).length);
-    assert.deepEqual(new Set(tools.map(t=>t.name)),new Set(Object.keys(TOOL_GUIDANCE)));
+    // A knowledge-only grant discovers every knowledge tool and none of the Memory tools.
+    const knowledgeTools=Object.keys(TOOL_GUIDANCE).filter(name=>!(MEMORY_TOOLS as readonly string[]).includes(name));
+    assert.equal(tools.length,knowledgeTools.length);
+    assert.deepEqual(new Set(tools.map(t=>t.name)),new Set(knowledgeTools));
     for(const tool of tools){
       const guidance=TOOL_GUIDANCE[tool.name as keyof typeof TOOL_GUIDANCE];
       assert.equal(tool.title,guidance.title);

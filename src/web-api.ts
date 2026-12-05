@@ -24,6 +24,9 @@ import {collectionResults,deleteCollection,getCollection,listCollections,resolve
 import {feedListInput,feedStateInput} from './feed-model.js';
 import {listFeed,getFeedItem,updateFeedState} from './feed.js';
 import {parsePublicImageUrl,proxyRemoteImage,privateImageResponse} from './link-image-proxy.js';
+import {revokeMemoryGrant} from './memory/auth.js';
+import {memoryWebApi,memoryErrorStatus} from './memory/web-routes.js';
+import {MemoryError} from './memory/access.js';
 import { capChallenge,capRedeem,oauthProofContext,webLogin,session,logout,listWebSessions,revokeWebSession,checkOrigin,cookie,WEB_COOKIE,type WebSession } from './web-auth.js';
 
 type Vars={webSession:WebSession};
@@ -69,6 +72,7 @@ webApi.onError((e)=>{
       :code==='CONTENT_TOO_LARGE'||code==='PAYLOAD_TOO_LARGE'?413:code==='FEED_RATE_LIMIT'?429:code==='COLLECTION_PARSE_UNAVAILABLE'?503:400;
     return err(code,status,e.message,e.details);
   }
+  if(e instanceof MemoryError)return err(e.code,memoryErrorStatus(e.code));
   if(e instanceof Error&&/UNIQUE constraint failed/.test(e.message))return err('PATH_CONFLICT',409);
   console.error('Recalloom Web API request failed',e instanceof Error?e.name:'Unknown');
   return err('INTERNAL_ERROR',500);
@@ -157,9 +161,12 @@ webApi.delete('/auth/oauth-grants/:id',async(c)=>{
     if(!cursor)break;
   }
   if(!found)return err('GRANT_NOT_FOUND',404);
+  // Fence the grant's in-flight Memory writes before its tokens disappear.
+  await revokeMemoryGrant(c.env,id);
   await c.env.OAUTH_PROVIDER.revokeGrant(id,'owner');
   return asJson({revoked:true,id});
 });
+webApi.route('/memory',memoryWebApi);
 /** Homepage-only read model: latest content revisions, one row per active record. */
 webApi.get('/recent-updates',async(c)=>{
  const q=parseQuery(c.req.url,z.object({limit:z.coerce.number().int().min(1).max(30).optional()}));

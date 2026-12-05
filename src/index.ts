@@ -15,8 +15,9 @@ import {TOOL_GUIDANCE,type RecalloomToolName} from './mcp-guidance.js';
 import type { Env } from './types.js';
 import {webHmacHex} from './web-keys.js';
 import { page, escapeHtml, consentPage } from './auth-page.js';
+import {OAUTH_SCOPES,validateScopeSelection,initialScopeSelection} from './oauth-scopes.js';
+import {oauthMemoryAccess} from './memory/auth.js';
 
-const SCOPES=['notes:read','notes:write'];
 const MAX_AUTH_FAILURES=8;
 const AUTH_FAILURE_TTL=3600;
 
@@ -60,12 +61,12 @@ async function authorize(request:Request,env:Env):Promise<Response>{
       const parsed=await oauth.parseAuthRequest(request);
       const details=await oauth.describeConsent(parsed);
       const consent=await oauth.beginConsent(parsed);
-      // Offer read/write by default even when discovery led the client to request read only.
-      // The owner can deselect write on the consent page; existing grants are unaffected.
+      // Knowledge read/write stays offered by default for clients unaware of Memory; Memory
+      // is preselected only when requested. The owner's final selection is the grant.
       const callbackOrigin = new URL(parsed.redirectUri).origin;
       const res=await consentPage(request,env.ASSETS,{
         clientName:details.clientName,redirectHost:details.redirectHost,handle:consent.handle,
-        scopes:SCOPES,signature:await consentSignature(request,env,consent.handle),clientDomain:details.clientDomain,redirectIsLoopback:details.redirectIsLoopback
+        scopes:initialScopeSelection(parsed.scope??[]),requestedScopes:(parsed.scope??[]).filter(s=>(OAUTH_SCOPES as readonly string[]).includes(s)),signature:await consentSignature(request,env,consent.handle),clientDomain:details.clientDomain,redirectIsLoopback:details.redirectIsLoopback
       },200,callbackOrigin);
       consent.headers.forEach((value,key)=>res.headers.append(key,value));
       return res;
@@ -87,14 +88,14 @@ async function authorize(request:Request,env:Env):Promise<Response>{
     }
     if(form.get('decision')!=='approve')return page('授权失败','<h1>无效授权操作</h1>',400);
     if(!await allowOAuthApproval(request,env))return page('授权已暂停','<h1>尝试次数过多</h1>',429);
-    const selectedScopes=[...new Set(form.getAll('scope'))];
-    if(!selectedScopes.includes('notes:read')||selectedScopes.some(scope=>!SCOPES.includes(scope)))
+    const selectedScopes=validateScopeSelection([...new Set(form.getAll('scope'))]);
+    if(!selectedScopes)
       return page('授权失败','<h1>授权权限无效</h1><p>请从客户端重新开始连接。</p>',400);
     const renderRetry=async(error:string,status:number)=>{
       const parsed=await oauth.parseAuthRequest(request);
       const details=await oauth.describeConsent(parsed);
       return consentPage(request,env.ASSETS,{clientName:details.clientName,redirectHost:details.redirectHost,
-        handle,scopes:selectedScopes,signature:await consentSignature(request,env,handle),error,clientDomain:details.clientDomain,redirectIsLoopback:details.redirectIsLoopback},status,new URL(parsed.redirectUri).origin);
+        handle,scopes:selectedScopes,requestedScopes:(parsed.scope??[]).filter(s=>(OAUTH_SCOPES as readonly string[]).includes(s)),signature:await consentSignature(request,env,handle),error,clientDomain:details.clientDomain,redirectIsLoopback:details.redirectIsLoopback},status,new URL(parsed.redirectUri).origin);
     };
     if(!await consumeCapProof(env,form.get('capToken'),await oauthProofContext(handle)))
       return renderRetry('人机验证无效或已过期，请重新验证。',403);
@@ -127,17 +128,20 @@ function provider(env:Env,request:Request){
   const value=new OAuthProvider<Env>({
     apiRoute:'/mcp',
     apiHandler:{
-      async fetch(mcpRequest:Request,requestEnv:Env,ctx:ExecutionContext & {props?:unknown;auth?:{scope?:string[];clientId?:string}}){
+      async fetch(mcpRequest:Request,requestEnv:Env,ctx:ExecutionContext & {props?:unknown;auth?:{scope?:string[];clientId?:string;token?:string;userId?:string}}){
         if(new URL(mcpRequest.url).pathname!=='/mcp')return new Response('Not Found',{status:404});
         const scopes=ctx.auth?.scope??[];
-        if(!scopes.includes('notes:read'))return Response.json({error:'insufficient_scope'},{status:403});
+        // Knowledge-only, Memory-only and combined grants are all valid; tools check their own area.
+        if(!scopes.includes('notes:read')&&!scopes.includes('memory:read'))return Response.json({error:'insufficient_scope'},{status:403});
         const props=ctx.props&&typeof ctx.props==='object'?ctx.props as {actorId?:string;clientName?:string}:{};
         if(props.actorId)ctx.waitUntil(rememberOAuthActor(requestEnv,props.actorId,ctx.auth?.clientId,props.clientName).catch(e=>console.error('Agent name sync failed',e)));
         // The modern SDK validates Mcp-Method/Mcp-Name against the body before
         // invoking this factory. Discovery and legacy clients keep the full catalog.
         const name=mcpRequest.headers.get('Mcp-Name');
         const requestedTool=mcpRequest.headers.get('MCP-Protocol-Version')==='2026-07-28'&&mcpRequest.headers.get('Mcp-Method')==='tools/call'&&name&&Object.hasOwn(TOOL_GUIDANCE,name)?name as RecalloomToolName:undefined;
-        const handler=createMcpHandler(()=>createRecalloomServer(requestEnv,scopes,'grant:'+String(props.actorId??'unknown'),()=>ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('MCP indexing failed',e))),requestedTool),{legacy:'stateless',maxRequestBodySize:MCP_MAX_REQUEST_BODY_SIZE});
+        const actor='grant:'+String(props.actorId??'unknown');
+        const memory=(write:boolean)=>oauthMemoryAccess(requestEnv,ctx.auth??{},actor,write);
+        const handler=createMcpHandler(()=>createRecalloomServer(requestEnv,scopes,actor,()=>ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('MCP indexing failed',e))),requestedTool,memory),{legacy:'stateless',maxRequestBodySize:MCP_MAX_REQUEST_BODY_SIZE});
         return handleMcpRequest(handler,mcpRequest);
       }
     },
@@ -153,7 +157,7 @@ function provider(env:Env,request:Request){
     authorizeEndpoint:'/authorize',
     tokenEndpoint:'/oauth/token',
     clientRegistrationEndpoint:'/oauth/register',
-    scopesSupported:SCOPES,
+    scopesSupported:[...OAUTH_SCOPES],
     // All MCP sessions need read access; write permission is checked per tool.
     // Requiring both scopes here incorrectly rejects read-only OAuth grants.
     requiredScopes:['notes:read'],
@@ -171,7 +175,9 @@ function provider(env:Env,request:Request){
 export default {
   async fetch(request:Request,env:Env,ctx:ExecutionContext){
     const response=await provider(env,request).fetch(request,env,ctx);
-    if(new URL(request.url).pathname.startsWith('/api/')&&!new URL(request.url).pathname.startsWith('/api/auth/')&&!['GET','HEAD','OPTIONS'].includes(request.method)&&response.status<400)
+    const path=new URL(request.url).pathname;
+    // Knowledge writes wake the Knowledge index; auth and Memory routes never touch it.
+    if(path.startsWith('/api/')&&!path.startsWith('/api/auth/')&&!path.startsWith('/api/memory/')&&!['GET','HEAD','OPTIONS'].includes(request.method)&&response.status<400)
       ctx.waitUntil(scheduleIndexWork(env).catch(e=>console.error('Background indexing failed',e)));
     return response;
   },

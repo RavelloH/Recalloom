@@ -20,6 +20,9 @@ import { SERVER_INSTRUCTIONS, TOOL_GUIDANCE, type RecalloomToolName } from './mc
 import {publishFeedSchema,feedListInput,feedFeedbackInput} from './feed-model.js';
 import {publishFeed,listFeed,getFeedItem,listFeedFeedback} from './feed.js';
 import {getHelp,listHelpResources,HELP_TOPICS,RMD_COMPONENT_NAMES,RMD_NODE_NAMES,type HelpTopic} from './help/index.js';
+import {MemoryError,type MemoryAccess} from './memory/access.js';
+import {readMemoryEntry} from './memory/store.js';
+import {listMemoryInput,listMemoryEntries,memoryEntryHistory} from './memory/manage.js';
 
 const uuid=z.string().uuid().describe('Stable record/folder UUID returned by browse, search, or resolve_path.');
 const limit=z.number().int().min(1).max(200).describe('Maximum items per page (1–200).').optional();
@@ -173,6 +176,9 @@ const toolSchemas={
   query_feed_feedback:feedFeedbackInput,
   get_feed_item:z.object({id:uuid}).strict(),
   export_snapshot:z.object({cursor:z.string().nullable().describe('Export page.nextCursor from the previous page; omit to start.').optional(),limit:z.number().int().min(1).max(5).describe('Maximum record entries in a backup page.').optional()}),
+  memory_list:listMemoryInput,
+  memory_read:z.object({id:z.string().uuid()}).strict(),
+  memory_history:z.object({id:z.string().uuid(),limit:z.number().int().min(1).max(50).optional()}).strict(),
   import_snapshot:z.object({bundle:z.unknown().describe('Complete recalloom-snapshot-v5 object shaped {pages:[...all pages...]}, including smart collections; v2/v3/v4 remain importable. Supply every page.'),dryRun:z.boolean().describe('Defaults to true. Only false performs the atomic restore.').optional()})
 };
 
@@ -183,9 +189,12 @@ const inputSchemas=new Map<z.ZodTypeAny,unknown>([...Object.values(toolSchemas),
   return [schema,{'~standard':{...schema['~standard'],jsonSchema:{...schema['~standard'].jsonSchema,input:()=>json}}}];
 }));
 
-type ToolDefinition={schema:z.ZodTypeAny;write:boolean;action:(env:Env,actor:string,input:any)=>Promise<unknown>};
+/** `area` selects the OAuth scope family: notes (knowledge), memory, or any (help). */
+type ToolArea='notes'|'memory'|'any';
+type ToolContext={memory:(write:boolean)=>Promise<MemoryAccess>};
+type ToolDefinition={schema:z.ZodTypeAny;write:boolean;area?:ToolArea;action:(env:Env,actor:string,input:any,ctx:ToolContext)=>Promise<unknown>};
 const toolDefinitions:Record<RecalloomToolName,ToolDefinition>={
-  get_help:{schema:toolSchemas.get_help,write:false,action:(env,actor,x)=>Promise.resolve(getHelp(x.topic,{component:x.component,node:x.node,kind:x.kind}))},
+  get_help:{schema:toolSchemas.get_help,write:false,area:'any',action:(env,actor,x)=>Promise.resolve(getHelp(x.topic,{component:x.component,node:x.node,kind:x.kind}))},
   browse:{schema:toolSchemas.browse,write:false,action:(env,actor,x)=>store.browse(env,x.folderId??null,x.limit,x.cursor)},
   resolve_path:{schema:toolSchemas.resolve_path,write:false,action:(env,actor,x)=>store.resolvePath(env,x.path)},
   create_folder:{schema:toolSchemas.create_folder,write:true,action:(env,actor,x)=>store.createFolder(env,x.name,x.parentId??null,x.description,actor)},
@@ -243,10 +252,19 @@ const toolDefinitions:Record<RecalloomToolName,ToolDefinition>={
   query_feed_feedback:{schema:toolSchemas.query_feed_feedback,write:false,action:(env,actor,x)=>listFeedFeedback(env,x)},
   get_feed_item:{schema:toolSchemas.get_feed_item,write:false,action:(env,actor,x)=>getFeedItem(env,x.id)},
   export_snapshot:{schema:toolSchemas.export_snapshot,write:false,action:(env,actor,x)=>agent.exportSnapshot(env,x.cursor??null,x.limit)},
-  import_snapshot:{schema:toolSchemas.import_snapshot,write:true,action:(env,actor,x)=>agent.importSnapshot(env,x.bundle,x.dryRun??true,actor)}
+  import_snapshot:{schema:toolSchemas.import_snapshot,write:true,action:(env,actor,x)=>agent.importSnapshot(env,x.bundle,x.dryRun??true,actor)},
+  memory_list:{schema:toolSchemas.memory_list,write:false,area:'memory',action:async(env,actor,x,ctx)=>listMemoryEntries(env,await ctx.memory(false),x)},
+  memory_read:{schema:toolSchemas.memory_read,write:false,area:'memory',action:async(env,actor,x,ctx)=>readMemoryEntry(env,await ctx.memory(false),x.id)},
+  memory_history:{schema:toolSchemas.memory_history,write:false,area:'memory',action:async(env,actor,x,ctx)=>memoryEntryHistory(env,await ctx.memory(false),x.id,x.limit)}
 };
+const canRead=(scopes:readonly string[],area:ToolArea)=>area==='any'?scopes.includes('notes:read')||scopes.includes('memory:read'):scopes.includes(area+':read');
+const canUse=(scopes:readonly string[],area:ToolArea,write:boolean)=>canRead(scopes,area)&&(!write||area==='any'||scopes.includes(area+':write'));
+const noMemory=()=>Promise.reject(new MemoryError('INSUFFICIENT_SCOPE'));
 
-export function createRecalloomServer(env:Env,scopes:string[],actor='oauth-client',onWrite?:()=>void,requestedTool?:RecalloomToolName) {
+/** `memory` builds a trusted MemoryAccess from the verified OAuth token; it is absent
+ * for callers that cannot hold Memory scopes. Tools outside the caller's read scopes are
+ * neither listed nor callable. */
+export function createRecalloomServer(env:Env,scopes:string[],actor='oauth-client',onWrite?:()=>void,requestedTool?:RecalloomToolName,memory:ToolContext['memory']=noMemory) {
   const mcp=new McpServer({name:'recalloom',version:'0.1.0'}, {instructions:SERVER_INSTRUCTIONS,capabilities:{tools:{},resources:{}}});
   // Same canonical Markdown as get_help: MCP clients may discover/read these
   // static resources without accessing D1, Vectorize, or user records.
@@ -254,13 +272,14 @@ export function createRecalloomServer(env:Env,scopes:string[],actor='oauth-clien
     mcp.registerResource('recalloom-help-'+doc.topic,doc.uri,{
       title:doc.title,description:doc.summary,mimeType:'text/markdown'
     },async uri=>{
-      if(!scopes.includes('notes:read'))
-        throw new StorageError('INSUFFICIENT_SCOPE','Reading help requires notes:read');
+      if(!canRead(scopes,'any'))
+        throw new StorageError('INSUFFICIENT_SCOPE','Reading help requires notes:read or memory:read');
       return {contents:[{uri:uri.href,mimeType:'text/markdown',text:doc.content}]};
     });
   }
-  const register=(name:RecalloomToolName,schema:z.ZodTypeAny,write:boolean,action:(input:any)=>Promise<unknown>)=>{
+  const register=(name:RecalloomToolName,schema:z.ZodTypeAny,write:boolean,area:ToolArea,action:(input:any)=>Promise<unknown>)=>{
     if(requestedTool&&requestedTool!==name)return;
+    if(!canRead(scopes,area))return;
     const guidance=TOOL_GUIDANCE[name];
     mcp.registerTool(name,{
       title:guidance.title,
@@ -270,18 +289,18 @@ export function createRecalloomServer(env:Env,scopes:string[],actor='oauth-clien
       annotations:{readOnlyHint:!write,destructiveHint:write&&guidance.destructive,idempotentHint:!write||name==='mutate_tasks'}
     },async (raw:any)=>{
       try {
-        if(!scopes.includes('notes:read')||(write&&!scopes.includes('notes:write')))
+        if(!canUse(scopes,area,write))
           throw new StorageError('INSUFFICIENT_SCOPE',write
-            ? 'This operation requires notes:read and notes:write. Reconnect Recalloom and approve write access on the OAuth consent page.'
-            : 'This operation requires notes:read');
+            ? `This operation requires ${area}:read and ${area}:write. Reconnect Recalloom and approve write access on the OAuth consent page.`
+            : `This operation requires ${area}:read`);
         const data=schema.parse(raw);
         const value=await action(data);
         if(write)onWrite?.();
         return {content:[{type:'text' as const,text:JSON.stringify(value)}],structuredContent:{result:value} as any};
       }catch(error) {
         const message=error instanceof Error?error.message:String(error);
-        const code=error instanceof StorageError?error.code:error instanceof z.ZodError?'INVALID_ARGUMENT':/PATH_CONFLICT|UNIQUE constraint failed: (?:records|folders)\./.test(message)?'PATH_CONFLICT':/FOREIGN KEY constraint failed/.test(message)?'REFERENTIAL_CONFLICT':'OPERATION_FAILED';
-        const retryable=['VERSION_CONFLICT','METADATA_CONFLICT','TASK_ORDER_CONFLICT','ORDER_VERSION_CONFLICT','SNAPSHOT_CHANGED'].includes(code);
+        const code=error instanceof StorageError||error instanceof MemoryError?error.code:error instanceof z.ZodError?'INVALID_ARGUMENT':/PATH_CONFLICT|UNIQUE constraint failed: (?:records|folders)\./.test(message)?'PATH_CONFLICT':/FOREIGN KEY constraint failed/.test(message)?'REFERENTIAL_CONFLICT':'OPERATION_FAILED';
+        const retryable=['VERSION_CONFLICT','METADATA_CONFLICT','TASK_ORDER_CONFLICT','ORDER_VERSION_CONFLICT','SNAPSHOT_CHANGED','STALE_REVISION'].includes(code);
         const details=error instanceof z.ZodError?error.issues.map(issue=>({path:issue.path.join('.'),message:issue.message})):error instanceof StorageError?error.details:undefined;
         const body={code,message,retryable,...(details?{details}:{})};
         return {content:[{type:'text' as const,text:JSON.stringify(body)}],structuredContent:body,isError:true};
@@ -290,7 +309,7 @@ export function createRecalloomServer(env:Env,scopes:string[],actor='oauth-clien
   };
   for(const name of requestedTool?[requestedTool]:Object.keys(toolDefinitions) as RecalloomToolName[]){
     const definition=toolDefinitions[name];
-    register(name,definition.schema,definition.write,input=>definition.action(env,actor,input));
+    register(name,definition.schema,definition.write,definition.area??'notes',input=>definition.action(env,actor,input,{memory}));
   }
   return mcp;
 }

@@ -33,11 +33,14 @@ export function consentForm(
   redirectIsLoopback = false
 ): string {
   const url = new URL(request.url);
-  const writeChecked = scopes.includes('notes:write') ? ' checked' : '';
+  // Native fallback mirrors the Astryx UI; the server validates dependencies on submit.
+  const box = (scope: string, label: string, hint: string) => '<label><input type="checkbox" name="scope" value="' + scope + '"'
+    + (scopes.includes(scope) ? ' checked' : '') + '>' + label + '<small>' + hint + '</small></label>';
   const scopeInputs = '<fieldset><legend>访问权限</legend>'
-    + '<input type="hidden" name="scope" value="notes:read">'
-    + '<label><input type="checkbox" checked disabled>读取知识库（必需）<small>搜索、读取记录、任务及历史版本。</small></label>'
-    + '<label><input type="checkbox" name="scope" value="notes:write"' + writeChecked + '>写入知识库<small>创建、编辑、移动及管理记录和任务。取消勾选即可只读授权。</small></label>'
+    + box('notes:read', '读取知识库', '搜索、读取记录、任务及历史版本。')
+    + box('notes:write', '写入知识库', '创建、编辑、移动及管理记录和任务。需要读取知识库。')
+    + box('memory:read', '读取记忆', '读取正式记忆条目、有效期及审计历史。')
+    + box('memory:write', '写入记忆', '提交经证据约束的记忆更新。不能永久删除。需要读取记忆。')
     + '</fieldset>';
   const publisher = clientDomain
     ? '<p>客户端域名：<strong>' + escapeHtml(clientDomain) + '</strong></p>'
@@ -57,7 +60,7 @@ export function consentForm(
 }
 
 export type ConsentPageData={
- clientName:string;redirectHost:string;handle:string;scopes:readonly string[];
+ clientName:string;redirectHost:string;handle:string;scopes:readonly string[];requestedScopes?:readonly string[];
  error?:string;clientDomain?:string|null;redirectIsLoopback?:boolean;signature:string;
 };
 export async function consentPage(request:Request,assets:Fetcher|undefined,data:ConsentPageData,status:number,callbackOrigin:string){

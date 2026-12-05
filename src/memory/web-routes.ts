@@ -1,0 +1,80 @@
+import {Hono} from 'hono';
+import {z} from 'zod';
+import type {Env} from '../types.js';
+import type {WebSession} from '../web-auth.js';
+import {ownerWebAccess} from './auth.js';
+import {commitMemoryMutation,readMemoryEntry,registerMemorySource} from './store.js';
+import {listMemoryEntries,memoryEntryHistory,withdrawMemoryEntry,restoreMemoryEntry,forgetMemoryEntry,registerKeyAlias} from './manage.js';
+import {memoryTypes,normativeForces,memoryKeySchema} from './model.js';
+import {intervalSchema} from './time.js';
+import {MemoryError} from './access.js';
+
+/* Owner Web API for Memory, mounted under /api/memory. The parent Web API middleware has
+ * already verified the session cookie and same-origin for mutations. Owner input is the
+ * user's own statement, so it is admitted as a manual user-stated/user-corrected source. */
+
+type Vars={webSession:WebSession};
+export const memoryWebApi=new Hono<{Bindings:Env;Variables:Vars}>();
+const noStore={'cache-control':'no-store','x-content-type-options':'nosniff','referrer-policy':'no-referrer'};
+const json=(value:unknown,status:200|201=200)=>Response.json(value,{status,headers:noStore});
+const MAX_BODY=40000;
+async function body<T extends z.ZodTypeAny>(req:Request,schema:T):Promise<z.infer<T>>{
+ if(!(req.headers.get('content-type')??'').toLowerCase().startsWith('application/json'))throw new MemoryError('INVALID_CONTENT_TYPE');
+ const text=await req.text();
+ if(new TextEncoder().encode(text).length>MAX_BODY)throw new MemoryError('PAYLOAD_TOO_LARGE');
+ try{return schema.parse(JSON.parse(text));}catch(e){if(e instanceof SyntaxError)throw new MemoryError('INVALID_JSON');throw e;}
+}
+const access=(c:{env:Env;get:(k:'webSession')=>WebSession})=>ownerWebAccess(c.env,c.get('webSession').id);
+const entryId=(raw:string)=>z.string().uuid().parse(raw);
+const requestId=z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).describe('Client idempotency key; retries with the same key return the original receipt.');
+const memoryContent=z.string().min(1).max(16384);
+
+memoryWebApi.get('/entries',async c=>{
+ const p=new URL(c.req.url).searchParams;
+ return json(await listMemoryEntries(c.env,await access(c),{
+  status:p.get('status')??undefined,type:p.get('type')??undefined,normativeForce:p.get('normativeForce')??undefined,
+  query:p.get('query')??undefined,cursor:p.get('cursor')??undefined,limit:p.has('limit')?Number(p.get('limit')):undefined}));
+});
+memoryWebApi.get('/entries/:id',async c=>json(await readMemoryEntry(c.env,await access(c),entryId(c.req.param('id')))));
+memoryWebApi.get('/entries/:id/history',async c=>json(await memoryEntryHistory(c.env,await access(c),entryId(c.req.param('id')))));
+
+const createInput=z.object({
+ requestId,type:z.enum(memoryTypes),title:z.string().trim().min(1).max(200),content:memoryContent,
+ subjectId:memoryKeySchema.optional(),attributeKey:memoryKeySchema.optional(),qualifierKey:memoryKeySchema.optional(),
+ cardinality:z.enum(['single','multi','none']).default('none'),normativeForce:z.enum(normativeForces).default('none'),time:intervalSchema.optional()
+}).strict();
+/** Owner adds a memory directly. The typed text is the evidence. */
+memoryWebApi.post('/entries',async c=>{
+ const input=await body(c.req.raw,createInput),a=await access(c),sourceId='web:'+input.requestId;
+ await registerMemorySource(c.env,a,{id:sourceId,sourceKind:'manual',basis:'user-stated',content:input.title+'\n\n'+input.content});
+ const {requestId:_,...op}=input;
+ return json(await commitMemoryMutation(c.env,a,{mutationId:sourceId,operations:[{op:'create',...op,sourceIds:[sourceId]}]}),201);
+});
+const changeInput=z.object({
+ requestId,kind:z.enum(['correct','supersede','refine']).describe('correct: the old statement was wrong; supersede: reality changed; refine: more precise, nothing changed in reality.'),
+ expectedStateRevision:z.number().int().min(1),content:memoryContent,title:z.string().trim().min(1).max(200).optional(),
+ reason:z.string().trim().min(1).max(500),normativeForce:z.enum(normativeForces).optional(),time:intervalSchema.optional()
+}).strict().refine(x=>x.kind!=='refine'||!x.time,'refine cannot change validity');
+memoryWebApi.post('/entries/:id/change',async c=>{
+ const id=entryId(c.req.param('id')),input=await body(c.req.raw,changeInput),a=await access(c),sourceId='web:'+input.requestId;
+ await registerMemorySource(c.env,a,{id:sourceId,sourceKind:'manual',basis:input.kind==='correct'?'user-corrected':'user-stated',content:input.content});
+ const {requestId:_,kind,...rest}=input;
+ return json(await commitMemoryMutation(c.env,a,{mutationId:sourceId,operations:[{op:kind,targetId:id,...rest,sourceIds:[sourceId]}]}));
+});
+const stateInput=z.object({expectedStateRevision:z.number().int().min(1),reason:z.string().trim().min(1).max(500)}).strict();
+memoryWebApi.post('/entries/:id/withdraw',async c=>json(await withdrawMemoryEntry(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,stateInput))));
+memoryWebApi.post('/entries/:id/restore',async c=>json(await restoreMemoryEntry(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,stateInput))));
+memoryWebApi.post('/entries/:id/forget',async c=>json(await forgetMemoryEntry(c.env,await access(c),entryId(c.req.param('id')),
+ await body(c.req.raw,z.object({expectedStateRevision:z.number().int().min(1),confirm:z.string(),dryRun:z.boolean().optional()}).strict()))));
+memoryWebApi.post('/aliases',async c=>json(await registerKeyAlias(c.env,await access(c),await body(c.req.raw,z.unknown()))));
+
+/** HTTP status for domain errors. Cross-scope and forgotten IDs are indistinguishable (404). */
+export function memoryErrorStatus(code:string):400|401|403|404|409|413{
+ if(code==='MEMORY_NOT_FOUND')return 404;
+ if(code==='MEMORY_ACCESS_REVOKED')return 401;
+ if(code==='OWNER_REQUIRED'||code==='INSUFFICIENT_SCOPE')return 403;
+ if(code==='PAYLOAD_TOO_LARGE')return 413;
+ if(['STALE_REVISION','IDEMPOTENCY_CONFLICT','IDENTITY_CONFLICT','HISTORY_CONFLICT','SOURCE_ID_CONFLICT','SOURCE_FORGOTTEN',
+  'MEMORY_ALREADY_WITHDRAWN','MEMORY_NOT_WITHDRAWN','MEMORY_NOT_ACTIVE','ALIAS_CYCLE'].includes(code))return 409;
+ return 400;
+}

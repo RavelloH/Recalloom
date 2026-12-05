@@ -169,6 +169,42 @@ async function main(){
   });
   status(blockedWrite,200,'write tool returns structured MCP error');
   assert.match(blockedWrite.body,/INSUFFICIENT_SCOPE/,'read-only OAuth scope must block writes');
+  // Memory scopes: Provider-style request, invalid selections, Memory-only grant and tool isolation.
+  const memoryClient=await json('/oauth/register',{client_name:'Recalloom Memory E2E',redirect_uris:[callback],grant_types:['authorization_code','refresh_token'],response_types:['code'],token_endpoint_auth_method:'none'});
+  status(memoryClient,201,'register Memory client');
+  const memoryUrl=new URL('/authorize',base);
+  for(const [key,value] of Object.entries({client_id:memoryClient.data.client_id,redirect_uri:callback,response_type:'code',
+    scope:'notes:read memory:read memory:write',resource:base+'/mcp',code_challenge:challenge,code_challenge_method:'S256',state:'memory-e2e'}))memoryUrl.searchParams.set(key,value);
+  const memoryPath=memoryUrl.pathname+memoryUrl.search;
+  const memoryConsent=await request(memoryPath);status(memoryConsent,200,'Memory consent');
+  assert.match(memoryConsent.body,/value="memory:read" checked/,'requested Memory read is preselected');
+  assert.match(memoryConsent.body,/value="memory:write" checked/,'requested Memory write is preselected');
+  assert.doesNotMatch(memoryConsent.body,/value="notes:write" checked/,'a Memory-aware notes:read request is not widened to notes:write');
+  const memoryHandle=/<input type="hidden" name="handle" value="([^"]+)"/.exec(memoryConsent.body)?.[1];assert.ok(memoryHandle);
+  const memoryHeaders={cookie:(memoryConsent.headers.get('set-cookie')??'').split(';')[0],origin:base};
+  const approveMemory=async scopes=>formPost(memoryPath,new URLSearchParams([['handle',memoryHandle],['consentSignature',signatureOf(memoryConsent)],
+    ['capToken',await capProof(memoryHandle)],['secret',secret],['decision','approve'],...scopes.map(s=>['scope',s])]),memoryHeaders);
+  status(await approveMemory(['memory:write']),400,'Memory write without Memory read is rejected');
+  status(await approveMemory(['notes:write']),400,'a grant without any read scope is rejected');
+  status(await approveMemory(['memory:read','admin:all']),400,'unknown scopes are rejected');
+  const memoryApproval=await approveMemory(['memory:read']);status(memoryApproval,302,'owner narrows to Memory read only');
+  const memoryCode=new URL(memoryApproval.headers.get('location')??'').searchParams.get('code');assert.ok(memoryCode);
+  const memoryToken=await formPost('/oauth/token',{grant_type:'authorization_code',client_id:memoryClient.data.client_id,redirect_uri:callback,code:memoryCode,code_verifier:verifier,resource:base+'/mcp'});
+  status(memoryToken,200,'exchange Memory-only token');
+  assert.equal(memoryToken.data.scope,'memory:read','Memory-only grant');
+  const memoryRefresh=await formPost('/oauth/token',{grant_type:'refresh_token',client_id:memoryClient.data.client_id,refresh_token:memoryToken.data.refresh_token,resource:base+'/mcp'});
+  status(memoryRefresh,200,'refresh Memory-only token');assert.equal(memoryRefresh.data.scope,'memory:read','refresh does not widen Memory grant');
+  const memoryMcp=(id,method,params)=>request('/mcp',{method:'POST',headers:{authorization:'Bearer '+memoryRefresh.data.access_token,'content-type':'application/json',accept:'application/json, text/event-stream','mcp-protocol-version':'2025-06-18'},
+    body:JSON.stringify({jsonrpc:'2.0',id,method,params})});
+  status(await memoryMcp(10,'initialize',{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'memory-e2e',version:'1.0'}}),200,'Memory-only MCP initializes');
+  const memoryTools=await memoryMcp(11,'tools/list',{});status(memoryTools,200,'Memory-only tools/list');
+  assert.match(memoryTools.body,/"memory_list"/);assert.doesNotMatch(memoryTools.body,/"browse"|"create_folder"/,'knowledge tools hidden without notes:read');
+  const memoryList=await memoryMcp(12,'tools/call',{name:'memory_list',arguments:{}});status(memoryList,200,'memory_list call');
+  assert.match(memoryList.body,/\\"items\\":\[\]/,'Memory list works through the real OAuth grant');
+  const hiddenKnowledge=await memoryMcp(13,'tools/call',{name:'browse',arguments:{}});
+  assert.doesNotMatch(hiddenKnowledge.body,/"items"/,'knowledge tools cannot be called without notes:read');
+  const readOnlyMemory=await request('/mcp',{method:'POST',headers:readMcpHeaders,body:JSON.stringify({jsonrpc:'2.0',id:14,method:'tools/call',params:{name:'memory_list',arguments:{}}})});
+  assert.doesNotMatch(readOnlyMemory.body,/\\"items\\"/,'a knowledge-only grant cannot read Memory');
   // Rate-limit invalid secrets without affecting a successful distinct source.
   // Local tests can choose an isolated synthetic CF source address.
   const limitedConsent=await request(readPath);status(limitedConsent,200,'fresh consent for rate limit');
@@ -188,6 +224,6 @@ async function main(){
     handle:limitedHandle,consentSignature:limitedSignature,capToken:await capProof(limitedHandle),secret:'invalid-password-9',decision:'approve',scope:'notes:read'
   },limitedHeaders);
   status(locked,429,'OAuth secret rate limit');
-  console.log('PASS isolated OAuth E2E: discovery, DCR, consent, bad secret, PKCE, token, MCP, replay, refresh, read-only scope, write guard and rate limiting');
+  console.log('PASS isolated OAuth E2E: discovery, DCR, consent, bad secret, PKCE, token, MCP, replay, refresh, read-only scope, write guard, Memory scopes and rate limiting');
 }
 main().catch(err=>{console.error(err);process.exitCode=1;});
