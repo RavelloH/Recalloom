@@ -4,7 +4,8 @@ import { createMcpHandler } from '@modelcontextprotocol/server';
 import { createRecalloomServer } from './mcp.js';
 import {handleMcpRequest,MCP_MAX_REQUEST_BODY_SIZE} from './mcp-http.js';
 import { processIndexJobs } from './search.js';
-import {drainIndexJobs,cleanupIndexVectors} from './indexing.js';
+import {cleanupIndexVectors} from './indexing.js';
+import {scheduleIndexWork,consumeIndexWake} from './index-scheduler.js';
 import {pruneIndexRuns} from './index-observability.js';
 import {processVectorDeleteJobs} from './lifecycle.js';
 import { webApi } from './web-api.js';
@@ -132,7 +133,7 @@ function provider(env:Env,request:Request){
         // invoking this factory. Discovery and legacy clients keep the full catalog.
         const name=mcpRequest.headers.get('Mcp-Name');
         const requestedTool=mcpRequest.headers.get('MCP-Protocol-Version')==='2026-07-28'&&mcpRequest.headers.get('Mcp-Method')==='tools/call'&&name&&Object.hasOwn(TOOL_GUIDANCE,name)?name as RecalloomToolName:undefined;
-        const handler=createMcpHandler(()=>createRecalloomServer(requestEnv,scopes,'grant:'+String(props.actorId??'unknown'),()=>ctx.waitUntil(drainIndexJobs(requestEnv).catch(e=>console.error('MCP indexing failed',e))),requestedTool),{legacy:'stateless',maxRequestBodySize:MCP_MAX_REQUEST_BODY_SIZE});
+        const handler=createMcpHandler(()=>createRecalloomServer(requestEnv,scopes,'grant:'+String(props.actorId??'unknown'),()=>ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('MCP indexing failed',e))),requestedTool),{legacy:'stateless',maxRequestBodySize:MCP_MAX_REQUEST_BODY_SIZE});
         return handleMcpRequest(handler,mcpRequest);
       }
     },
@@ -167,12 +168,18 @@ export default {
   async fetch(request:Request,env:Env,ctx:ExecutionContext){
     const response=await provider(env,request).fetch(request,env,ctx);
     if(new URL(request.url).pathname.startsWith('/api/')&&!new URL(request.url).pathname.startsWith('/api/auth/')&&!['GET','HEAD','OPTIONS'].includes(request.method)&&response.status<400)
-      ctx.waitUntil(drainIndexJobs(env).catch(e=>console.error('Background indexing failed',e)));
+      ctx.waitUntil(scheduleIndexWork(env).catch(e=>console.error('Background indexing failed',e)));
     return response;
+  },
+  async queue(batch:MessageBatch<unknown>,env:Env){
+    for(const message of batch.messages){
+      try{await consumeIndexWake(env,message.body);message.ack();}
+      catch(error){console.error('Recalloom queue indexing failed',error);message.retry();}
+    }
   },
   scheduled(event:ScheduledController,env:Env,ctx:ExecutionContext){
     ctx.waitUntil(processVectorDeleteJobs(env,5).then(x=>console.log('Recalloom vector cleanup',JSON.stringify(x))).catch(e=>console.error('Recalloom vector cleanup failed',e)));
-    ctx.waitUntil(processIndexJobs(env,5).then(x=>console.log('Recalloom indexing',JSON.stringify(x))).catch(e=>console.error('Recalloom indexing failed',e)));
+    ctx.waitUntil((env.INDEX_QUEUE?scheduleIndexWork(env):processIndexJobs(env,5)).catch(e=>console.error('Recalloom indexing failed',e)));
     ctx.waitUntil(cleanupIndexVectors(env).catch(e=>console.error('Index maintenance failed',e)));
     const time=new Date(event.scheduledTime);
     if(time.getUTCHours()===0&&time.getUTCMinutes()===0)ctx.waitUntil(pruneIndexRuns(env).catch(e=>console.error('Index history cleanup failed',e)));

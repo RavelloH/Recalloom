@@ -32,9 +32,22 @@ type Job = {
 };
 const iso = () => new Date().toISOString();
 const MIN_NEXT_JOB_BUDGET_MS = 20_000;
+const EMBEDDING_BATCH_SIZE = 8;
+// Keep D1 calls bounded per invocation, even for a document with hundreds of chunks.
+const MAX_EMBEDDING_BATCHES = 12;
+const VECTOR_BATCH_SIZE = 32;
+const MAX_VECTOR_BATCHES = 8;
+class IndexYield extends Error {}
+const validVector=(value:unknown):value is number[]=>Array.isArray(value)&&
+  value.length===EMBEDDING_DIMENSIONS&&value.every(x=>typeof x==='number'&&Number.isFinite(x));
+export async function embeddingInputHash(input:string){
+  return sha256(JSON.stringify([EMBEDDING_MODEL,EMBEDDING_DIMENSIONS,1,input]));
+}
 export async function cleanupIndexVectors(env: Env) {
   const rows = (await env.DB.prepare(
-    'SELECT id,chunk_ids FROM index_vector_garbage WHERE not_before<=? LIMIT 10'
+    `SELECT g.id,g.chunk_ids FROM index_vector_garbage g WHERE g.not_before<=?
+      AND NOT EXISTS(SELECT 1 FROM index_upload_checkpoints p JOIN index_jobs j ON j.record_id=p.record_id
+        WHERE p.plan_id=g.id AND p.generation=j.generation) LIMIT 10`
   ).bind(iso()).all<{ id: string; chunk_ids: string }>()).results;
   for (const row of rows) try {
     const ids = JSON.parse(row.chunk_ids) as string[];
@@ -80,6 +93,7 @@ export async function processIndexJobs(
       continue;
     }
     let total = 0;
+    let madeProgress = false;
     let expired = false;
     const budget = new AbortController();
     const checkBudget = () => {
@@ -146,40 +160,138 @@ export async function processIndexJobs(
            ORDER BY chunk_index`
         ).bind(job.record_id, job.revision).all<{ id: string }>()).results;
         total = rows.length;
-        const stored = rows.length ? await withinBudget(() => env.VECTORIZE.getByIds(rows.map(row => row.id))) : [];
+        // Tag classification uses a bounded leading sample, not every vector.
+        const sample=rows.slice(0,3);
+        const stored = sample.length ? await withinBudget(() => env.VECTORIZE.getByIds(sample.map(row => row.id))) : [];
         const byId = new Map(stored.map(row => [row.id, row]));
-        if (stored.length !== rows.length || rows.some(row => !byId.get(row.id)?.values?.length))
+        if (stored.length !== sample.length || sample.some(row => !validVector(Array.from(byId.get(row.id)?.values??[]))))
           throw new StorageError('INDEX_VECTORS_PENDING');
-        vectors = rows.map(row => Array.from(byId.get(row.id)!.values) as number[]);
+        vectors = sample.map(row => Array.from(byId.get(row.id)!.values) as number[]);
       } else {
-        const old = (await env.DB.prepare(
-          'SELECT chunk_id FROM search_chunks WHERE record_id=?'
-        ).bind(record.id).all<{ chunk_id: string }>()).results.map(row => row.chunk_id);
+        const oldRows = (await env.DB.prepare(
+          'SELECT chunk_id,embedding_hash FROM search_chunks WHERE record_id=?'
+        ).bind(record.id).all<{chunk_id:string;embedding_hash:string|null}>()).results;
+        const old=oldRows.map(row=>row.chunk_id);
         const spans = record.status === 'archived'
           ? [] : paragraphChunkSpans(record.name + '\n' + record.content);
         const chunks = spans.map(span=>span.text);
         const bodyOffset=record.name.length+1;
         total = chunks.length;
-        await progress('embedding', 0);
-        for (let i = 0; i < chunks.length; i += 8) {
-          vectors.push(...await withinBudget(() => embed(env, chunks.slice(i, i + 8).map(
-            chunk => 'title: ' + record.name.replace(/\.md$/i, '') + ' | text: ' + chunk
-          ))));
-          await progress('embedding', Math.min(i + 8, total));
+        const inputs=chunks.map(chunk=>'title: '+record.name.replace(/\.md$/i,'')+' | text: '+chunk);
+        const hashes=await Promise.all(inputs.map(embeddingInputHash));
+        const byHash=new Map<string,number[]>();
+        const previous=new Map<string,string>();
+        for(const row of oldRows)if(row.embedding_hash)previous.set(row.embedding_hash,row.chunk_id);
+        // Remove superseded checkpoints only under the current job's lease.
+        await tagBatch(env,[
+          tagGuard(env,guardCondition,guardArgs(record.name)),
+          env.DB.prepare('DELETE FROM index_embedding_checkpoints WHERE record_id=? AND generation<>?').bind(record.id,job.generation),
+          env.DB.prepare('DELETE FROM index_upload_checkpoints WHERE record_id=? AND generation<>?').bind(record.id,job.generation)
+        ]);
+        const staged=(await env.DB.prepare(
+          'SELECT embedding_hash,vector FROM index_embedding_checkpoints WHERE record_id=? AND generation=?'
+        ).bind(record.id,job.generation).all<{embedding_hash:string;vector:string}>()).results;
+        for(const row of staged){
+          try{const vector:unknown=JSON.parse(row.vector);if(validVector(vector))byHash.set(row.embedding_hash,vector);}catch{/* Recompute corrupt temporary data. */}
         }
-        const prefix = (await sha256(record.id + ':' + job.generation + ':' + token)).slice(0, 40);
-        const ids = chunks.map((_, i) => prefix + ':' + i);
-        if (ids.length) await env.DB.prepare(
-          'INSERT INTO index_vector_garbage(id,chunk_ids,not_before) VALUES(?,?,?)'
-        ).bind(token, JSON.stringify(ids), new Date(start + 3_600_000).toISOString()).run();
-
+        let completed=hashes.filter(hash=>byHash.has(hash)).length;
+        await progress('embedding',completed);
+        const missing=[...new Map(hashes.map((hash,i)=>[hash,inputs[i]!])).entries()].filter(([hash])=>!byHash.has(hash));
+        let batchCount=0;
+        for(let i=0;i<missing.length;i+=EMBEDDING_BATCH_SIZE){
+          if(batchCount>=MAX_EMBEDDING_BATCHES||(batchCount>0&&deadline-Date.now()<1500))
+            throw new IndexYield('Embedding checkpoint saved; continuation required');
+          checkBudget();
+          const batch=missing.slice(i,i+EMBEDDING_BATCH_SIZE);
+          const reusable=batch.filter(([hash])=>previous.has(hash));
+          if(reusable.length){
+            try{
+              const stored=await withinBudget(()=>env.VECTORIZE.getByIds(reusable.map(([hash])=>previous.get(hash)!)));
+              const values=new Map(stored.map(row=>[row.id,Array.from(row.values??[])]));
+              for(const [hash] of reusable){
+                const vector=values.get(previous.get(hash)!);
+                if(validVector(vector))byHash.set(hash,vector);
+              }
+            }catch(error){if(expired)throw error;/* Missing old values are safe to recompute. */}
+          }
+          const fresh=batch.filter(([hash])=>!byHash.has(hash));
+          if(fresh.length){
+            const computed=await withinBudget(()=>embed(env,fresh.map(([,input])=>input)));
+            for(const [j,[hash]] of fresh.entries())byHash.set(hash,computed[j]!);
+          }
+          checkBudget();
+          completed=hashes.filter(hash=>byHash.has(hash)).length;
+          await tagBatch(env,[
+            tagGuard(env,guardCondition,guardArgs(record.name)),
+            ...batch.map(([hash])=>env.DB.prepare(
+              'INSERT INTO index_embedding_checkpoints(record_id,generation,embedding_hash,vector) VALUES(?,?,?,?) ON CONFLICT(record_id,generation,embedding_hash) DO UPDATE SET vector=excluded.vector'
+            ).bind(record.id,job.generation,hash,JSON.stringify(byHash.get(hash)!))),
+            env.DB.prepare('UPDATE index_jobs SET stage=?,completed_chunks=?,total_chunks=? WHERE id=? AND generation=? AND lease_token=?')
+              .bind('embedding',completed,total,job.id,job.generation,token)
+          ]);
+          madeProgress=true;
+          batchCount++;
+        }
+        vectors=hashes.map(hash=>byHash.get(hash)!);
+        let uploadPlan=await env.DB.prepare(
+          'SELECT plan_id,prefix,total,uploaded,verified FROM index_upload_checkpoints WHERE record_id=? AND generation=?'
+        ).bind(record.id,job.generation).first<{plan_id:string;prefix:string;total:number;uploaded:number;verified:number}>();
+        if(!uploadPlan){
+          const prefix=(await sha256(record.id+':'+job.generation+':'+token)).slice(0,40);
+          uploadPlan={plan_id:token,prefix,total,uploaded:0,verified:0};
+          const plannedIds=chunks.map((_,i)=>prefix+':'+i);
+          await tagBatch(env,[
+            tagGuard(env,guardCondition,guardArgs(record.name)),
+            env.DB.prepare('INSERT INTO index_upload_checkpoints(record_id,generation,plan_id,prefix,total) VALUES(?,?,?,?,?)')
+              .bind(record.id,job.generation,token,prefix,total),
+            ...(plannedIds.length?[env.DB.prepare('INSERT INTO index_vector_garbage(id,chunk_ids,not_before) VALUES(?,?,?)')
+              .bind(token,JSON.stringify(plannedIds),new Date(start+3_600_000).toISOString())]:[])
+          ]);
+        }
+        if(uploadPlan.total!==total)throw new StorageError('INDEX_SUPERSEDED');
+        const activePlan=uploadPlan;
+        const ids=chunks.map((_,i)=>activePlan.prefix+':'+i);
+        const saveWatermark=async (column:'uploaded'|'verified',count:number)=>{
+          checkBudget();
+          await tagBatch(env,[
+            tagGuard(env,guardCondition,guardArgs(record.name)),
+            env.DB.prepare('UPDATE index_upload_checkpoints SET '+column+'=? WHERE record_id=? AND generation=? AND plan_id=?')
+              .bind(count,record.id,job.generation,activePlan.plan_id),
+            env.DB.prepare('UPDATE index_jobs SET stage=?,completed_chunks=?,total_chunks=? WHERE id=? AND generation=? AND lease_token=?')
+              .bind(column==='uploaded'?'uploading':'verifying',count,total,job.id,job.generation,token)
+          ]);
+          madeProgress=true;
+        };
         const upload = async () => {
-          await progress('uploading', 0);
-          for (let i = 0; i < ids.length; i += 8)
-            await withinBudget(() => env.VECTORIZE.upsert(ids.slice(i, i + 8).map((id, j) => ({
-              id, values: vectors[i + j]!,
-              metadata: { record_id: record.id, revision: record.revision, chunk_index: i + j }
+          await progress('uploading',activePlan.uploaded);
+          let vectorBatches=0;
+          const nextBatch=()=>{
+            if(vectorBatches>=MAX_VECTOR_BATCHES||(vectorBatches>0&&ids.length>VECTOR_BATCH_SIZE&&deadline-Date.now()<1500))
+              throw new IndexYield('Vector checkpoint saved; continuation required');
+            checkBudget();vectorBatches++;
+          };
+          for(let i=activePlan.uploaded;i<ids.length;i+=VECTOR_BATCH_SIZE){
+            nextBatch();
+            await withinBudget(()=>env.VECTORIZE.upsert(ids.slice(i,i+VECTOR_BATCH_SIZE).map((id,j)=>({
+              id,values:vectors[i+j]!,
+              metadata:{record_id:record.id,revision:record.revision,chunk_index:i+j}
             }))));
+            await saveWatermark('uploaded',Math.min(i+VECTOR_BATCH_SIZE,total));
+          }
+          await progress('verifying',activePlan.verified);
+          for(let i=activePlan.verified;i<ids.length;i+=VECTOR_BATCH_SIZE){
+            nextBatch();
+            const expected=ids.slice(i,i+VECTOR_BATCH_SIZE);
+            const stored=await withinBudget(()=>env.VECTORIZE.getByIds(expected));
+            const byId=new Map(stored.map(item=>[item.id,item]));
+            if(expected.some((id,j)=>{
+              const item=byId.get(id);
+              return !item||!validVector(Array.from(item.values??[]))||
+                (item.metadata!=null&&(item.metadata.record_id!==record.id||
+                  Number(item.metadata.revision)!==record.revision||Number(item.metadata.chunk_index)!==i+j));
+            }))throw new StorageError('INDEX_VECTORS_PENDING');
+            await saveWatermark('verified',Math.min(i+VECTOR_BATCH_SIZE,total));
+          }
           checkBudget();
           const statements = [
             tagGuard(env, guardCondition, guardArgs(record.name)),
@@ -187,32 +299,32 @@ export async function processIndexJobs(
           ];
           for (let i = 0; i < chunks.length; i++)
             statements.push(env.DB.prepare(
-              'INSERT INTO search_chunks(chunk_id,record_id,revision,chunk_index,content,source_start,source_end) VALUES(?,?,?,?,?,?,?)'
+              'INSERT INTO search_chunks(chunk_id,record_id,revision,chunk_index,content,source_start,source_end,embedding_hash) VALUES(?,?,?,?,?,?,?,?)'
             ).bind(ids[i], record.id, record.revision, i, chunks[i],
-              Math.max(0,spans[i]!.start-bodyOffset),Math.max(0,spans[i]!.end-bodyOffset)));
+              Math.max(0,spans[i]!.start-bodyOffset),Math.max(0,spans[i]!.end-bodyOffset),hashes[i]));
           if (old.length) statements.push(env.DB.prepare(
             'INSERT INTO index_vector_garbage(id,chunk_ids,not_before) VALUES(?,?,?)'
           ).bind(token + '-old', JSON.stringify(old), iso()));
           if (ids.length) statements.push(
-            env.DB.prepare('DELETE FROM index_vector_garbage WHERE id=?').bind(token)
+            env.DB.prepare('DELETE FROM index_vector_garbage WHERE id=?').bind(activePlan.plan_id)
           );
+          statements.push(env.DB.prepare(
+            'DELETE FROM index_embedding_checkpoints WHERE record_id=? AND generation=?'
+          ).bind(record.id,job.generation));
+          statements.push(env.DB.prepare(
+            'DELETE FROM index_upload_checkpoints WHERE record_id=? AND generation=?'
+          ).bind(record.id,job.generation));
           statements.push(env.DB.prepare(
             `UPDATE index_jobs SET stage='tagging',indexed_revision=?,
              vector_generation=?,completed_chunks=?,total_chunks=? WHERE id=? AND lease_token=?`
           ).bind(record.revision, job.generation, total, total, job.id, token));
           await tagBatch(env, statements);
         };
-        // The newly embedded raw vectors can be queried while upserts proceed.
-        const tagWork = record.status === 'archived'
-          ? Promise.resolve(null)
-          : withinBudget(() => prepareDocumentTags(env, record.id, vectors, {}, budget.signal));
-        const settled = await withinBudget(() => Promise.allSettled([upload(), tagWork]));
-        const failed = settled.find((part): part is PromiseRejectedResult =>
-          part.status === 'rejected');
-        if (failed) throw failed.reason;
-        const plan = (settled[1] as PromiseFulfilledResult<
-          Awaited<ReturnType<typeof prepareDocumentTags>> | null
-        >).value;
+        // Publish the semantic index independently before preparing tags.
+        // A tag failure retains the existing tagging retry stage.
+        await upload();
+        const plan=record.status==='archived'?null:
+          await withinBudget(()=>prepareDocumentTags(env,record.id,vectors,{},budget.signal));
         checkBudget();
         await completeIndex(env, job, token, record.name, guardCondition, guardArgs, plan);
         await logRun(env, token, job, 'done', total, Date.now() - start, null);
@@ -227,19 +339,27 @@ export async function processIndexJobs(
       await logRun(env, token, job, 'done', total, Date.now() - start, null);
       results.push({ id: job.id, chunks: total });
     } catch (error) {
+      if(error instanceof IndexYield){
+        await env.DB.prepare(
+          `UPDATE index_jobs SET state='pending',attempts=0,last_error=NULL,next_retry_at=NULL,
+           lease_token=NULL,lease_expires_at=NULL WHERE id=? AND lease_token=?`
+        ).bind(job.id,token).run();
+        results.push({id:job.id,skipped:'yielded'});
+        continue;
+      }
       const superseded = error instanceof StorageError &&
         (error.code === 'INDEX_SUPERSEDED' || error.code === 'METADATA_CONFLICT');
       const message = error instanceof Error ? error.message : String(error);
       await env.DB.prepare(
         `UPDATE index_jobs SET
          state=CASE WHEN generation<>? THEN 'pending'
-           WHEN attempts>=5 THEN 'failed' ELSE 'retry' END,
-         attempts=CASE WHEN generation<>? THEN 0 ELSE attempts END,
+           WHEN ?=0 AND attempts>=5 THEN 'failed' ELSE 'retry' END,
+         attempts=CASE WHEN generation<>? THEN 0 WHEN ?=1 THEN 1 ELSE attempts END,
          stage=CASE WHEN generation=? AND vector_generation=generation
            AND indexed_revision=revision THEN 'tagging' ELSE 'queued' END,
-         next_retry_at=CASE WHEN generation<>? OR attempts>=5 THEN NULL ELSE ? END,
+         next_retry_at=CASE WHEN generation<>? OR (?=0 AND attempts>=5) THEN NULL ELSE ? END,
          last_error=?,lease_token=NULL,lease_expires_at=NULL WHERE id=? AND lease_token=?`
-      ).bind(job.generation, job.generation, job.generation, job.generation,
+      ).bind(job.generation, Number(madeProgress), job.generation, Number(madeProgress), job.generation, job.generation, Number(madeProgress),
         new Date(Date.now() + Math.min(3600, 30 * 2 ** job.attempts) * 1000).toISOString(),
         superseded ? null : message.slice(0, 800), job.id, token).run();
       await logRun(env, token, job, superseded ? 'superseded' : 'failed',

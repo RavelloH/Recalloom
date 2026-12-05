@@ -44,6 +44,14 @@ pnpm exec wrangler vectorize create recalloom --dimensions=512 --metric=cosine
 
 这两个值是 Cloudflare 资源 ID，**不是登录密钥**。
 
+可选：使用 Cloudflare Queues 加快后台索引。先在同一账户创建一个专用于 Recalloom 的队列：
+
+```bash
+pnpm exec wrangler queues create recalloom-index
+```
+
+将构建变量 `RECALLOOM_INDEX_QUEUE` 设为该队列名称。部署脚本会生成生产者和消费者绑定；已有实例不设置此变量即可继续使用原有调度。队列仅合并唤醒 D1 中的持久任务，不包含正文或向量；发送失败时退回有限的后台执行，定时任务保留恢复职责。不读取账户资源用量，也不要求额外 API 权限。
+
 Worker 创建后，在其 **Settings → Variables and Secrets** 中添加运行时 **Secret**：
 
 - `MAIN_SECRET`：用于网页登录、批准 MCP 客户端授权及派生会话签名密钥。请使用高强度随机值，妥善保管。未设置时回退至 `MCP_AUTH_SECRET`；同时配置时以 `MAIN_SECRET` 为准。迁移变量名并保留相同的值可延续现有有效会话，更换有效密钥会使网页登录会话失效。

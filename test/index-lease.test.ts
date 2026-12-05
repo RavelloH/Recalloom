@@ -8,6 +8,7 @@ import {createFolder,createRecord,editRecord,updateMeta,readRecord} from '../src
 import {previewDeleteFolder,deleteFolder} from '../src/lifecycle.js';
 import type {Env} from '../src/types.js';
 import {search} from '../src/search.js';
+import {scheduleIndexWork,consumeIndexWake,type IndexWakeMessage} from '../src/index-scheduler.js';
 
 function fixture(){
  const sql=new DatabaseSync(':memory:');sql.exec('PRAGMA foreign_keys=ON');
@@ -224,4 +225,122 @@ test('candidate prefixes preserve late body matches and authoritative line range
  assert.ok(row.snippet.includes('命中尾部正文'));
  const raw=await readRecord(f.env,row.id,{revision:row.revision,lineStart:row.lineStart,maxLines:row.lineEnd!-row.lineStart!+1});
  assert.ok('content' in raw&&raw.content.includes('LATE_MATCH_8192'));
+});
+
+test('new-generation exact inputs reuse published vectors without embedding',async()=>{
+ const f=fixture(),record=await createRecord(f.env,{name:'reuse.md',content:'stable body'});
+ await processIndexJobs(f.env,1);
+ const first=f.embeddings.length;
+ const old=[...f.vectors.keys()];
+ await retryIndex(f.env,record.id,true);
+ await processIndexJobs(f.env,1);
+ assert.equal(f.embeddings.length,first);
+ assert.equal(f.sql.prepare('SELECT state FROM index_jobs').get()!.state,'done');
+ assert.equal(f.sql.prepare('SELECT COUNT(*) AS n FROM index_embedding_checkpoints').get()!.n,0);
+ assert.ok(f.sql.prepare('SELECT embedding_hash FROM search_chunks').get()!.embedding_hash);
+ await cleanupIndexVectors(f.env);
+ assert.ok(old.every(id=>!f.vectors.has(id)));
+ assert.equal(f.vectors.size,1);
+});
+test('failed embedding batch resumes from durable checkpoints without repeating completed inputs',async()=>{
+ const f=fixture(),body=Array.from({length:30},(_,i)=>('section-'+i+' '+String(i%10).repeat(800)+'\n\n')).join('');
+ const record=await createRecord(f.env,{name:'resume.md',content:body});
+ let calls=0;
+ f.onEmbed(async()=>{if(++calls===2)throw Error('temporary model failure');});
+ await processIndexJobs(f.env,1);
+ const saved=f.sql.prepare('SELECT COUNT(*) AS n FROM index_embedding_checkpoints').get()!.n;
+ assert.equal(saved,8);
+ const firstInputs=new Set(f.embeddings[0]!.input.input);
+ await retryIndex(f.env,record.id);
+ f.onEmbed();
+ const before=f.embeddings.length;
+ await processIndexJobs(f.env,1);
+ assert.equal(f.sql.prepare('SELECT state FROM index_jobs').get()!.state,'done');
+ assert.ok(f.embeddings.slice(before).flatMap(x=>x.input.input).every(x=>!firstInputs.has(x)));
+ assert.equal(f.sql.prepare('SELECT COUNT(*) AS n FROM index_embedding_checkpoints').get()!.n,0);
+});
+test('large embedding work yields with durable progress and no failure budget charge',async()=>{
+ const f=fixture(),body=Array.from({length:110},(_,i)=>('section-'+i+' '+String(i%10).repeat(800)+'\n\n')).join('');
+ await createRecord(f.env,{name:'large.md',content:body});
+ const first=await processIndexJobs(f.env,1);
+ assert.equal(first.results[0]?.skipped,'yielded');
+ assert.equal(f.sql.prepare('SELECT state FROM index_jobs').get()!.state,'pending');
+ assert.equal(f.sql.prepare('SELECT attempts FROM index_jobs').get()!.attempts,0);
+ assert.equal(f.sql.prepare('SELECT COUNT(*) AS n FROM index_embedding_checkpoints').get()!.n,96);
+ const seen=new Set(f.embeddings.flatMap(x=>x.input.input));
+ const before=f.embeddings.length;
+ await processIndexJobs(f.env,1);
+ assert.equal(f.sql.prepare('SELECT state FROM index_jobs').get()!.state,'done');
+ assert.ok(f.embeddings.slice(before).flatMap(x=>x.input.input).every(x=>!seen.has(x)));
+});
+
+test('accepted upload batches resume with the same IDs and without re-embedding',async()=>{
+ const f=fixture(),body=Array.from({length:45},(_,i)=>('section-'+i+' '+String(i%10).repeat(800)+'\n\n')).join('');
+ const record=await createRecord(f.env,{name:'upload.md',content:body});
+ const upsert=f.env.VECTORIZE.upsert;
+ let calls=0;
+ f.env.VECTORIZE.upsert=async values=>{if(++calls===2)throw Error('upload interrupted');return upsert(values);};
+ await processIndexJobs(f.env,1);
+ assert.equal(f.sql.prepare('SELECT uploaded FROM index_upload_checkpoints').get()!.uploaded,32);
+ const existing=[...f.vectors.keys()],embeds=f.embeddings.length;
+ f.sql.prepare("UPDATE index_vector_garbage SET not_before='2000-01-01'").run();
+ await cleanupIndexVectors(f.env);
+ assert.deepEqual([...f.vectors.keys()],existing,'protect unpublished but active upload plan');
+ await retryIndex(f.env,record.id);
+ f.env.VECTORIZE.upsert=async values=>{
+  assert.ok(values.every(v=>!existing.includes(v.id)));
+  return upsert(values);
+ };
+ await processIndexJobs(f.env,1);
+ assert.equal(f.sql.prepare('SELECT state FROM index_jobs').get()!.state,'done');
+ assert.equal(f.embeddings.length,embeds);
+ assert.ok(existing.every(id=>f.vectors.has(id)));
+ assert.equal(f.sql.prepare('SELECT COUNT(*) AS n FROM index_upload_checkpoints').get()!.n,0);
+});
+test('publication waits for readable vectors and retry does not repeat accepted uploads',async()=>{
+ const f=fixture(),record=await createRecord(f.env,{name:'visibility.md',content:'body'});
+ const get=f.env.VECTORIZE.getByIds;
+ f.env.VECTORIZE.getByIds=async()=>[];
+ await processIndexJobs(f.env,1);
+ assert.equal(f.sql.prepare('SELECT COUNT(*) AS n FROM search_chunks').get()!.n,0);
+ assert.equal(f.sql.prepare('SELECT uploaded FROM index_upload_checkpoints').get()!.uploaded,1);
+ await retryIndex(f.env,record.id);
+ f.env.VECTORIZE.getByIds=get;
+ f.env.VECTORIZE.upsert=async()=>{throw Error('unexpected repeated upload');};
+ await processIndexJobs(f.env,1);
+ assert.equal(f.sql.prepare('SELECT state FROM index_jobs').get()!.state,'done');
+ assert.equal(f.embeddings.length,1);
+});
+test('queue coalesces writes and ignores duplicate or superseded wake messages',async()=>{
+ const f=fixture(),messages:IndexWakeMessage[]=[];
+ f.env.INDEX_QUEUE={send:async(message:IndexWakeMessage)=>{messages.push(message);}} as unknown as Env['INDEX_QUEUE'];
+ await createRecord(f.env,{name:'first.md',content:'one'});
+ await createRecord(f.env,{name:'second.md',content:'two'});
+ await Promise.all([scheduleIndexWork(f.env),scheduleIndexWork(f.env),scheduleIndexWork(f.env)]);
+ assert.equal(messages.length,1);
+ assert.equal(f.embeddings.length,0);
+ const wake=messages[0]!;
+ await consumeIndexWake(f.env,wake);
+ await consumeIndexWake(f.env,wake);
+ assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM index_jobs WHERE state='done'").get()!.n,2);
+ assert.equal(messages.length,1);
+ assert.equal(f.embeddings.length,2);
+});
+test('queue send failure and expired wake recover without losing durable jobs',async()=>{
+ const f=fixture();
+ await createRecord(f.env,{name:'fallback.md',content:'one'});
+ f.env.INDEX_QUEUE={send:async()=>{throw Error('queue unavailable');}} as unknown as Env['INDEX_QUEUE'];
+ await scheduleIndexWork(f.env);
+ assert.equal(f.sql.prepare('SELECT state FROM index_jobs').get()!.state,'done');
+ const record=await createRecord(f.env,{name:'expired.md',content:'two'});
+ const messages:IndexWakeMessage[]=[];
+ f.env.INDEX_QUEUE={send:async(message:IndexWakeMessage)=>{messages.push(message);}} as unknown as Env['INDEX_QUEUE'];
+ await scheduleIndexWork(f.env);
+ f.sql.prepare("UPDATE index_wake SET expires_at='2000-01-01'").run();
+ await scheduleIndexWork(f.env);
+ assert.equal(messages.length,2);
+ await consumeIndexWake(f.env,messages[0]!);
+ assert.equal(f.sql.prepare('SELECT state FROM index_jobs WHERE record_id=?').get(record.id)!.state,'pending');
+ await consumeIndexWake(f.env,messages[1]!);
+ assert.equal(f.sql.prepare('SELECT state FROM index_jobs WHERE record_id=?').get(record.id)!.state,'done');
 });
