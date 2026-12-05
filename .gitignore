@@ -31,3 +31,7 @@ AGENTS.md
 /output/playwright/
 /web/.tanstack/
 /web/public/cap-wasm/
+
+# Python bytecode (Hermes provider integration)
+__pycache__/
+*.pyc

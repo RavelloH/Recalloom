@@ -1,0 +1,224 @@
+"""Unit tests for the Recalloom Hermes provider with a fake server (stdlib unittest).
+Run: python -m unittest discover -s integrations/hermes/tests -t integrations/hermes"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from recalloom import RecalloomMemoryProvider  # noqa: E402
+from recalloom.client import RecalloomError, TokenStore  # noqa: E402
+from recalloom.worker import defer_all  # noqa: E402
+
+
+class FakeServer:
+    """Records Provider REST calls; scripted responses per path."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, str, dict]] = []
+        self.fail: dict[str, list[RecalloomError]] = {}
+        self.candidate_sets = 0
+        self.pending: list[dict] = []
+
+    def call(self, method, path, body=None, timeout=10.0):
+        self.calls.append((method, path, body or {}))
+        if self.fail.get(path):
+            raise self.fail[path].pop(0)
+        if path == 'context/search':
+            return {'items': [{'id': '11111111-1111-4111-8111-111111111111', 'semanticRevision': 2}],
+                    'rendered': '<recalloom-memory>\n- Atlas: 16GB\n</recalloom-memory>'}
+        if path == 'interactions/append':
+            self.pending.extend(body['messages'])
+            return {'accepted': len(body['messages'])}
+        if path == 'mutations/candidates':
+            if not self.pending:
+                return {'candidateSetId': None}
+            self.candidate_sets += 1
+            ids = [f'm{i + 1}' for i in range(len(self.pending))]
+            return {'candidateSetId': f'00000000-0000-4000-8000-{self.candidate_sets:012d}',
+                    'prompt': [{'role': 'system', 'content': 'x'}, {'role': 'user', 'content': json.dumps({'messages': [{'id': i} for i in ids]})}]}
+        if path == 'mutations/commit':
+            self.pending = []
+            return {'mutationId': 'cs:x', 'items': []}
+        raise AssertionError(path)
+
+    def paths(self):
+        return [p for _, p, _ in self.calls]
+
+    def last_commit(self):
+        return [b for _, p, b in self.calls if p == 'mutations/commit'][-1]
+
+
+class ProviderTests(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        os.environ.update({'RECALLOOM_BASE_URL': 'https://recalloom.test', 'RECALLOOM_CLIENT_ID': 'client', 'RECALLOOM_REFRESH_TOKEN': 'seed'})
+        self.server = FakeServer()
+        self.replies: list[str] = []
+        self.model_calls = 0
+
+        def llm(prompt):
+            self.model_calls += 1
+            if not self.replies:
+                raise TimeoutError('model down')
+            return self.replies.pop(0)
+        self.provider = RecalloomMemoryProvider(llm=llm, client=self.server, autostart=False)
+
+    def tearDown(self):
+        self.provider.shutdown()
+        self.home.cleanup()
+
+    def init(self, context='primary'):
+        self.provider.initialize('session-1', hermes_home=self.home.name, platform='cli', agent_context=context)
+        return self.provider._worker
+
+    def turn(self, user='Atlas 升级到了 16GB', reply='好的', **author):
+        self.provider.on_turn_start(1, user, previous_message='', **author)
+        injected = self.provider.prefetch(user, session_id='session-1')
+        self.provider.sync_turn(user, reply, session_id='session-1', turn_author=author.get('turn_author'))
+        return injected
+
+    def test_turn_flow_persists_locally_then_uploads_and_curates_once(self):
+        worker = self.init()
+        injected = self.turn()
+        self.assertIn('<recalloom-memory>', injected)
+        self.assertEqual(self.provider.recall_status().count, 1)
+        self.assertEqual(self.server.paths(), ['context/search'], 'hooks never upload synchronously')
+        self.replies = ['{"ops":[]}']
+        for _ in range(4):
+            self.turn()
+        self.assertEqual(worker.run_once(), {'uploaded': 10, 'curated': 1})
+        self.assertEqual(self.server.paths().count('mutations/commit'), 1)
+        self.assertEqual(self.model_calls, 1)
+        self.assertEqual(self.server.last_commit()['reply'], '{"ops":[]}')
+
+    def test_injected_entries_are_excluded_until_the_context_is_replaced(self):
+        self.init()
+        self.turn()
+        self.turn()
+        second = [b for _, p, b in self.server.calls if p == 'context/search'][1]
+        self.assertEqual(second['exclude'], ['11111111-1111-4111-8111-111111111111@2'])
+        self.provider.on_session_switch('session-2', parent_session_id='session-1', reason='compression')
+        self.provider.prefetch('again', session_id='session-2')
+        third = [b for _, p, b in self.server.calls if p == 'context/search'][2]
+        self.assertEqual(third['exclude'], [])
+
+    def test_recall_failure_injects_nothing_and_never_raises(self):
+        self.init()
+        self.server.fail['context/search'] = [RecalloomError(0, 'NETWORK')]
+        self.assertEqual(self.turn(), '')
+        self.assertIsNone(self.provider.recall_status())
+        self.turn()
+        exclude = [b for _, p, b in self.server.calls if p == 'context/search'][1]['exclude']
+        self.assertEqual(exclude, [], 'a timed-out recall is never recorded as injected')
+
+    def test_non_primary_contexts_and_bots_neither_read_nor_write(self):
+        worker = self.init('cron')
+        self.assertEqual(self.turn(), '')
+        self.assertEqual(worker.run_once(), {'uploaded': 0, 'curated': 0})
+        self.assertEqual(self.server.calls, [])
+        self.assertEqual(self.provider.get_tool_schemas(), [])
+
+    def test_bot_author_turns_are_not_captured(self):
+        worker = self.init()
+        self.provider.on_turn_start(1, 'hi', author_is_bot=True)
+        self.assertEqual(self.provider.prefetch('hi'), '')
+        self.provider.sync_turn('hi', 'hello', session_id='session-1', turn_author={'id': 'b', 'name': 'bot', 'is_bot': True})
+        self.assertEqual(worker.run_once()['uploaded'], 0)
+
+    def test_outage_keeps_the_outbox_and_a_saved_reply_is_never_regenerated(self):
+        worker = self.init()
+        for _ in range(5):
+            self.turn()
+        self.server.fail['interactions/append'] = [RecalloomError(503, 'TRANSIENT')]
+        with self.assertRaises(RecalloomError):
+            worker.run_once()
+        self.replies = ['{"ops":[]}']
+        self.server.fail['mutations/commit'] = [RecalloomError(0, 'NETWORK')]
+        with self.assertRaises(RecalloomError):
+            worker.run_once()
+        self.assertEqual(self.model_calls, 1)
+        self.provider._outbox._q('UPDATE batches SET next_at=0')
+        worker.run_once()
+        self.assertEqual(self.model_calls, 1, 'commit retried with the persisted reply')
+        self.assertEqual(self.server.paths().count('mutations/commit'), 2)
+
+    def test_stale_candidates_rebuild_and_invalid_output_ends_as_explicit_defer(self):
+        worker = self.init()
+        for _ in range(5):
+            self.turn()
+        self.replies = ['{"ops":[]}', '{"ops":[]}']
+        self.server.fail['mutations/commit'] = [RecalloomError(409, 'STALE_CANDIDATES')]
+        worker.run_once()
+        self.assertEqual(self.server.candidate_sets, 2)
+        self.assertEqual(self.model_calls, 2)
+        for _ in range(5):
+            self.turn()
+        self.replies = ['not json', 'still not json']
+        self.server.fail['mutations/commit'] = [RecalloomError(422, 'CURATOR_OUTPUT_INVALID'), RecalloomError(422, 'CURATOR_OUTPUT_INVALID')]
+        worker.run_once()
+        final = json.loads(self.server.last_commit()['reply'])
+        self.assertEqual(final['ops'][0]['op'], 'defer')
+        self.assertEqual(len(final['ops'][0]['sourceIds']), 10)
+
+    def test_model_outage_backs_off_without_committing(self):
+        worker = self.init()
+        for _ in range(5):
+            self.turn()
+        worker.run_once()
+        self.assertNotIn('mutations/commit', self.server.paths())
+        self.assertGreater(self.provider._outbox.batch('session-1')['next_at'], time.time())
+
+    def test_undo_withdraws_turns_not_yet_uploaded(self):
+        worker = self.init()
+        self.turn()
+        self.provider.on_session_switch('session-1', rewound=True)
+        self.assertEqual(worker.run_once()['uploaded'], 0)
+
+    def test_remember_tool_and_builtin_memory_writes_only_signal(self):
+        worker = self.init()
+        self.turn('请记住我用 pnpm')
+        self.assertIn('queued', self.provider.handle_tool_call('recalloom_remember', {}))
+        self.replies = ['{"ops":[]}']
+        self.assertEqual(worker.run_once()['curated'], 1, 'urgent session curated before the turn threshold')
+
+    def test_defer_all_covers_every_message(self):
+        prompt = [{}, {'content': json.dumps({'messages': [{'id': f'm{i}'} for i in range(45)]})}]
+        ops = json.loads(defer_all(prompt, 'x'))['ops']
+        self.assertEqual([len(o['sourceIds']) for o in ops], [20, 20, 5])
+
+
+class TokenTests(unittest.TestCase):
+    def test_rotated_refresh_token_is_persisted_per_profile(self):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers['content-length'])).decode()
+                assert 'refresh_token=' in body
+                data = json.dumps({'access_token': 'a1', 'expires_in': 3600, 'refresh_token': 'rotated'}).encode()
+                self.send_response(200); self.send_header('content-type', 'application/json'); self.end_headers(); self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / 'token.json'
+            store = TokenStore(path, 'seed', 'client')
+            self.assertEqual(store.access_token(f'http://127.0.0.1:{server.server_port}', 5), 'a1')
+            self.assertEqual(json.loads(path.read_text())['refresh_token'], 'rotated')
+            self.assertEqual(TokenStore(path, 'seed', 'client')._refresh, 'rotated', 'a restart uses the rotated token, not the env seed')
+            self.assertEqual(TokenStore(path, 'seed', 'other-client')._refresh, 'seed')
+        server.shutdown()
+        server.server_close()
+
+
+if __name__ == '__main__':
+    unittest.main()
