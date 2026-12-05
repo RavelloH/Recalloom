@@ -1,0 +1,97 @@
+-- Memory is independent of Knowledge records and is not exposed by existing APIs.
+CREATE TABLE memory_scopes (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL,
+  epoch INTEGER NOT NULL DEFAULT 1 CHECK(epoch>=1),
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','withdrawn')),
+  created_at TEXT NOT NULL
+);
+INSERT INTO memory_scopes(id,owner_id,created_at) VALUES('owner','owner',strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+CREATE TABLE memory_entries (
+  scope_id TEXT NOT NULL REFERENCES memory_scopes(id) ON DELETE RESTRICT,
+  id TEXT NOT NULL,
+  type TEXT NOT NULL CHECK(type IN ('fact','episode','decision','preference','constraint','experience','intention')),
+  title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 200),
+  subject_id TEXT, attribute_key TEXT, qualifier_key TEXT, identity_key TEXT,
+  cardinality TEXT NOT NULL CHECK(cardinality IN ('single','multi','none')),
+  origin TEXT NOT NULL DEFAULT 'source' CHECK(origin IN ('source','derived')),
+  status TEXT NOT NULL CHECK(status IN ('active','retired','disputed','withdrawn')),
+  freshness TEXT NOT NULL CHECK(freshness IN ('verified','unverified','needs_review')),
+  core_policy TEXT NOT NULL DEFAULT 'none' CHECK(core_policy IN ('none','relevant','pinned')),
+  body_revision INTEGER NOT NULL CHECK(body_revision>=1),
+  semantic_revision INTEGER NOT NULL CHECK(semantic_revision>=1),
+  state_revision INTEGER NOT NULL CHECK(state_revision>=semantic_revision),
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_verified_at TEXT,
+  PRIMARY KEY(scope_id,id),
+  CHECK(identity_key IS NULL OR (cardinality='single' AND subject_id IS NOT NULL AND attribute_key IS NOT NULL))
+);
+CREATE UNIQUE INDEX memory_active_identity ON memory_entries(scope_id,identity_key) WHERE status='active' AND identity_key IS NOT NULL;
+CREATE INDEX memory_entries_status ON memory_entries(scope_id,status,updated_at,id);
+CREATE INDEX memory_entries_subject ON memory_entries(scope_id,subject_id,attribute_key,status);
+CREATE TABLE memory_contents (
+  scope_id TEXT NOT NULL, entry_id TEXT NOT NULL,
+  content TEXT NOT NULL CHECK(length(content)>0 AND length(CAST(content AS BLOB))<=16384),
+  content_sha256 TEXT NOT NULL CHECK(length(content_sha256)=64),
+  body_revision INTEGER NOT NULL CHECK(body_revision>=1),
+  PRIMARY KEY(scope_id,entry_id),
+  FOREIGN KEY(scope_id,entry_id) REFERENCES memory_entries(scope_id,id) ON DELETE CASCADE
+);
+CREATE TABLE memory_histories (
+  scope_id TEXT NOT NULL, entry_id TEXT NOT NULL, metadata TEXT NOT NULL,
+  PRIMARY KEY(scope_id,entry_id),
+  FOREIGN KEY(scope_id,entry_id) REFERENCES memory_entries(scope_id,id) ON DELETE CASCADE
+);
+CREATE TABLE memory_body_revisions (
+  scope_id TEXT NOT NULL, entry_id TEXT NOT NULL, body_revision INTEGER NOT NULL CHECK(body_revision>=1),
+  content_sha256 TEXT NOT NULL CHECK(length(content_sha256)=64),
+  recorded_at TEXT NOT NULL,
+  PRIMARY KEY(scope_id,entry_id,body_revision),
+  FOREIGN KEY(scope_id,entry_id) REFERENCES memory_entries(scope_id,id) ON DELETE CASCADE
+);
+CREATE TABLE memory_revisions (
+  scope_id TEXT NOT NULL, entry_id TEXT NOT NULL, semantic_revision INTEGER NOT NULL CHECK(semantic_revision>=1),
+  body_revision INTEGER NOT NULL, change_kind TEXT NOT NULL CHECK(change_kind IN ('create','correct','supersede','refine','invalidate')),
+  snapshot_json TEXT NOT NULL CHECK(json_valid(snapshot_json)), actor_id TEXT NOT NULL,
+  reason TEXT NOT NULL, mutation_id TEXT NOT NULL, recorded_at TEXT NOT NULL,
+  PRIMARY KEY(scope_id,entry_id,semantic_revision),
+  FOREIGN KEY(scope_id,entry_id,body_revision) REFERENCES memory_body_revisions(scope_id,entry_id,body_revision) ON DELETE CASCADE
+);
+CREATE TABLE memory_assertions (
+  scope_id TEXT NOT NULL, entry_id TEXT NOT NULL, semantic_revision INTEGER NOT NULL,
+  disposition TEXT NOT NULL CHECK(disposition IN ('current','valid_history','corrected_error','refined','retired_unknown','disputed','withdrawn')),
+  start_kind TEXT NOT NULL CHECK(start_kind IN ('known','unknown','unbounded')),
+  valid_from TEXT, end_kind TEXT NOT NULL CHECK(end_kind IN ('known','unknown','unbounded')),
+  valid_until TEXT, time_json TEXT NOT NULL CHECK(json_valid(time_json)),
+  PRIMARY KEY(scope_id,entry_id,semantic_revision),
+  FOREIGN KEY(scope_id,entry_id,semantic_revision) REFERENCES memory_revisions(scope_id,entry_id,semantic_revision) ON DELETE CASCADE,
+  CHECK((start_kind='known' AND valid_from IS NOT NULL) OR (start_kind<>'known' AND valid_from IS NULL)),
+  CHECK((end_kind='known' AND valid_until IS NOT NULL) OR (end_kind<>'known' AND valid_until IS NULL)),
+  CHECK(valid_from IS NULL OR valid_until IS NULL OR valid_from<valid_until)
+);
+CREATE INDEX memory_assertions_time ON memory_assertions(scope_id,disposition,valid_from,valid_until);
+CREATE TABLE memory_sources (
+  scope_id TEXT NOT NULL REFERENCES memory_scopes(id) ON DELETE RESTRICT,
+  id TEXT NOT NULL, actor_id TEXT NOT NULL,
+  source_kind TEXT NOT NULL CHECK(source_kind IN ('manual','interaction','observation')),
+  basis TEXT NOT NULL CHECK(basis IN ('user-stated','user-corrected','observed','assistant-reported','external-reported','inferred')),
+  content TEXT NOT NULL CHECK(length(CAST(content AS BLOB))<=16384),
+  content_sha256 TEXT NOT NULL CHECK(length(content_sha256)=64),
+  observed_at TEXT, recorded_at TEXT NOT NULL,
+  PRIMARY KEY(scope_id,id)
+);
+CREATE TABLE memory_evidence (
+  scope_id TEXT NOT NULL, entry_id TEXT NOT NULL, semantic_revision INTEGER NOT NULL,
+  source_id TEXT NOT NULL, recorded_at TEXT NOT NULL,
+  PRIMARY KEY(scope_id,entry_id,semantic_revision,source_id),
+  FOREIGN KEY(scope_id,entry_id,semantic_revision) REFERENCES memory_revisions(scope_id,entry_id,semantic_revision) ON DELETE CASCADE,
+  FOREIGN KEY(scope_id,source_id) REFERENCES memory_sources(scope_id,id) ON DELETE RESTRICT
+);
+CREATE INDEX memory_evidence_source ON memory_evidence(scope_id,source_id);
+CREATE TABLE memory_mutations (
+  scope_id TEXT NOT NULL REFERENCES memory_scopes(id) ON DELETE RESTRICT,
+  mutation_id TEXT NOT NULL, actor_id TEXT NOT NULL, payload_hash TEXT NOT NULL CHECK(length(payload_hash)=64),
+  receipt_json TEXT NOT NULL CHECK(json_valid(receipt_json)), committed_at TEXT NOT NULL,
+  PRIMARY KEY(scope_id,mutation_id)
+);
+-- Inserting 0 deliberately aborts the whole D1 batch on a failed CAS.
+CREATE TABLE memory_write_guard(id INTEGER PRIMARY KEY CONSTRAINT memory_write_conflict CHECK(id=1));
+CREATE TABLE memory_history_guard(id INTEGER PRIMARY KEY CONSTRAINT memory_history_conflict CHECK(id=1));
