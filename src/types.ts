@@ -5,6 +5,8 @@ export interface Env {
   OAUTH_KV: KVNamespace;
   OAUTH_PROVIDER: OAuthHelpers;
   VECTORIZE: VectorizeIndex;
+  /** Optional dedicated Memory index (512d cosine). Missing: Memory recall degrades to D1-only. */
+  MEMORY_VECTORIZE?: VectorizeIndex;
   AI: Ai;
   ASSETS?: Fetcher;
   INDEX_QUEUE?: Queue<{token:string}>;

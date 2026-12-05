@@ -4,6 +4,7 @@ import {sha256} from '../version.js';
 import {intervalSchema} from './time.js';
 import {memoryKeySchema,memoryTypes,normativeForces} from './model.js';
 import {MemoryError,now,q,guard,requireScope,scopeGuard,batchOrExplain,type MemoryAccess} from './access.js';
+import {retireMemoryVectors} from './indexing.js';
 
 /* Owner-facing management. Withdrawal is reversible and keeps content; forgetting is
  * permanent, owner-only, and never reachable from Curator plans or Provider clients. */
@@ -119,6 +120,8 @@ export async function forgetMemoryEntry(env:Env,a:MemoryAccess,id:string,raw:unk
  const ts=now();
  await batchOrExplain(env,a,[scopeGuard(env,a),
   guard(env,'EXISTS(SELECT 1 FROM memory_entries WHERE scope_id=? AND id=? AND state_revision=?)',a.scopeId,id,input.expectedStateRevision),
+  // Vectors are queued for deletion before the index job row cascades away.
+  retireMemoryVectors(env,a.scopeId,id,ts),
   // Evidence must go before entries (revisions cascade) and before exclusive sources (RESTRICT).
   q(env,'DELETE FROM memory_evidence WHERE scope_id=? AND entry_id=?',a.scopeId,id),
   q(env,'DELETE FROM memory_entries WHERE scope_id=? AND id=?',a.scopeId,id),

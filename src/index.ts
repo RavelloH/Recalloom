@@ -5,7 +5,7 @@ import { createRecalloomServer } from './mcp.js';
 import {handleMcpRequest,MCP_MAX_REQUEST_BODY_SIZE} from './mcp-http.js';
 import { processIndexJobs } from './search.js';
 import {cleanupIndexVectors} from './indexing.js';
-import {scheduleIndexWork,consumeIndexWake} from './index-scheduler.js';
+import {scheduleIndexWork,consumeIndexWake,drainMemoryIndex} from './index-scheduler.js';
 import {pruneIndexRuns} from './index-observability.js';
 import {processVectorDeleteJobs} from './lifecycle.js';
 import { webApi } from './web-api.js';
@@ -17,6 +17,7 @@ import {webHmacHex} from './web-keys.js';
 import { page, escapeHtml, consentPage } from './auth-page.js';
 import {OAUTH_SCOPES,validateScopeSelection,initialScopeSelection} from './oauth-scopes.js';
 import {oauthMemoryAccess} from './memory/auth.js';
+import {handleProviderRequest,PROVIDER_PREFIX} from './memory/provider-api.js';
 
 const MAX_AUTH_FAILURES=8;
 const AUTH_FAILURE_TTL=3600;
@@ -129,8 +130,13 @@ function provider(env:Env,request:Request){
     apiRoute:'/mcp',
     apiHandler:{
       async fetch(mcpRequest:Request,requestEnv:Env,ctx:ExecutionContext & {props?:unknown;auth?:{scope?:string[];clientId?:string;token?:string;userId?:string}}){
-        if(new URL(mcpRequest.url).pathname!=='/mcp')return new Response('Not Found',{status:404});
+        const pathname=new URL(mcpRequest.url).pathname;
         const scopes=ctx.auth?.scope??[];
+        if(pathname.startsWith(PROVIDER_PREFIX)){
+          const props=ctx.props&&typeof ctx.props==='object'?ctx.props as {actorId?:string}:{};
+          return handleProviderRequest(mcpRequest,requestEnv,ctx.auth??{},'grant:'+String(props.actorId??'unknown'));
+        }
+        if(pathname!=='/mcp')return new Response('Not Found',{status:404});
         // Knowledge-only, Memory-only and combined grants are all valid; tools check their own area.
         if(!scopes.includes('notes:read')&&!scopes.includes('memory:read'))return Response.json({error:'insufficient_scope'},{status:403});
         const props=ctx.props&&typeof ctx.props==='object'?ctx.props as {actorId?:string;clientName?:string}:{};
@@ -176,8 +182,8 @@ export default {
   async fetch(request:Request,env:Env,ctx:ExecutionContext){
     const response=await provider(env,request).fetch(request,env,ctx);
     const path=new URL(request.url).pathname;
-    // Knowledge writes wake the Knowledge index; auth and Memory routes never touch it.
-    if(path.startsWith('/api/')&&!path.startsWith('/api/auth/')&&!path.startsWith('/api/memory/')&&!['GET','HEAD','OPTIONS'].includes(request.method)&&response.status<400)
+    // Knowledge and Memory writes wake the shared index scheduler; auth routes never do.
+    if(path.startsWith('/api/')&&!path.startsWith('/api/auth/')&&!['GET','HEAD','OPTIONS'].includes(request.method)&&response.status<400)
       ctx.waitUntil(scheduleIndexWork(env).catch(e=>console.error('Background indexing failed',e)));
     return response;
   },
@@ -190,6 +196,8 @@ export default {
   scheduled(event:ScheduledController,env:Env,ctx:ExecutionContext){
     ctx.waitUntil(processVectorDeleteJobs(env,5).then(x=>console.log('Recalloom vector cleanup',JSON.stringify(x))).catch(e=>console.error('Recalloom vector cleanup failed',e)));
     ctx.waitUntil((env.INDEX_QUEUE?scheduleIndexWork(env):processIndexJobs(env,5)).catch(e=>console.error('Recalloom indexing failed',e)));
+    // Cron is the recovery path for Memory index jobs and vector garbage.
+    ctx.waitUntil(drainMemoryIndex(env));
     ctx.waitUntil(cleanupIndexVectors(env).catch(e=>console.error('Index maintenance failed',e)));
     const time=new Date(event.scheduledTime);
     if(time.getUTCHours()===0&&time.getUTCMinutes()===0)ctx.waitUntil(pruneIndexRuns(env).catch(e=>console.error('Index history cleanup failed',e)));

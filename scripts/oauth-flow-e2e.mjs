@@ -204,6 +204,18 @@ async function main(){
   assert.doesNotMatch(memoryList.body,/"isError":true/,'Memory list is not an error');
   const hiddenKnowledge=await memoryMcp(13,'tools/call',{name:'browse',arguments:{}});
   assert.doesNotMatch(hiddenKnowledge.body,/"items"/,'knowledge tools cannot be called without notes:read');
+  // Provider REST shares the /mcp OAuth resource: no token -> 401 (never Web cookie auth).
+  status(await request('/mcp/provider/v1/capabilities'),401,'Provider REST requires a Bearer token');
+  status(await request('/mcp/provider/v1/context/search',{method:'POST',headers:{'content-type':'application/json',cookie:'recalloom_session=forged'},body:'{}'}),401,'Provider never falls back to cookies');
+  const providerHeaders={authorization:'Bearer '+memoryRefresh.data.access_token,'content-type':'application/json'};
+  const capabilities=await request('/mcp/provider/v1/capabilities',{headers:providerHeaders});
+  status(capabilities,200,'Provider capabilities');assert.equal(capabilities.data.protocol,'recalloom-provider-v1');
+  const context=await request('/mcp/provider/v1/context/search',{method:'POST',headers:providerHeaders,body:JSON.stringify({query:'Atlas 内存'})});
+  status(context,200,'Provider context search with memory:read');
+  assert.ok(Array.isArray(context.data.items)&&Array.isArray(context.data.degraded),'structured recall result');
+  assert.equal(context.data.knowledge.length,0,'no knowledge entries without notes:read');
+  status(await request('/mcp/provider/v1/context/search',{method:'POST',headers:providerHeaders,body:JSON.stringify({query:''})}),422,'invalid recall input');
+  status(await request('/mcp/provider/v1/context/search',{method:'POST',headers:{...readMcpHeaders,'content-type':'application/json'},body:JSON.stringify({query:'x'})}),403,'knowledge-only grant cannot recall Memory');
   const readOnlyMemory=await request('/mcp',{method:'POST',headers:readMcpHeaders,body:JSON.stringify({jsonrpc:'2.0',id:14,method:'tools/call',params:{name:'memory_list',arguments:{}}})});
   assert.doesNotMatch(readOnlyMemory.body,/\\"items\\"/,'a knowledge-only grant cannot read Memory');
   // Rate-limit invalid secrets without affecting a successful distinct source.

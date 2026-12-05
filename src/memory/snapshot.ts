@@ -2,6 +2,7 @@ import {z} from 'zod';
 import type {Env} from '../types.js';
 import {sha256} from '../version.js';
 import {MemoryError,now,q,guard,requireScope,scopeGuard,type MemoryAccess} from './access.js';
+import {enqueueMemoryIndex} from './indexing.js';
 
 /* recalloom-memory-snapshot-v1: an independent, owner-only backup of one Memory scope.
  * It is never part of the Knowledge snapshot (v5). OAuth grants are not exported (clients
@@ -154,6 +155,8 @@ export async function importMemorySnapshot(env:Env,a:MemoryAccess,raw:unknown,dr
  for(const m of d.mutations)statements.push(q(env,'INSERT OR IGNORE INTO memory_mutations(scope_id,mutation_id,actor_id,payload_hash,receipt_json,committed_at) VALUES(?,?,?,?,?,?)',S,m.mutation_id,m.actor_id,m.payload_hash,m.receipt_json,m.committed_at));
  for(const ev of rowsOf(d.events))statements.push(q(env,'INSERT INTO memory_events(scope_id,entry_id,kind,actor_id,reason,recorded_at) VALUES(?,?,?,?,?,?)',S,ev.entry_id,ev.kind,ev.actor_id,ev.reason,ev.recorded_at));
  statements.push(q(env,"INSERT INTO memory_events(scope_id,entry_id,kind,actor_id,reason,recorded_at) SELECT ?,value,'restore',?,'snapshot import',? FROM json_each(?)",S,a.actorId,ts,JSON.stringify([...keep])));
+ // Vectors are not part of the backup; imported entries are re-embedded.
+ for(const id of keep)statements.push(enqueueMemoryIndex(env,S,id,ts));
  try{await env.DB.batch(statements);}
  catch(error){
   await requireScope(env,a);

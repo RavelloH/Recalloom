@@ -1,20 +1,25 @@
 import {drainIndexJobs,processIndexJobs} from './indexing.js';
+import {processMemoryIndexJobs,collectMemoryVectorGarbage,memoryIndexDueDelay} from './memory/indexing.js';
 import type {Env} from './types.js';
 
 export type IndexWakeMessage={token:string};
 const iso=()=>new Date().toISOString();
 const WAKE_LEASE_MS=120_000;
 const CONSUMER_SLICE_MS=30_000;
+const MEMORY_SLICE_MS=15_000;
 
 async function nextWakeDelay(env:Env){
  const now=iso();
  const row=await env.DB.prepare(`SELECT MIN(CASE WHEN state='pending' THEN ?
     WHEN state='retry' THEN next_retry_at ELSE lease_expires_at END) AS due FROM index_jobs
     WHERE state IN ('pending','retry','running')`).bind(now).first<{due:string|null}>();
- if(!row?.due)return null;
- const delay=Math.max(0,Math.ceil((Date.parse(row.due)-Date.now())/1000));
+ const knowledge=row?.due?Math.max(0,Math.ceil((Date.parse(row.due)-Date.now())/1000)):null;
+ // Memory jobs share the wake lease only when the Memory index is bound.
+ const memory=env.MEMORY_VECTORIZE?await memoryIndexDueDelay(env):null;
+ const delays=[knowledge,memory].filter((d):d is number=>d!==null&&Number.isFinite(d));
+ const delay=delays.length?Math.min(...delays):null;
  // Long retry/lease recovery is still handled by Cron; no idle polling.
- return Number.isFinite(delay)&&delay<=60?delay:null;
+ return delay!==null&&delay<=60?delay:null;
 }
 async function releaseWake(env:Env,token:string){
  await env.DB.prepare("UPDATE index_wake SET state='idle',token=NULL,expires_at=NULL WHERE id=1 AND token=?").bind(token).run();
@@ -25,7 +30,7 @@ async function releaseWake(env:Env,token:string){
  */
 export async function scheduleIndexWork(env:Env){
  if(env.INDEX_BACKGROUND_ENABLED==='false')return;
- if(!env.INDEX_QUEUE){await drainIndexJobs(env);return;}
+ if(!env.INDEX_QUEUE){await drainIndexJobs(env);await drainMemoryIndex(env);return;}
  const delay=await nextWakeDelay(env);
  if(delay===null)return;
  const token=crypto.randomUUID(),now=iso();
@@ -38,8 +43,17 @@ export async function scheduleIndexWork(env:Env){
  }catch(error){
   await releaseWake(env,token);
   console.warn('Index queue unavailable; using bounded local drain',String(error).slice(0,200));
-  await drainIndexJobs(env);
+  await drainIndexJobs(env);await drainMemoryIndex(env);
  }
+}
+
+/** Bounded Memory index slice plus vector garbage collection; never throws. */
+export async function drainMemoryIndex(env:Env,budgetMs=MEMORY_SLICE_MS){
+ if(env.INDEX_BACKGROUND_ENABLED==='false'||!env.MEMORY_VECTORIZE)return;
+ try{
+  await processMemoryIndexJobs(env,8,Date.now()+budgetMs);
+  await collectMemoryVectorGarbage(env);
+ }catch(error){console.error('Memory index slice failed',error);}
 }
 
 export async function consumeIndexWake(env:Env,message:unknown){
@@ -53,7 +67,10 @@ export async function consumeIndexWake(env:Env,message:unknown){
  // An expired notification can be replaced by a later wake; job leases protect
  // the actual work even if the old external request is still completing.
  try{
-  await processIndexJobs(env,2,undefined,Date.now()+CONSUMER_SLICE_MS);
+  // Fair split: Knowledge first, then Memory with its own budget. A failure in one
+  // domain is logged and never blocks the other.
+  await processIndexJobs(env,2,undefined,Date.now()+CONSUMER_SLICE_MS).catch(e=>console.error('Knowledge index slice failed',e));
+  await drainMemoryIndex(env,MEMORY_SLICE_MS);
  }finally{
   await releaseWake(env,token);
  }

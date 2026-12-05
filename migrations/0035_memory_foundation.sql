@@ -115,3 +115,24 @@ CREATE TABLE memory_mutations (
 -- Inserting 0 deliberately aborts the whole D1 batch on a failed CAS.
 CREATE TABLE memory_write_guard(id INTEGER PRIMARY KEY CONSTRAINT memory_write_conflict CHECK(id=1));
 CREATE TABLE memory_history_guard(id INTEGER PRIMARY KEY CONSTRAINT memory_history_conflict CHECK(id=1));
+-- Memory vector index outbox. Registered inside the same D1 batch as the mutation, so
+-- committed text is readable at once and indexing catches up asynchronously. Separate
+-- from Knowledge index tables (whose checkpoints reference records). D1 stays the
+-- authority: recall re-validates every vector hit against current entry state.
+CREATE TABLE memory_index_jobs (
+  scope_id TEXT NOT NULL, entry_id TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('pending','running','retry','done','failed')),
+  generation INTEGER NOT NULL CHECK(generation>=1),
+  published_generation INTEGER, published_hash TEXT,
+  vector_ids TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(vector_ids)),
+  attempts INTEGER NOT NULL DEFAULT 0, next_retry_at TEXT, lease_token TEXT, lease_expires_at TEXT,
+  last_error TEXT, updated_at TEXT NOT NULL,
+  PRIMARY KEY(scope_id,entry_id),
+  FOREIGN KEY(scope_id,entry_id) REFERENCES memory_entries(scope_id,id) ON DELETE CASCADE
+);
+CREATE INDEX memory_index_jobs_due ON memory_index_jobs(state,next_retry_at,lease_expires_at);
+-- Vector IDs awaiting deletion (superseded generations, forgotten entries). Holds no text.
+CREATE TABLE memory_vector_garbage (
+  vector_id TEXT PRIMARY KEY, scope_id TEXT NOT NULL, created_at TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0, next_retry_at TEXT
+);

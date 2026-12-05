@@ -4,6 +4,7 @@ import {sha256} from '../version.js';
 import {memoryIdSchema,memoryPlanSchema,effectiveNormativeForce,type MemoryOperation,type MemoryPlan,type NormativeForce} from './model.js';
 import {instantSchema,intervalSchema,unknownInterval,type Interval} from './time.js';
 import {MemoryError,now,q,guard,requireScope,scopeGuard,type MemoryAccess} from './access.js';
+import {enqueueMemoryIndex} from './indexing.js';
 export {MemoryError,type MemoryAccess} from './access.js';
 
 type Row={
@@ -153,7 +154,8 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown)
      VALUES(?,?,?,?,?,?,?,?,?,?,?,'verified',1,1,1,?,?,?)`,a.scopeId,id,op.type,op.title,subjectId,attributeKey,qualifierKey,identity,op.cardinality,force,status,ts,ts,verifiedAt),
     revision(env,a,id,1,1,op.content,hash,'create',snapshot,'',plan.mutationId,ts),
     assertion(env,a.scopeId,id,1,op.historical?'valid_history':'current',time),
-    evidence(env,a,id,1,op.sourceIds,ts));
+    evidence(env,a,id,1,op.sourceIds,ts),
+    enqueueMemoryIndex(env,a.scopeId,id,ts));
    items.push({id,op:op.op,stateRevision:1,semanticRevision:1,bodyRevision:1,changed:true});
    continue;
   }
@@ -209,6 +211,9 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown)
    revision(env,a,id,sem,bodyRev,nextContent,nextHash,op.op,snapshot,op.reason,plan.mutationId,ts),
    assertion(env,a.scopeId,id,sem,newDisposition,nextInterval),
    evidence(env,a,id,sem,op.sourceIds,ts));
+  // Only text that feeds the projection triggers re-embedding; validity, status and
+  // evidence changes are enforced from D1 at recall time.
+  if(contentChanged||nextTitle!==row.title)statements.push(enqueueMemoryIndex(env,a.scopeId,id,ts));
   // Refinement retains the previous independently supported evidence, but
   // correction and supersession never carry an obsolete assertion's proof.
   if(op.op==='refine')statements.push(q(env,`INSERT OR IGNORE INTO memory_evidence(scope_id,entry_id,semantic_revision,source_id,recorded_at)
