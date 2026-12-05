@@ -10,6 +10,7 @@ import {intervalSchema} from './time.js';
 import {MemoryError} from './access.js';
 import {exportMemorySnapshot,importMemorySnapshot} from './snapshot.js';
 import {listScenes,readScene,updateScene,forgetScene} from './scenes.js';
+import {memoryDiagnostics} from './diagnostics.js';
 
 /* Owner Web API for Memory, mounted under /api/memory. The parent Web API middleware has
  * already verified the session cookie and same-origin for mutations. Owner input is the
@@ -84,6 +85,7 @@ export function memoryErrorStatus(code:string):400|401|403|404|409|413|422{
  return 400;
 }
 
+memoryWebApi.get('/diagnostics',async c=>json(await memoryDiagnostics(c.env,await access(c))));
 memoryWebApi.get('/scenes',async c=>{
  const p=new URL(c.req.url).searchParams;
  return json(await listScenes(c.env,await access(c),{status:p.get('status')??undefined,limit:p.has('limit')?Number(p.get('limit')):undefined}));

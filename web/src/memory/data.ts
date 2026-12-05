@@ -1,0 +1,49 @@
+import {api,mutate,queryString} from '../api';
+
+/* Owner Memory API (/api/memory). Mirrors src/memory/* responses. */
+export type MemoryType='fact'|'episode'|'decision'|'preference'|'constraint'|'experience'|'intention';
+export type NormativeForce='must_not'|'must'|'should'|'prefer'|'none';
+export type Endpoint={kind:'known';at:string}|{kind:'unknown'}|{kind:'unbounded'};
+export type Validity={start:Endpoint;end:Endpoint;precision:string;timeZone?:string;expression?:string};
+export type MemoryListItem={id:string;type:MemoryType;title:string;subjectId:string|null;attributeKey:string|null;status:string;freshness:string;
+ normativeForce:NormativeForce;stateRevision:number;semanticRevision:number;updatedAt:string;lastVerifiedAt:string|null;excerpt:string};
+export type MemoryEntry={id:string;type:MemoryType;title:string;subject_id:string|null;attribute_key:string|null;status:string;normative_force:NormativeForce;
+ state_revision:number;semantic_revision:number;content:string;time:Validity;updated_at:string;last_verified_at:string|null};
+export type MemoryRevision={semanticRevision:number;changeKind:string;disposition:string;time:Validity;reason:string;recordedAt:string;content:string;
+ evidence:{id:string;sourceKind:string;basis:string;observedAt:string|null}[]};
+export type MemoryHistory={id:string;status:string;revisions:MemoryRevision[];events:{kind:string;reason:string;recordedAt:string}[]};
+export type Checkpoint={approval:{text:string}|null;verified:{text:string}[];next:{text:string;status:'proposed'|'confirmed'}[];stateRevision:number;updatedAt:string};
+export type Scene={id:string;kind:'persistent'|'goal';name:string;status:string;goalStatus:string|null;externalRef:string|null;stateRevision:number;updatedAt:string;
+ checkpoint:Checkpoint|null;memories?:number};
+export type Diagnostics={entries:Record<string,number>;constraints:Record<string,number>;
+ index:{bound:boolean;jobs:Record<string,number>;garbage:number;recentFailures:{attempts:number;error:string;at:string}[]};
+ curation:{deferred:Record<string,number>;sessions:number;unprocessedMessages:number;lastActivity:string|null;commits:number;lastCommit:string|null};
+ scenes:{kind:string;status:string;count:number}[];grants:number};
+
+export const TYPE_LABELS:Record<MemoryType,string>={fact:'事实',episode:'事件',decision:'决定',preference:'偏好',constraint:'约束',experience:'经验',intention:'意图'};
+export const FORCE_LABELS:Record<NormativeForce,string>={must_not:'禁止',must:'必须',should:'应当',prefer:'倾向',none:'无'};
+export const DISPOSITION_LABELS:Record<string,string>={current:'当前',valid_history:'曾经有效',corrected_error:'已纠正（从未成立）',refined:'已细化',retired_unknown:'已结束',disputed:'有争议',withdrawn:'已撤回'};
+export const BASIS_LABELS:Record<string,string>={'user-stated':'用户陈述','user-corrected':'用户纠正',observed:'观测','assistant-reported':'助手报告','external-reported':'外部内容',inferred:'推断'};
+export const requestId=()=>crypto.randomUUID().replaceAll('-','').slice(0,24);
+
+export const memoryList=(filters:{status:string;query?:string;type?:string},cursor?:string)=>
+ api<{items:MemoryListItem[];page:{hasMore:boolean;nextCursor:string|null}}>('/memory/entries?'+queryString({status:filters.status,query:filters.query||undefined,type:filters.type||undefined,cursor,limit:50}));
+export const memoryEntry=(id:string)=>api<MemoryEntry>('/memory/entries/'+id);
+export const memoryHistory=(id:string)=>api<MemoryHistory>('/memory/entries/'+id+'/history');
+export const createMemory=(input:{type:MemoryType;title:string;content:string;normativeForce:NormativeForce})=>mutate('/memory/entries',{requestId:requestId(),...input});
+export const changeMemory=(id:string,input:{kind:'correct'|'supersede'|'refine';expectedStateRevision:number;content:string;reason:string})=>mutate('/memory/entries/'+id+'/change',{requestId:requestId(),...input});
+export const setWithdrawn=(id:string,withdraw:boolean,expectedStateRevision:number,reason:string)=>mutate('/memory/entries/'+id+(withdraw?'/withdraw':'/restore'),{expectedStateRevision,reason});
+export const forgetMemory=(id:string,expectedStateRevision:number,dryRun:boolean)=>
+ mutate<{exclusiveSources:number;sharedSourcesKept:number}>('/memory/entries/'+id+'/forget',{expectedStateRevision,confirm:'FORGET',dryRun});
+export const sceneList=(status:string)=>api<{items:Scene[]}>('/memory/scenes?'+queryString({status}));
+export const updateScene=(id:string,input:{expectedStateRevision:number;status?:string;goalStatus?:string})=>mutate<Scene>('/memory/scenes/'+id,input);
+export const forgetScene=(id:string,expectedStateRevision:number)=>mutate('/memory/scenes/'+id+'/forget',{expectedStateRevision,confirm:'FORGET'});
+export const diagnostics=()=>api<Diagnostics>('/memory/diagnostics');
+export const importSnapshot=(bundle:unknown,dryRun:boolean)=>mutate<{entries:number;sources:number;skippedIdentical:number;skippedForgotten:{entries:number;sources:number};conflictCount:number}>(
+ '/memory/snapshot/import',{bundle,dryRun});
+
+export function validityText(t:Validity){
+ const day=(e:Endpoint)=>e.kind==='known'?new Date(e.at).toLocaleDateString('zh-CN'):e.kind==='unbounded'?'至今':'未知';
+ if(t.start.kind==='unknown'&&t.end.kind==='unknown')return t.expression?'时间未知（'+t.expression+'）':'时间未知';
+ return (t.start.kind==='known'?day(t.start):'未知')+' – '+(t.end.kind==='unbounded'?'至今':day(t.end));
+}

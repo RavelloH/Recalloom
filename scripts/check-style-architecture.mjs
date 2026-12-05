@@ -27,6 +27,7 @@ const importedSet=new Set(importedFiles);
 // the global CSS, but still participate in the same single-owner audit.
 const routeStyles=new Map([
  ['components/feed.css',['web/src/pages/feed.tsx']],
+ ['features/memory.css',['web/src/pages/memory.tsx']],
  ['features/index-workspace.css',['web/src/settings-indexing.tsx','web/src/settings-storage.tsx']],
  ['features/graph.css',['web/src/knowledge-graph.tsx']],
  ['features/relations.css',['web/src/knowledge-graph.tsx','web/src/record-relations.tsx']],

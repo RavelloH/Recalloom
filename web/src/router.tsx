@@ -22,6 +22,8 @@ const importSearch=()=>import('./pages/search');
 const importActivity=()=>import('./pages/activity');
 const importFeed=()=>import('./pages/feed');
 const FeedPage=lazyRouteComponent(importFeed,'FeedPage');
+const importMemory=()=>import('./pages/memory');
+const MemoryPage=lazyRouteComponent(importMemory,'MemoryPage');
 const importTags=()=>import('./pages/tags');
 const TagsPage=lazyRouteComponent(importTags,'TagsPage');
 const importCollections=()=>import('./pages/collections');
@@ -116,6 +118,7 @@ const list=[
   // page's React Query state show progress instead of blocking navigation.
   loader:()=>ready(importSearch())}),
  createRoute({getParentRoute:()=>root,path:'/feed',component:FeedPage,loader:()=>ready(importFeed())}),
+ createRoute({getParentRoute:()=>root,path:'/memory',component:MemoryPage,loader:()=>ready(importMemory())}),
  createRoute({getParentRoute:()=>root,path:'/activity',component:ActivityPage,loader:()=>ready(importActivity())}),
  createRoute({getParentRoute:()=>root,path:'/help',component:HelpRoute,loader:()=>ready(importHelp())}),
  createRoute({getParentRoute:()=>root,path:'/settings',component:SettingsPage,loader:()=>ready(importSettings())}),
