@@ -17,6 +17,9 @@ CREATE TABLE memory_entries (
   status TEXT NOT NULL CHECK(status IN ('active','retired','disputed','withdrawn')),
   freshness TEXT NOT NULL CHECK(freshness IN ('verified','unverified','needs_review')),
   core_policy TEXT NOT NULL DEFAULT 'none' CHECK(core_policy IN ('none','relevant','pinned')),
+  -- Orthogonal to type: the constraint recall channel selects by force, never by type.
+  normative_force TEXT NOT NULL DEFAULT 'none' CHECK(normative_force IN ('must_not','must','should','prefer','none')),
+  applies_scope TEXT NOT NULL DEFAULT 'global' CHECK(applies_scope IN ('global','scenes')),
   body_revision INTEGER NOT NULL CHECK(body_revision>=1),
   semantic_revision INTEGER NOT NULL CHECK(semantic_revision>=1),
   state_revision INTEGER NOT NULL CHECK(state_revision>=semantic_revision),
@@ -27,6 +30,37 @@ CREATE TABLE memory_entries (
 CREATE UNIQUE INDEX memory_active_identity ON memory_entries(scope_id,identity_key) WHERE status='active' AND identity_key IS NOT NULL;
 CREATE INDEX memory_entries_status ON memory_entries(scope_id,status,updated_at,id);
 CREATE INDEX memory_entries_subject ON memory_entries(scope_id,subject_id,attribute_key,status);
+CREATE INDEX memory_entries_force ON memory_entries(scope_id,normative_force,status) WHERE normative_force<>'none';
+-- Per-client authorization. Revoking one OAuth grant fences only that grant's
+-- in-flight writes; scope epoch is reserved for scope-wide events.
+CREATE TABLE memory_grants (
+  scope_id TEXT NOT NULL REFERENCES memory_scopes(id) ON DELETE RESTRICT,
+  grant_id TEXT NOT NULL, actor_id TEXT NOT NULL,
+  capabilities TEXT NOT NULL CHECK(json_valid(capabilities)),
+  created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, revoked_at TEXT,
+  PRIMARY KEY(scope_id,grant_id)
+);
+-- Server-side identity key normalization: alias -> canonical per scope and key kind.
+CREATE TABLE memory_key_aliases (
+  scope_id TEXT NOT NULL REFERENCES memory_scopes(id) ON DELETE RESTRICT,
+  kind TEXT NOT NULL CHECK(kind IN ('subject','attribute','qualifier')),
+  alias TEXT NOT NULL, canonical TEXT NOT NULL, created_at TEXT NOT NULL,
+  PRIMARY KEY(scope_id,kind,alias), CHECK(alias<>canonical)
+);
+-- Forgotten identities. Holds no forgotten content; blocks replay and import resurrection.
+CREATE TABLE memory_tombstones (
+  scope_id TEXT NOT NULL REFERENCES memory_scopes(id) ON DELETE RESTRICT,
+  kind TEXT NOT NULL CHECK(kind IN ('entry','source')), id TEXT NOT NULL, forgotten_at TEXT NOT NULL,
+  PRIMARY KEY(scope_id,kind,id)
+);
+-- State-only audit (withdraw, restore, forget). Never stores titles or bodies.
+CREATE TABLE memory_events (
+  scope_id TEXT NOT NULL REFERENCES memory_scopes(id) ON DELETE RESTRICT,
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, entry_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('withdraw','restore','forget')),
+  actor_id TEXT NOT NULL, reason TEXT NOT NULL CHECK(length(reason)<=500), recorded_at TEXT NOT NULL
+);
+CREATE INDEX memory_events_entry ON memory_events(scope_id,entry_id,seq);
 CREATE TABLE memory_contents (
   scope_id TEXT NOT NULL, entry_id TEXT NOT NULL,
   content TEXT NOT NULL CHECK(length(content)>0 AND length(CAST(content AS BLOB))<=16384),

@@ -1,34 +1,20 @@
 import {z} from 'zod';
 import type {Env} from '../types.js';
 import {initialVersion,nextVersion,historicalVersion,sha256} from '../version.js';
-import {memoryIdSchema,memoryPlanSchema,type MemoryOperation,type MemoryPlan} from './model.js';
+import {memoryIdSchema,memoryPlanSchema,effectiveNormativeForce,type MemoryOperation,type MemoryPlan,type NormativeForce} from './model.js';
 import {instantSchema,intervalSchema,unknownInterval,type Interval} from './time.js';
+import {MemoryError,now,q,guard,requireScope,scopeGuard,type MemoryAccess} from './access.js';
+export {MemoryError,type MemoryAccess} from './access.js';
 
-/** Trusted service principal, constructed by a server-side authorization adapter.
- * No HTTP/MCP route may construct this from client-supplied scope or actor fields.
- */
-export type MemoryAccess={scopeId:string;scopeEpoch:number;actorId:string};
-export class MemoryError extends Error{
- constructor(readonly code:string,message=code){super(message);}
-}
 type Row={
  id:string;type:string;title:string;subject_id:string|null;attribute_key:string|null;qualifier_key:string|null;
- identity_key:string|null;cardinality:string;status:string;freshness:string;core_policy:string;
+ identity_key:string|null;cardinality:string;status:string;freshness:string;core_policy:string;normative_force:NormativeForce;
  body_revision:number;semantic_revision:number;state_revision:number;
  content:string;content_sha256:string;metadata:string;time_json:string;
 };
 type SourceRow={id:string;actor_id:string;source_kind:string;basis:string;content_sha256:string;observed_at:string|null;recorded_at:string};
 type ReceiptItem={id:string;op:MemoryOperation['op'];stateRevision:number;semanticRevision:number;bodyRevision:number;changed:boolean};
 type Receipt={mutationId:string;items:ReceiptItem[]};
-const now=()=>new Date().toISOString();
-const q=(env:Env,sql:string,...args:unknown[])=>env.DB.prepare(sql).bind(...args);
-const guard=(env:Env,condition:string,...args:unknown[])=>q(env,'INSERT INTO memory_write_guard(id) SELECT 0 WHERE NOT ('+condition+')',...args);
-const scopeCondition="EXISTS(SELECT 1 FROM memory_scopes WHERE id=? AND epoch=? AND status='active')";
-async function requireScope(env:Env,a:MemoryAccess){
- const row=await q(env,"SELECT epoch FROM memory_scopes WHERE id=? AND status='active'",a.scopeId).first<{epoch:number}>();
- if(row?.epoch!==a.scopeEpoch)throw new MemoryError('MEMORY_ACCESS_REVOKED');
-}
-const scopeGuard=(env:Env,a:MemoryAccess)=>guard(env,scopeCondition,a.scopeId,a.scopeEpoch);
 const SELECT_ENTRY=`SELECT e.*,c.content,c.content_sha256,h.metadata,a.time_json
  FROM memory_entries e
  JOIN memory_contents c ON c.scope_id=e.scope_id AND c.entry_id=e.id AND c.body_revision=e.body_revision
@@ -60,10 +46,17 @@ export async function registerMemorySource(env:Env,a:MemoryAccess,input:unknown)
   return true;
  };
  if(await verify())return {id:s.id,changed:false};
+ if(await q(env,"SELECT 1 FROM memory_tombstones WHERE scope_id=? AND kind='source' AND id=?",a.scopeId,s.id).first())
+  throw new MemoryError('SOURCE_FORGOTTEN');
  try{
-  await env.DB.batch([scopeGuard(env,a),q(env,`INSERT INTO memory_sources(scope_id,id,actor_id,source_kind,basis,content,content_sha256,observed_at,recorded_at)
+  await env.DB.batch([scopeGuard(env,a),
+   guard(env,"NOT EXISTS(SELECT 1 FROM memory_tombstones WHERE scope_id=? AND kind='source' AND id=?)",a.scopeId,s.id),q(env,`INSERT INTO memory_sources(scope_id,id,actor_id,source_kind,basis,content,content_sha256,observed_at,recorded_at)
    VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_id,id) DO NOTHING`,a.scopeId,s.id,a.actorId,s.sourceKind,s.basis,s.content,digest,s.observedAt??null,now())]);
- }catch(error){await requireScope(env,a);if(await verify())return {id:s.id,changed:false};throw error;}
+ }catch(error){
+  await requireScope(env,a);if(await verify())return {id:s.id,changed:false};
+  if(/memory_write_conflict|memory_write_guard/i.test(String(error instanceof Error?error.message:error)))throw new MemoryError('SOURCE_FORGOTTEN');
+  throw error;
+ }
  await requireScope(env,a);await verify();
  return {id:s.id,changed:true};
 }
@@ -131,6 +124,13 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown)
  const existingEvidence=ids.length?(await q(env,`SELECT v.entry_id,v.semantic_revision,v.source_id FROM memory_evidence v
  WHERE v.scope_id=? AND v.entry_id IN (SELECT value FROM json_each(?))`,a.scopeId,JSON.stringify(ids))
  .all<{entry_id:string;semantic_revision:number;source_id:string}>()).results:[];
+ const keys=plan.operations.flatMap(o=>o.op==='create'?([['subject',o.subjectId],['attribute',o.attributeKey],['qualifier',o.qualifierKey]] as const)
+  .filter((k):k is readonly [typeof k[0],string]=>Boolean(k[1])):[]);
+ const aliases=keys.length?(await q(env,`SELECT kind,alias,canonical FROM memory_key_aliases WHERE scope_id=?
+  AND kind||char(0)||alias IN (SELECT value FROM json_each(?))`,a.scopeId,JSON.stringify(keys.map(([k,v])=>k+'\u0000'+v)))
+  .all<{kind:string;alias:string;canonical:string}>()).results:[];
+ const aliasMap=new Map(aliases.map(r=>[r.kind+'\u0000'+r.alias,r.canonical]));
+ const canonical=(kind:'subject'|'attribute'|'qualifier',key?:string)=>key?aliasMap.get(kind+'\u0000'+key)??key:null;
  const ts=now(),statements:D1PreparedStatement[]=[scopeGuard(env,a)],items:ReceiptItem[]=[];
  for(const op of plan.operations){
   const sources=op.sourceIds.map(id=>bySource.get(id));
@@ -141,14 +141,16 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown)
   if(op.op==='create'){
    const id=crypto.randomUUID(),time=op.time??unknownInterval(),status=op.historical?'retired':'active';
    if(op.historical&&time.end.kind!=='known')throw new MemoryError('HISTORY_REQUIRES_END');
-   const identity=op.cardinality==='single'&&op.subjectId&&op.attributeKey?
-    await sha256(JSON.stringify([op.subjectId,op.attributeKey,op.qualifierKey??null])):null;
+   const subjectId=canonical('subject',op.subjectId),attributeKey=canonical('attribute',op.attributeKey),qualifierKey=canonical('qualifier',op.qualifierKey);
+   // The identity hash is computed only from server-normalized, alias-resolved keys.
+   const identity=op.cardinality==='single'&&subjectId&&attributeKey?
+    await sha256(JSON.stringify([subjectId,attributeKey,qualifierKey])):null;
+   const force=effectiveNormativeForce(op.type,op.normativeForce,op.title,op.content);
    const body=initialVersion(op.content),hash=await sha256(op.content);
-   const snapshot={type:op.type,title:op.title,subjectId:op.subjectId??null,attributeKey:op.attributeKey??null,
-    qualifierKey:op.qualifierKey??null,cardinality:op.cardinality,status,time};
+   const snapshot={type:op.type,title:op.title,subjectId,attributeKey,qualifierKey,cardinality:op.cardinality,normativeForce:force,status,time};
    statements.push(...historyGuard(env,a.scopeId,identity,time),
-    q(env,`INSERT INTO memory_entries(scope_id,id,type,title,subject_id,attribute_key,qualifier_key,identity_key,cardinality,status,freshness,body_revision,semantic_revision,state_revision,created_at,updated_at,last_verified_at)
-     VALUES(?,?,?,?,?,?,?,?,?,?,'verified',1,1,1,?,?,?)`,a.scopeId,id,op.type,op.title,op.subjectId??null,op.attributeKey??null,op.qualifierKey??null,identity,op.cardinality,status,ts,ts,verifiedAt),
+    q(env,`INSERT INTO memory_entries(scope_id,id,type,title,subject_id,attribute_key,qualifier_key,identity_key,cardinality,normative_force,status,freshness,body_revision,semantic_revision,state_revision,created_at,updated_at,last_verified_at)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,'verified',1,1,1,?,?,?)`,a.scopeId,id,op.type,op.title,subjectId,attributeKey,qualifierKey,identity,op.cardinality,force,status,ts,ts,verifiedAt),
     q(env,'INSERT INTO memory_contents(scope_id,entry_id,content,content_sha256,body_revision) VALUES(?,?,?,?,1)',a.scopeId,id,body.content,hash),
     q(env,'INSERT INTO memory_histories(scope_id,entry_id,metadata) VALUES(?,?,?)',a.scopeId,id,body.metadata),
     q(env,'INSERT INTO memory_body_revisions(scope_id,entry_id,body_revision,content_sha256,recorded_at) VALUES(?,?,1,?,?)',a.scopeId,id,hash,ts),
@@ -180,6 +182,8 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown)
   const nextContent=op.op==='invalidate'?row.content:op.content;
   const nextTitle=op.op==='invalidate'?row.title:op.title??row.title;
   const contentChanged=nextContent!==row.content,bodyRev=row.body_revision+Number(contentChanged);
+  const nextForce=op.op==='invalidate'?row.normative_force:
+   effectiveNormativeForce(row.type as Parameters<typeof effectiveNormativeForce>[0],op.normativeForce??row.normative_force,nextTitle,nextContent);
   let oldDisposition:string,newDisposition='current',status='active',oldInterval=oldTime,nextInterval=oldTime;
   switch(op.op){
    case 'correct':
@@ -204,12 +208,12 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown)
     q(env,'INSERT INTO memory_body_revisions(scope_id,entry_id,body_revision,content_sha256,recorded_at) VALUES(?,?,?,?,?)',a.scopeId,id,bodyRev,hash,ts));
   }
   const snapshot={type:row.type,title:nextTitle,subjectId:row.subject_id,attributeKey:row.attribute_key,
-   qualifierKey:row.qualifier_key,cardinality:row.cardinality,status,time:nextInterval};
+   qualifierKey:row.qualifier_key,cardinality:row.cardinality,normativeForce:nextForce,status,time:nextInterval};
   statements.push(updateAssertion(env,a.scopeId,id,row.semantic_revision,oldDisposition,oldInterval),
    ...(newDisposition==='current'?historyGuard(env,a.scopeId,row.identity_key,nextInterval):[]),
-   q(env,`UPDATE memory_entries SET title=?,status=?,body_revision=?,semantic_revision=?,state_revision=?,freshness='verified',
+   q(env,`UPDATE memory_entries SET title=?,status=?,normative_force=?,body_revision=?,semantic_revision=?,state_revision=?,freshness='verified',
      updated_at=?,last_verified_at=MAX(COALESCE(last_verified_at,''),?) WHERE scope_id=? AND id=?`,
-     nextTitle,status,bodyRev,sem,state,ts,novelVerifiedAt,a.scopeId,id),
+     nextTitle,status,nextForce,bodyRev,sem,state,ts,novelVerifiedAt,a.scopeId,id),
    revision(env,a,id,sem,bodyRev,op.op,snapshot,op.reason,plan.mutationId,ts),
    assertion(env,a.scopeId,id,sem,newDisposition,nextInterval),
    evidence(env,a,id,sem,op.sourceIds,ts));

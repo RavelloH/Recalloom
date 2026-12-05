@@ -1,0 +1,153 @@
+import {z} from 'zod';
+import type {Env} from '../types.js';
+import {historicalVersion,sha256} from '../version.js';
+import {intervalSchema} from './time.js';
+import {memoryKeySchema,memoryTypes,normativeForces} from './model.js';
+import {MemoryError,now,q,guard,requireScope,scopeGuard,batchOrExplain,type MemoryAccess} from './access.js';
+
+/* Owner-facing management. Withdrawal is reversible and keeps content; forgetting is
+ * permanent, owner-only, and never reachable from Curator plans or Provider clients. */
+
+const cursorSchema=z.object({u:z.string(),i:z.string()}).strict();
+const encodeCursor=(u:string,i:string)=>btoa(JSON.stringify({u,i}));
+function decodeCursor(cursor:string|undefined){
+ if(!cursor)return null;
+ try{return cursorSchema.parse(JSON.parse(atob(cursor)));}catch{throw new MemoryError('INVALID_CURSOR');}
+}
+export const listMemoryInput=z.object({
+ status:z.enum(['active','retired','disputed','withdrawn','all']).default('active'),
+ type:z.enum(memoryTypes).optional(),
+ normativeForce:z.enum(normativeForces).optional(),
+ query:z.string().trim().min(1).max(200).optional(),
+ limit:z.number().int().min(1).max(100).default(50),
+ cursor:z.string().max(1024).optional()
+}).strict();
+type ListRow={id:string;type:string;title:string;subject_id:string|null;attribute_key:string|null;qualifier_key:string|null;cardinality:string;
+ status:string;freshness:string;core_policy:string;normative_force:string;state_revision:number;semantic_revision:number;body_revision:number;
+ updated_at:string;last_verified_at:string|null;excerpt:string};
+/** Bounded, cursor-paged listing ordered by most recent change. Literal query matches title or body. */
+export async function listMemoryEntries(env:Env,a:MemoryAccess,raw:unknown){
+ const input=listMemoryInput.parse(raw);await requireScope(env,a);
+ // Withdrawn entries are visible only to the owner's management view, never to agents.
+ if(a.grantId&&(input.status==='withdrawn'||input.status==='all'))throw new MemoryError('OWNER_REQUIRED');
+ const after=decodeCursor(input.cursor),like=input.query?'%'+input.query.replace(/[\\%_]/g,m=>'\\'+m)+'%':null;
+ const rows=(await q(env,`SELECT e.id,e.type,e.title,e.subject_id,e.attribute_key,e.qualifier_key,e.cardinality,e.status,e.freshness,e.core_policy,
+   e.normative_force,e.state_revision,e.semantic_revision,e.body_revision,e.updated_at,e.last_verified_at,substr(c.content,1,240) AS excerpt
+  FROM memory_entries e JOIN memory_contents c ON c.scope_id=e.scope_id AND c.entry_id=e.id
+  WHERE e.scope_id=? AND (?='all' OR e.status=?) AND (? IS NULL OR e.type=?) AND (? IS NULL OR e.normative_force=?)
+   AND (? IS NULL OR e.title LIKE ? ESCAPE '\\' OR c.content LIKE ? ESCAPE '\\')
+   AND (? IS NULL OR e.updated_at<? OR (e.updated_at=? AND e.id<?))
+  ORDER BY e.updated_at DESC,e.id DESC LIMIT ?`,a.scopeId,input.status,input.status,input.type??null,input.type??null,
+  input.normativeForce??null,input.normativeForce??null,like,like,like,after?.u??null,after?.u??null,after?.u??null,after?.i??null,input.limit+1)
+  .all<ListRow>()).results;
+ const page=rows.slice(0,input.limit),last=page.at(-1);
+ return {items:page.map(r=>({id:r.id,type:r.type,title:r.title,subjectId:r.subject_id,attributeKey:r.attribute_key,qualifierKey:r.qualifier_key,
+  cardinality:r.cardinality,status:r.status,freshness:r.freshness,corePolicy:r.core_policy,normativeForce:r.normative_force,
+  stateRevision:r.state_revision,semanticRevision:r.semantic_revision,bodyRevision:r.body_revision,updatedAt:r.updated_at,
+  lastVerifiedAt:r.last_verified_at,excerpt:r.excerpt})),
+  page:{hasMore:rows.length>input.limit,nextCursor:rows.length>input.limit&&last?encodeCursor(last.updated_at,last.id):null}};
+}
+
+type HistoryRow={semantic_revision:number;body_revision:number;change_kind:string;snapshot_json:string;actor_id:string;reason:string;
+ mutation_id:string;recorded_at:string;disposition:string;time_json:string;content_sha256:string};
+/** Full audit history of one entry, including corrected errors (labelled by disposition).
+ * Bodies are reconstructed from text-version history and verified against stored hashes. */
+export async function memoryEntryHistory(env:Env,a:MemoryAccess,id:string,limit=20){
+ await requireScope(env,a);
+ const current=await q(env,`SELECT e.status,c.content,h.metadata FROM memory_entries e
+  JOIN memory_contents c ON c.scope_id=e.scope_id AND c.entry_id=e.id JOIN memory_histories h ON h.scope_id=e.scope_id AND h.entry_id=e.id
+  WHERE e.scope_id=? AND e.id=?`,a.scopeId,id).first<{status:string;content:string;metadata:string}>();
+ if(!current||(a.grantId&&current.status==='withdrawn'))throw new MemoryError('MEMORY_NOT_FOUND');
+ const rows=(await q(env,`SELECT r.semantic_revision,r.body_revision,r.change_kind,r.snapshot_json,r.actor_id,r.reason,r.mutation_id,r.recorded_at,
+   s.disposition,s.time_json,b.content_sha256
+  FROM memory_revisions r JOIN memory_assertions s ON s.scope_id=r.scope_id AND s.entry_id=r.entry_id AND s.semantic_revision=r.semantic_revision
+  JOIN memory_body_revisions b ON b.scope_id=r.scope_id AND b.entry_id=r.entry_id AND b.body_revision=r.body_revision
+  WHERE r.scope_id=? AND r.entry_id=? ORDER BY r.semantic_revision DESC LIMIT ?`,a.scopeId,id,Math.min(Math.max(limit,1),50)).all<HistoryRow>()).results;
+ const sources=(await q(env,`SELECT v.semantic_revision,s.id,s.source_kind,s.basis,s.observed_at,s.recorded_at
+  FROM memory_evidence v JOIN memory_sources s ON s.scope_id=v.scope_id AND s.id=v.source_id WHERE v.scope_id=? AND v.entry_id=?
+  ORDER BY v.semantic_revision,s.id`,a.scopeId,id).all<{semantic_revision:number;id:string;source_kind:string;basis:string;observed_at:string|null;recorded_at:string}>()).results;
+ const events=(await q(env,'SELECT kind,actor_id,reason,recorded_at FROM memory_events WHERE scope_id=? AND entry_id=? ORDER BY seq DESC LIMIT 20',a.scopeId,id)
+  .all<{kind:string;actor_id:string;reason:string;recorded_at:string}>()).results;
+ const revisions=await Promise.all(rows.map(async r=>{
+  const content=historicalVersion({content:current.content,metadata:current.metadata},r.body_revision);
+  if(await sha256(content)!==r.content_sha256)throw new MemoryError('MEMORY_CONTENT_CORRUPT');
+  return {semanticRevision:r.semantic_revision,bodyRevision:r.body_revision,changeKind:r.change_kind,disposition:r.disposition,
+   time:intervalSchema.parse(JSON.parse(r.time_json)),snapshot:JSON.parse(r.snapshot_json),actorId:r.actor_id,reason:r.reason,
+   mutationId:r.mutation_id,recordedAt:r.recorded_at,content,
+   evidence:sources.filter(s=>s.semantic_revision===r.semantic_revision).map(s=>({id:s.id,sourceKind:s.source_kind,basis:s.basis,observedAt:s.observed_at,recordedAt:s.recorded_at}))};
+ }));
+ return {id,status:current.status,revisions,events:events.map(e=>({kind:e.kind,actorId:e.actor_id,reason:e.reason,recordedAt:e.recorded_at}))};
+}
+
+const stateInput=z.object({expectedStateRevision:z.number().int().min(1),reason:z.string().trim().min(1).max(500)}).strict();
+async function setWithdrawn(env:Env,a:MemoryAccess,id:string,raw:unknown,withdraw:boolean){
+ const input=stateInput.parse(raw);await requireScope(env,a);
+ if(a.grantId)throw new MemoryError('OWNER_REQUIRED');
+ const row=await q(env,'SELECT status,state_revision FROM memory_entries WHERE scope_id=? AND id=?',a.scopeId,id).first<{status:string;state_revision:number}>();
+ if(!row)throw new MemoryError('MEMORY_NOT_FOUND');
+ if(row.state_revision!==input.expectedStateRevision)throw new MemoryError('STALE_REVISION');
+ if(withdraw===(row.status==='withdrawn'))throw new MemoryError(withdraw?'MEMORY_ALREADY_WITHDRAWN':'MEMORY_NOT_WITHDRAWN');
+ // Restoring re-enters the active identity index; the partial UNIQUE index rejects a
+ // conflicting current value instead of silently creating two truths.
+ const restored=await q(env,"SELECT CASE WHEN EXISTS(SELECT 1 FROM memory_assertions s JOIN memory_entries e ON e.scope_id=s.scope_id AND e.id=s.entry_id AND e.semantic_revision=s.semantic_revision WHERE e.scope_id=? AND e.id=? AND s.disposition='current') THEN 'active' ELSE 'retired' END AS status",a.scopeId,id).first<{status:string}>();
+ const next=withdraw?'withdrawn':restored!.status,ts=now();
+ await batchOrExplain(env,a,[scopeGuard(env,a),
+  guard(env,'EXISTS(SELECT 1 FROM memory_entries WHERE scope_id=? AND id=? AND state_revision=?)',a.scopeId,id,input.expectedStateRevision),
+  q(env,'UPDATE memory_entries SET status=?,state_revision=state_revision+1,updated_at=? WHERE scope_id=? AND id=?',next,ts,a.scopeId,id),
+  q(env,'INSERT INTO memory_events(scope_id,entry_id,kind,actor_id,reason,recorded_at) VALUES(?,?,?,?,?,?)',a.scopeId,id,withdraw?'withdraw':'restore',a.actorId,input.reason,ts)]);
+ return {id,status:next,stateRevision:input.expectedStateRevision+1};
+}
+/** Owner only and reversible: removes the entry from every default read and recall, keeps body and history. */
+export const withdrawMemoryEntry=(env:Env,a:MemoryAccess,id:string,raw:unknown)=>setWithdrawn(env,a,id,raw,true);
+export const restoreMemoryEntry=(env:Env,a:MemoryAccess,id:string,raw:unknown)=>setWithdrawn(env,a,id,raw,false);
+
+const forgetInput=z.object({expectedStateRevision:z.number().int().min(1),confirm:z.literal('FORGET'),dryRun:z.boolean().default(true)}).strict();
+/** Permanent forgetting, owner only. Synchronously deletes body, text-version history,
+ * revisions, assertions and evidence, plus sources no other entry depends on. Shared
+ * sources stay because other memories rely on them. Tombstones (IDs only) stop replay
+ * and snapshot import from resurrecting the entry or its exclusive sources.
+ * Context already injected into a model and external backups cannot be recalled. */
+export async function forgetMemoryEntry(env:Env,a:MemoryAccess,id:string,raw:unknown){
+ const input=forgetInput.parse(raw);await requireScope(env,a);
+ if(a.grantId)throw new MemoryError('OWNER_REQUIRED');
+ const row=await q(env,'SELECT state_revision FROM memory_entries WHERE scope_id=? AND id=?',a.scopeId,id).first<{state_revision:number}>();
+ if(!row)throw new MemoryError('MEMORY_NOT_FOUND');
+ if(row.state_revision!==input.expectedStateRevision)throw new MemoryError('STALE_REVISION');
+ const sources=(await q(env,`SELECT v.source_id AS id,EXISTS(SELECT 1 FROM memory_evidence o WHERE o.scope_id=v.scope_id AND o.source_id=v.source_id AND o.entry_id<>v.entry_id) AS shared
+  FROM memory_evidence v WHERE v.scope_id=? AND v.entry_id=? GROUP BY v.source_id`,a.scopeId,id).all<{id:string;shared:number}>()).results;
+ const exclusive=sources.filter(s=>!s.shared).map(s=>s.id),shared=sources.filter(s=>s.shared).map(s=>s.id);
+ const preview={id,exclusiveSources:exclusive.length,sharedSourcesKept:shared.length,irreversible:true,
+  limits:['Content already sent to a model context cannot be withdrawn.','External or earlier backups are not modified.']};
+ if(input.dryRun)return {dryRun:true,...preview};
+ const ts=now();
+ await batchOrExplain(env,a,[scopeGuard(env,a),
+  guard(env,'EXISTS(SELECT 1 FROM memory_entries WHERE scope_id=? AND id=? AND state_revision=?)',a.scopeId,id,input.expectedStateRevision),
+  // Evidence must go before entries (revisions cascade) and before exclusive sources (RESTRICT).
+  q(env,'DELETE FROM memory_evidence WHERE scope_id=? AND entry_id=?',a.scopeId,id),
+  q(env,'DELETE FROM memory_entries WHERE scope_id=? AND id=?',a.scopeId,id),
+  q(env,`DELETE FROM memory_sources WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))
+   AND NOT EXISTS(SELECT 1 FROM memory_evidence v WHERE v.scope_id=memory_sources.scope_id AND v.source_id=memory_sources.id)`,a.scopeId,JSON.stringify(exclusive)),
+  q(env,"INSERT OR IGNORE INTO memory_tombstones(scope_id,kind,id,forgotten_at) VALUES(?,'entry',?,?)",a.scopeId,id,ts),
+  q(env,`INSERT OR IGNORE INTO memory_tombstones(scope_id,kind,id,forgotten_at) SELECT ?,'source',value,? FROM json_each(?)
+   WHERE NOT EXISTS(SELECT 1 FROM memory_sources s WHERE s.scope_id=? AND s.id=value)`,a.scopeId,ts,JSON.stringify(exclusive),a.scopeId),
+  q(env,"INSERT INTO memory_events(scope_id,entry_id,kind,actor_id,reason,recorded_at) VALUES(?,?,'forget',?,'',?)",a.scopeId,id,a.actorId,ts)]);
+ return {dryRun:false,forgotten:true,...preview};
+}
+
+const aliasInput=z.object({kind:z.enum(['subject','attribute','qualifier']),alias:memoryKeySchema,canonical:memoryKeySchema}).strict()
+ .refine(x=>x.alias!==x.canonical,'Alias must differ from canonical key');
+/** Records that `alias` names the same key as `canonical` for future writes. Existing
+ * entries keep their stored keys; reconciling duplicates is a normal supersede/associate. */
+export async function registerKeyAlias(env:Env,a:MemoryAccess,raw:unknown){
+ const input=aliasInput.parse(raw);await requireScope(env,a);
+ // Chains are flattened: an alias always points at a canonical key that is not itself an alias.
+ const target=await q(env,'SELECT canonical FROM memory_key_aliases WHERE scope_id=? AND kind=? AND alias=?',a.scopeId,input.kind,input.canonical).first<{canonical:string}>();
+ const canonical=target?.canonical??input.canonical;
+ if(canonical===input.alias)throw new MemoryError('ALIAS_CYCLE');
+ const ts=now();
+ await batchOrExplain(env,a,[scopeGuard(env,a),
+  q(env,`INSERT INTO memory_key_aliases(scope_id,kind,alias,canonical,created_at) VALUES(?,?,?,?,?)
+   ON CONFLICT(scope_id,kind,alias) DO UPDATE SET canonical=excluded.canonical`,a.scopeId,input.kind,input.alias,canonical,ts),
+  q(env,'UPDATE memory_key_aliases SET canonical=? WHERE scope_id=? AND kind=? AND canonical=?',canonical,a.scopeId,input.kind,input.alias)]);
+ return {kind:input.kind,alias:input.alias,canonical};
+}
