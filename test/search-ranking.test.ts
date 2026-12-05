@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { paragraphChunks, semanticIntentScore, reciprocalRankFusion, DEFAULT_MIN_SEMANTIC_SCORE,searchTitleMatch } from '../src/search-ranking.js';
+import { paragraphChunks, paragraphChunkSpans, semanticIntentScore, reciprocalRankFusion, DEFAULT_MIN_SEMANTIC_SCORE,searchTitleMatch } from '../src/search-ranking.js';
 import { search } from '../src/search.js';
 import type { Env } from '../src/types.js';
 
@@ -114,4 +114,33 @@ test('own titles support Markdown extensions, formatting separators and empty qu
  assert.equal(searchTitleMatch('向量检索',['向量检索与成本']),2);
  assert.equal(searchTitleMatch('不存在',['README.md']),0);
  assert.equal(searchTitleMatch('',['README.md']),0);
+});
+
+test('large legal documents never silently truncate and spans preserve Unicode',()=>{
+  const content=Array.from({length:650},(_,i)=>'段落'+i+':'+('文字内容'.repeat(185))+'。\n\n').join('');
+  assert.ok(content.length<500000);
+  const spans=paragraphChunkSpans(content);
+  assert.ok(spans.length>500);
+  assert.equal(spans[0]!.start,0);
+  assert.equal(spans.at(-1)!.end,content.trimEnd().length);
+  for(const [i,span] of spans.entries()){
+    assert.equal(span.text,content.slice(span.start,span.end));
+    assert.ok(span.text.length<=1200);
+    if(i)assert.ok(span.start<=spans[i-1]!.end);
+  }
+  for(const span of paragraphChunkSpans('a'.repeat(1199)+'😀'+'b'.repeat(1600))){
+    assert.doesNotMatch(span.text,/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/);
+  }
+});
+test('hybrid and auto degrade independently without hiding explicit semantic errors',async()=>{
+  const data=fixture({},['robot']);
+  Object.assign(data.env.AI,{run:async()=>{throw Error('embedding unavailable');}});
+  for(const mode of ['hybrid','auto'] as const){
+    const result=await search(data.env,{query:'PID',mode});
+    assert.equal(result.results[0]?.id,'robot');
+    assert.ok('degraded' in result&&result.degraded);
+    assert.ok('unavailableChannels' in result);
+    assert.deepEqual(result.unavailableChannels,['semantic']);
+  }
+  await assert.rejects(search(data.env,{query:'PID',mode:'semantic'}),/embedding unavailable/);
 });

@@ -69,7 +69,7 @@ export function paragraphChunks(content:string,maxChars=1200):string[] {
 }
 
 /** UTF-16 source positions use the same boundaries as the embedding input. */
-export function paragraphChunkSpans(content:string,maxChars=1200,maxChunks=500):Array<{text:string;start:number;end:number}>{
+export function legacyParagraphChunkSpans(content:string,maxChars=1200,maxChunks=500):Array<{text:string;start:number;end:number}>{
   const text=content.trim();
   if(!text)return [];
   const offset=content.length-content.trimStart().length;
@@ -97,6 +97,38 @@ export function paragraphChunkSpans(content:string,maxChars=1200,maxChunks=500):
     chunks.push({text:text.slice(start,end),start:start+offset,end:end+offset});
     const next=Math.max(start+1,end-overlap);
     start=next;
+  }
+  return chunks;
+}
+
+/** Current index projection: complete coverage with bounded UTF-16 spans. */
+export function paragraphChunkSpans(content:string,maxChars=1200,maxChunks=Infinity):Array<{text:string;start:number;end:number}>{
+  const text=content.trim();
+  if(!text)return [];
+  const offset=content.length-content.trimStart().length;
+  const max=Math.max(160,Math.floor(maxChars));
+  const overlap=Math.min(120,Math.floor(max/10));
+  const chunks:Array<{text:string;start:number;end:number}>=[];
+  const splitsPair=(at:number)=>at>0&&at<text.length&&
+    text.charCodeAt(at-1)>=0xd800&&text.charCodeAt(at-1)<=0xdbff&&
+    text.charCodeAt(at)>=0xdc00&&text.charCodeAt(at)<=0xdfff;
+  // Search a bounded window rather than repeatedly scanning the whole prefix.
+  const delimiters=['\n\n','\n','。','！','？','. ','; ','；'];
+  let start=0;
+  while(start<text.length&&chunks.length<maxChunks){
+    let end=Math.min(text.length,start+max);
+    if(end<text.length){
+      const window=text.slice(start,end),minBreak=Math.floor(max*0.6);
+      for(const delimiter of delimiters){
+        const position=window.lastIndexOf(delimiter);
+        if(position>=minBreak){end=start+position+delimiter.length;break;}
+      }
+      if(splitsPair(end))end--;
+    }
+    chunks.push({text:text.slice(start,end),start:start+offset,end:end+offset});
+    if(end===text.length)break;
+    start=Math.max(start+1,end-overlap);
+    if(splitsPair(start))start--;
   }
   return chunks;
 }

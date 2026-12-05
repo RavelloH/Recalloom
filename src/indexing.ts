@@ -1,7 +1,7 @@
 import { prepareDocumentTags } from './tags/engine.js';
 import type { Env } from './types.js';
 import { StorageError } from './types.js';
-import { paragraphChunks } from './search-ranking.js';
+import { paragraphChunks,paragraphChunkSpans } from './search-ranking.js';
 import { sha256 } from './version.js';
 import { tagBatch, tagGuard } from './tags/catalog.js';
 
@@ -155,8 +155,10 @@ export async function processIndexJobs(
         const old = (await env.DB.prepare(
           'SELECT chunk_id FROM search_chunks WHERE record_id=?'
         ).bind(record.id).all<{ chunk_id: string }>()).results.map(row => row.chunk_id);
-        const chunks = record.status === 'archived'
-          ? [] : splitText(record.name + '\n' + record.content);
+        const spans = record.status === 'archived'
+          ? [] : paragraphChunkSpans(record.name + '\n' + record.content);
+        const chunks = spans.map(span=>span.text);
+        const bodyOffset=record.name.length+1;
         total = chunks.length;
         await progress('embedding', 0);
         for (let i = 0; i < chunks.length; i += 8) {
@@ -185,8 +187,9 @@ export async function processIndexJobs(
           ];
           for (let i = 0; i < chunks.length; i++)
             statements.push(env.DB.prepare(
-              'INSERT INTO search_chunks(chunk_id,record_id,revision,chunk_index,content) VALUES(?,?,?,?,?)'
-            ).bind(ids[i], record.id, record.revision, i, chunks[i]));
+              'INSERT INTO search_chunks(chunk_id,record_id,revision,chunk_index,content,source_start,source_end) VALUES(?,?,?,?,?,?,?)'
+            ).bind(ids[i], record.id, record.revision, i, chunks[i],
+              Math.max(0,spans[i]!.start-bodyOffset),Math.max(0,spans[i]!.end-bodyOffset)));
           if (old.length) statements.push(env.DB.prepare(
             'INSERT INTO index_vector_garbage(id,chunk_ids,not_before) VALUES(?,?,?)'
           ).bind(token + '-old', JSON.stringify(old), iso()));

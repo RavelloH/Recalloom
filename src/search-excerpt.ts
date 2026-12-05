@@ -1,4 +1,4 @@
-import {paragraphChunkSpans} from './search-ranking.js';
+import {paragraphChunkSpans,legacyParagraphChunkSpans} from './search-ranking.js';
 import {searchSnippet,searchSnippetRange} from './search-snippet.js';
 
 export type SearchDocument={name:string;content:string;revision:number};
@@ -41,13 +41,23 @@ function sourceRegion(content:string,start:number,end:number){
  return {source:prefix+content.slice(start,end),start:contextStart,end,plain:false,lineStart:contextLine,lineEnd:lineEndNumber};
 }
 
-export function searchExcerpt(query:string,raw:string,document?:SearchDocument,chunkIndex?:number){
+export function searchExcerpt(query:string,raw:string,document?:SearchDocument,chunkIndex?:number,sourceSpan?:{start:number;end:number}){
  let range=document&&chunkIndex===undefined?searchSnippetRange(query,document.content,1200):undefined;
  if(document&&chunkIndex!==undefined){
-  const span=paragraphChunkSpans(document.name+'\n'+document.content,1200,chunkIndex+1)[chunkIndex];
-  if(span?.text===raw){
-   const prefix=document.name.length+1;
-   range={start:Math.max(0,span.start-prefix),end:Math.max(0,span.end-prefix)};
+  const prefix=document.name.length+1;
+  if(sourceSpan){
+   const {start,end}=sourceSpan;
+   // Offsets are into the original body, not the filename-prefixed projection.
+   if(Number.isInteger(start)&&Number.isInteger(end)&&start>=0&&end>start&&end<=document.content.length&&
+      (start===0?raw.endsWith(document.content.slice(start,end)):raw===document.content.slice(start,end)))
+    range={start,end};
+  }else{
+   // Older published chunks retain their original boundary algorithm.
+   const input=document.name+'\n'+document.content;
+   const legacy=legacyParagraphChunkSpans(input,1200,chunkIndex+1)[chunkIndex];
+   const span=legacy?.text===raw?legacy:paragraphChunkSpans(input,1200,chunkIndex+1)[chunkIndex];
+   if(span?.text===raw&&span.end>prefix)
+    range={start:Math.max(0,span.start-prefix),end:Math.max(0,span.end-prefix)};
   }
  }
  if(document&&range){

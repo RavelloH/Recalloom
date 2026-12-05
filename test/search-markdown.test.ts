@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {searchMarkdownText} from '../src/search-markdown.js';
 import {searchExcerpt} from '../src/search-excerpt.js';
-import {paragraphChunks,paragraphChunkSpans} from '../src/search-ranking.js';
+import {paragraphChunks,paragraphChunkSpans,legacyParagraphChunkSpans} from '../src/search-ranking.js';
 
 test('Markdown summaries retain visible labels, technical identifiers and formula expressions',()=>{
  const source='# **检索说明**\n\n[官方指南](https://example.com/very/long/path) 与 `C++ C# foo_bar *ptr x < y`。\n\n公式 $P=UI$ 和 $x_1^2+\\alpha$。\n\n![结构图](https://example.com/image.png)';
@@ -80,4 +80,17 @@ test('CR-only source and display math with an opening-line expression preserve e
  const excerpt=searchExcerpt('TERM_70',chunks[index]!,document,index);
  assert.ok(excerpt.snippet.includes('TERM_70 = *A_1 * B_2'),excerpt.snippet);
  assert.equal(excerpt.lineStart,3);
+});
+
+test('legacy and persisted spans remain readable across boundary changes',()=>{
+ const document={name:'edge.md',content:'a'.repeat(1199-8)+'😀'+'b'.repeat(1500)+'\nEND_EVIDENCE',revision:1};
+ const input=document.name+'\n'+document.content;
+ const old=legacyParagraphChunkSpans(input)[1]!;
+ const oldExcerpt=searchExcerpt('b',old.text,document,1);
+ assert.ok(oldExcerpt.lineStart);
+ const span=paragraphChunkSpans(input).at(-1)!;
+ const prefix=document.name.length+1;
+ const current=searchExcerpt('END_EVIDENCE',span.text,document,999,{start:Math.max(0,span.start-prefix),end:span.end-prefix});
+ assert.ok(current.snippet.includes('END_EVIDENCE'));
+ assert.ok(current.lineEnd);
 });

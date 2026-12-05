@@ -51,7 +51,7 @@ export function SearchPage(){
   <Swap state={state+':'+submitted+':'+mode}>
    {state==='loading'?<SearchLoading/>:state==='error'?<div className="search-error"><ErrorText error={q.error}/><Button label="重试搜索" variant="secondary" size="sm" onClick={()=>void q.refetch()}/></div>:state==='ready'?<>
     <div className="search-note"><AutoTransition as="span" transitionKey={items.length}><strong>{items.length} 条结果</strong></AutoTransition><span className="muted small">{mode==='semantic'?'按语义相关性排列':'精确匹配已高亮'}</span></div>
-    <AutoResizer>{q.data?.degraded?<p className="search-status-note muted small" role="status">语义搜索暂不可用，当前显示关键词结果。</p>:q.data?.indexMayLag?<p className="search-status-note muted small">新内容的语义索引可能略有延迟。</p>:null}</AutoResizer>
+    <AutoResizer>{q.data?.degraded?<p className="search-status-note muted small" role="status">{q.data.unavailableChannels?.includes('literal')?'关键词搜索暂不可用，当前显示语义结果。':'语义搜索暂不可用，当前显示关键词结果。'}</p>:q.data?.indexMayLag?<p className="search-status-note muted small">新内容的语义索引可能略有延迟。</p>:null}</AutoResizer>
     {q.isError&&<div className="search-error"><ErrorText error={q.error}/><Button label="重试搜索" variant="ghost" size="sm" onClick={()=>void q.refetch()}/></div>}
     <div className="search-results">{items.map((result,index)=><SearchResultCard key={result.id+'-'+index} result={result} index={index} query={submitted}/>)}</div>
    </>:state==='empty'?<Empty title="未找到结果" description="尝试其他关键词，或切换到“语义”按含义查找。"/>:<div className="search-initial-hint"><Icon name="search" size="md"/><p>输入关键词或问题开始搜索。“智能”结合关键词与语义，也可以按名称或含义查找。</p></div>}
