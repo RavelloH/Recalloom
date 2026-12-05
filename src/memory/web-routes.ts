@@ -8,6 +8,7 @@ import {listMemoryEntries,memoryEntryHistory,withdrawMemoryEntry,restoreMemoryEn
 import {memoryTypes,normativeForces,memoryKeySchema} from './model.js';
 import {intervalSchema} from './time.js';
 import {MemoryError} from './access.js';
+import {exportMemorySnapshot,importMemorySnapshot} from './snapshot.js';
 
 /* Owner Web API for Memory, mounted under /api/memory. The parent Web API middleware has
  * already verified the session cookie and same-origin for mutations. Owner input is the
@@ -17,7 +18,7 @@ type Vars={webSession:WebSession};
 export const memoryWebApi=new Hono<{Bindings:Env;Variables:Vars}>();
 const noStore={'cache-control':'no-store','x-content-type-options':'nosniff','referrer-policy':'no-referrer'};
 const json=(value:unknown,status:200|201=200)=>Response.json(value,{status,headers:noStore});
-const MAX_BODY=40000;
+const MAX_BODY=40000,MAX_SNAPSHOT=50_000_000;
 async function body<T extends z.ZodTypeAny>(req:Request,schema:T):Promise<z.infer<T>>{
  if(!(req.headers.get('content-type')??'').toLowerCase().startsWith('application/json'))throw new MemoryError('INVALID_CONTENT_TYPE');
  const text=await req.text();
@@ -75,6 +76,21 @@ export function memoryErrorStatus(code:string):400|401|403|404|409|413{
  if(code==='OWNER_REQUIRED'||code==='INSUFFICIENT_SCOPE')return 403;
  if(code==='PAYLOAD_TOO_LARGE')return 413;
  if(['STALE_REVISION','IDEMPOTENCY_CONFLICT','IDENTITY_CONFLICT','HISTORY_CONFLICT','SOURCE_ID_CONFLICT','SOURCE_FORGOTTEN',
-  'MEMORY_ALREADY_WITHDRAWN','MEMORY_NOT_WITHDRAWN','MEMORY_NOT_ACTIVE','ALIAS_CYCLE'].includes(code))return 409;
+  'MEMORY_ALREADY_WITHDRAWN','MEMORY_NOT_WITHDRAWN','MEMORY_NOT_ACTIVE','ALIAS_CYCLE','SNAPSHOT_CONFLICT','SNAPSHOT_CHANGED'].includes(code))return 409;
+ if(code==='SNAPSHOT_TOO_LARGE')return 413;
  return 400;
 }
+
+/** Owner backup. The response may contain sensitive personal memory; never cache it. */
+memoryWebApi.get('/snapshot',async c=>{
+ const snapshot=await exportMemorySnapshot(c.env,await access(c));
+ return new Response(JSON.stringify(snapshot),{headers:{...noStore,'content-type':'application/json; charset=utf-8',
+  'content-disposition':'attachment; filename="recalloom-memory-'+snapshot.exportedAt.slice(0,10)+'.json"'}});
+});
+memoryWebApi.post('/snapshot/import',async c=>{
+ const text=await c.req.text();
+ if(new TextEncoder().encode(text).length>MAX_SNAPSHOT)throw new MemoryError('PAYLOAD_TOO_LARGE');
+ let parsed:unknown;try{parsed=JSON.parse(text);}catch{throw new MemoryError('INVALID_JSON');}
+ const input=z.object({bundle:z.unknown(),dryRun:z.boolean().default(true)}).strict().parse(parsed);
+ return json(await importMemorySnapshot(c.env,await access(c),input.bundle,input.dryRun));
+});

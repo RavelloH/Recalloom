@@ -17,7 +17,8 @@ export function memoryFixture(){
  };};
  const DB={prepare,async batch(statements:ReturnType<typeof prepare>[]){
   const callback=beforeBatch;beforeBatch=undefined;callback?.();
-  sql.exec('BEGIN');try{const results=[];for(const s of statements)results.push(await s.run());sql.exec('COMMIT');return results;}catch(e){sql.exec('ROLLBACK');throw e;}
+  // Like D1: one transaction; SELECT statements return rows, others return change counts.
+  sql.exec('BEGIN');try{const results=[];for(const s of statements)results.push(/^\s*SELECT/i.test(s.query)?{...await s.all(),meta:{changes:0}}:await s.run());sql.exec('COMMIT');return results;}catch(e){sql.exec('ROLLBACK');throw e;}
  }};
  const env={DB} as unknown as Env;
  const owner:MemoryAccess={scopeId:'owner',scopeEpoch:1,actorId:'local-test'};
