@@ -9,6 +9,7 @@ import {memoryTypes,normativeForces,memoryKeySchema} from './model.js';
 import {intervalSchema} from './time.js';
 import {MemoryError} from './access.js';
 import {exportMemorySnapshot,importMemorySnapshot} from './snapshot.js';
+import {listScenes,readScene,updateScene,forgetScene} from './scenes.js';
 
 /* Owner Web API for Memory, mounted under /api/memory. The parent Web API middleware has
  * already verified the session cookie and same-origin for mutations. Owner input is the
@@ -77,12 +78,19 @@ export function memoryErrorStatus(code:string):400|401|403|404|409|413|422{
  if(code==='PAYLOAD_TOO_LARGE')return 413;
  if(['STALE_REVISION','IDEMPOTENCY_CONFLICT','IDENTITY_CONFLICT','HISTORY_CONFLICT','SOURCE_ID_CONFLICT','SOURCE_FORGOTTEN',
   'MEMORY_ALREADY_WITHDRAWN','MEMORY_NOT_WITHDRAWN','MEMORY_NOT_ACTIVE','ALIAS_CYCLE','SNAPSHOT_CONFLICT','SNAPSHOT_CHANGED','STALE_CANDIDATES'].includes(code))return 409;
- if(code==='CANDIDATES_NOT_FOUND'||code==='MUTATION_NOT_FOUND')return 404;
+ if(code==='CANDIDATES_NOT_FOUND'||code==='MUTATION_NOT_FOUND'||code==='SCENE_NOT_FOUND')return 404;
  if(code==='CURATOR_OUTPUT_INVALID')return 422;
  if(code==='SNAPSHOT_TOO_LARGE')return 413;
  return 400;
 }
 
+memoryWebApi.get('/scenes',async c=>{
+ const p=new URL(c.req.url).searchParams;
+ return json(await listScenes(c.env,await access(c),{status:p.get('status')??undefined,limit:p.has('limit')?Number(p.get('limit')):undefined}));
+});
+memoryWebApi.get('/scenes/:id',async c=>json(await readScene(c.env,await access(c),entryId(c.req.param('id')))));
+memoryWebApi.post('/scenes/:id',async c=>json(await updateScene(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,z.unknown()))));
+memoryWebApi.post('/scenes/:id/forget',async c=>json(await forgetScene(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,z.unknown()))));
 /** Owner backup. The response may contain sensitive personal memory; never cache it. */
 memoryWebApi.get('/snapshot',async c=>{
  const snapshot=await exportMemorySnapshot(c.env,await access(c));

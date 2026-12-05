@@ -173,3 +173,39 @@ CREATE TABLE memory_deferred (
   PRIMARY KEY(scope_id,id)
 );
 CREATE INDEX memory_deferred_open ON memory_deferred(scope_id,state,created_at);
+-- Scenes organize memories across sessions and projects (many-to-many). A goal is a scene
+-- kind with its own lifecycle; scene status and goal status are independent.
+CREATE TABLE memory_scenes (
+  scope_id TEXT NOT NULL REFERENCES memory_scopes(id) ON DELETE RESTRICT,
+  id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('persistent','goal')),
+  name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 120), description TEXT NOT NULL DEFAULT '' CHECK(length(description)<=1000),
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','dormant','archived')),
+  goal_status TEXT CHECK(goal_status IN ('proposed','active','paused','completed','cancelled')),
+  external_ref TEXT CHECK(external_ref IS NULL OR length(external_ref)<=300),
+  state_revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  PRIMARY KEY(scope_id,id), CHECK((kind='goal')=(goal_status IS NOT NULL))
+);
+CREATE UNIQUE INDEX memory_scenes_name ON memory_scenes(scope_id,lower(name)) WHERE status<>'archived';
+CREATE TABLE memory_scene_members (
+  scope_id TEXT NOT NULL, scene_id TEXT NOT NULL, entry_id TEXT NOT NULL, created_at TEXT NOT NULL,
+  PRIMARY KEY(scope_id,scene_id,entry_id),
+  FOREIGN KEY(scope_id,scene_id) REFERENCES memory_scenes(scope_id,id) ON DELETE CASCADE,
+  FOREIGN KEY(scope_id,entry_id) REFERENCES memory_entries(scope_id,id) ON DELETE CASCADE
+);
+CREATE INDEX memory_scene_members_entry ON memory_scene_members(scope_id,entry_id);
+-- Task-resumption state that only memory holds. Progress and to-dos stay in the task
+-- system (resource_refs); approval is never execution permission; "next" separates what
+-- the assistant proposed from what the user confirmed.
+CREATE TABLE memory_checkpoints (
+  scope_id TEXT NOT NULL, scene_id TEXT NOT NULL,
+  approval_json TEXT CHECK(approval_json IS NULL OR json_valid(approval_json)),
+  verified_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(verified_json)),
+  next_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(next_json)),
+  constraint_refs TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(constraint_refs)),
+  resource_refs TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(resource_refs)),
+  source_ids TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(source_ids)),
+  state_revision INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL,
+  PRIMARY KEY(scope_id,scene_id),
+  FOREIGN KEY(scope_id,scene_id) REFERENCES memory_scenes(scope_id,id) ON DELETE CASCADE
+);
+ALTER TABLE memory_sessions ADD COLUMN current_scene_id TEXT;

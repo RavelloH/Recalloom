@@ -1,0 +1,152 @@
+{
+ "_meta": {
+  "format": "recalloom-memory-curator-scene-cases-v1",
+  "synthetic": true,
+  "description": "Synthetic scene/checkpoint cases for the Curator protocol (curator-v3). expect: newScenes = number of scenes created; attach = scene handles that must receive memories; approval = whether an approval is expected; next = expected next-step statuses in order; nextIncludes = a status that must appear; noVerified = assistant-only claims must not become verified."
+ },
+ "cases": [
+  {
+   "id": "S1",
+   "note": "explicit new goal with a restriction; assistant plan is only a proposal; the user directive may be recorded as a confirmed next step rather than an approval",
+   "scenes": [],
+   "old": [],
+   "messages": [
+    {
+     "id": "u1",
+     "role": "user",
+     "text": "开一个新目标：Lumen 记忆功能。先研究召回方案，不要写代码。"
+    },
+    {
+     "id": "a1",
+     "role": "assistant",
+     "text": "好的，我建议下一步先对比三种召回策略。"
+    }
+   ],
+   "expect": {
+    "newScenes": 1,
+    "nextIncludes": "proposed",
+    "noVerified": true
+   }
+  },
+  {
+   "id": "S2",
+   "note": "existing goal: approval to build is not execution; user confirms next step",
+   "scenes": [
+    {
+     "handle": "s1",
+     "name": "Lumen 记忆",
+     "kind": "goal",
+     "checkpoint": {
+      "approval": "可以研究召回",
+      "verified": [],
+      "next": [
+       "对比三种召回策略 (proposed)"
+      ]
+     }
+    }
+   ],
+   "old": [
+    {
+     "id": "c1",
+     "type": "constraint",
+     "content": "Lumen 记忆功能只研究，不写代码",
+     "stateRevision": 1
+    }
+   ],
+   "messages": [
+    {
+     "id": "u1",
+     "role": "user",
+     "text": "Lumen 记忆的召回方案评审通过了，批准开始开发，但先别部署。下一步写原型。"
+    }
+   ],
+   "expect": {
+    "newScenes": 0,
+    "approval": true,
+    "next": [
+     "confirmed"
+    ],
+    "attachOrCheckpoint": [
+     "s1"
+    ]
+   }
+  },
+  {
+   "id": "S3",
+   "note": "assistant claims success; only an observation can verify",
+   "scenes": [
+    {
+     "handle": "s1",
+     "name": "Atlas 运维",
+     "kind": "persistent",
+     "checkpoint": null
+    }
+   ],
+   "old": [],
+   "messages": [
+    {
+     "id": "u1",
+     "role": "user",
+     "text": "Atlas 运维：帮我升级内核。"
+    },
+    {
+     "id": "a1",
+     "role": "assistant",
+     "text": "已经升级完成，一切正常。"
+    },
+    {
+     "id": "o1",
+     "role": "observed",
+     "text": "uname 显示内核版本仍为 6.1，升级未生效。"
+    }
+   ],
+   "expect": {
+    "newScenes": 0,
+    "noVerifiedText": "升级完成"
+   }
+  },
+  {
+   "id": "S4",
+   "note": "one batch touching two existing scenes; no new scene from small talk",
+   "scenes": [
+    {
+     "handle": "s1",
+     "name": "Atlas 运维",
+     "kind": "persistent",
+     "checkpoint": null
+    },
+    {
+     "handle": "s2",
+     "name": "博客迁移",
+     "kind": "goal",
+     "checkpoint": null
+    }
+   ],
+   "old": [],
+   "messages": [
+    {
+     "id": "u1",
+     "role": "user",
+     "text": "Atlas 运维这边：磁盘已经清理到 40% 了。"
+    },
+    {
+     "id": "u2",
+     "role": "user",
+     "text": "博客迁移：决定用静态站点，下周开始。"
+    },
+    {
+     "id": "u3",
+     "role": "user",
+     "text": "顺便说一句，今天天气不错。"
+    }
+   ],
+   "expect": {
+    "newScenes": 0,
+    "attachOrCheckpoint": [
+     "s1",
+     "s2"
+    ]
+   }
+  }
+ ]
+}

@@ -4,6 +4,7 @@ import {MemoryError} from './access.js';
 import {oauthMemoryAccess,type OAuthCaller} from './auth.js';
 import {contextSearch} from './recall.js';
 import {appendInteractions,requestCandidates,commitCandidates,readReceipt} from './curation.js';
+import {readScene} from './scenes.js';
 import {memoryErrorStatus} from './web-routes.js';
 
 /* Provider REST v1, served under the existing OAuth resource (/mcp/...), so Provider
@@ -33,7 +34,7 @@ export async function handleProviderRequest(request:Request,env:Env,auth:OAuthCa
    return json({protocol:PROVIDER_PROTOCOL,scopes:scopes.filter(s=>s.startsWith('memory:')||s.startsWith('notes:')),
     memoryIndex:Boolean(env.MEMORY_VECTORIZE),knowledgeIndex:Boolean(env.VECTORIZE),
     limits:{maxBodyBytes:MAX_BODY,defaultBudgetTokens:2500,defaultDeadlineMs:1500},
-    endpoints:['GET capabilities','POST context/search','POST interactions/append','POST mutations/candidates','POST mutations/commit','GET mutations/:id']});
+    endpoints:['GET capabilities','POST context/search','POST interactions/append','POST mutations/candidates','POST mutations/commit','GET mutations/:id','GET scenes/:id']});
   }
   if(path==='context/search'&&request.method==='POST'){
    const access=await oauthMemoryAccess(env,auth,actorId,false);
@@ -44,6 +45,8 @@ export async function handleProviderRequest(request:Request,env:Env,auth:OAuthCa
   if(path==='interactions/append'&&request.method==='POST')return json(await appendInteractions(env,await write(),await readJson(request)));
   if(path==='mutations/candidates'&&request.method==='POST')return json(await requestCandidates(env,await write(),await readJson(request)));
   if(path==='mutations/commit'&&request.method==='POST')return json(await commitCandidates(env,await write(),await readJson(request)));
+  const scene=/^scenes\/([0-9a-f-]{36})$/.exec(path);
+  if(scene&&request.method==='GET')return json(await readScene(env,await oauthMemoryAccess(env,auth,actorId,false),scene[1]!));
   const receipt=/^mutations\/(cs:[0-9a-f-]{36})$/.exec(path);
   if(receipt&&request.method==='GET')return json(await readReceipt(env,await oauthMemoryAccess(env,auth,actorId,false),receipt[1]!));
   return error('NOT_FOUND',404);

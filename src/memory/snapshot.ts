@@ -22,6 +22,9 @@ const rows={
   session_id:nstr,seq:int.nullable(),time_zone:nstr,processed_at:nstr}).strict(),
  sessions:z.object({id:str,actor_id:str,parent_id:nstr,captured_seq:int,processed_seq:int,created_at:str,updated_at:str}).strict(),
  deferred:z.object({id:str,source_ids:str,reason:str,state:str,offered:int,created_at:str,updated_at:str}).strict(),
+ scenes:z.object({id:str,kind:str,name:str,description:str,status:str,goal_status:nstr,external_ref:nstr,state_revision:int,created_at:str,updated_at:str}).strict(),
+ sceneMembers:z.object({scene_id:str,entry_id:str,created_at:str}).strict(),
+ checkpoints:z.object({scene_id:str,approval_json:nstr,verified_json:str,next_json:str,constraint_refs:str,resource_refs:str,source_ids:str,state_revision:int,updated_at:str}).strict(),
  evidence:z.object({entry_id:str,semantic_revision:int,source_id:str,recorded_at:str}).strict(),
  aliases:z.object({kind:str,alias:str,canonical:str,created_at:str}).strict(),
  tombstones:z.object({kind:str,id:str,forgotten_at:str}).strict(),
@@ -43,6 +46,9 @@ const SELECTS:Record<keyof SnapshotData,string>={
  sources:'SELECT id,actor_id,source_kind,basis,content,content_sha256,observed_at,recorded_at,session_id,seq,time_zone,processed_at FROM memory_sources WHERE scope_id=? ORDER BY id',
  sessions:'SELECT id,actor_id,parent_id,captured_seq,processed_seq,created_at,updated_at FROM memory_sessions WHERE scope_id=? ORDER BY id',
  deferred:'SELECT id,source_ids,reason,state,offered,created_at,updated_at FROM memory_deferred WHERE scope_id=? ORDER BY id',
+ scenes:'SELECT id,kind,name,description,status,goal_status,external_ref,state_revision,created_at,updated_at FROM memory_scenes WHERE scope_id=? ORDER BY id',
+ sceneMembers:'SELECT scene_id,entry_id,created_at FROM memory_scene_members WHERE scope_id=? ORDER BY scene_id,entry_id',
+ checkpoints:'SELECT scene_id,approval_json,verified_json,next_json,constraint_refs,resource_refs,source_ids,state_revision,updated_at FROM memory_checkpoints WHERE scope_id=? ORDER BY scene_id',
  evidence:'SELECT entry_id,semantic_revision,source_id,recorded_at FROM memory_evidence WHERE scope_id=? ORDER BY entry_id,semantic_revision,source_id',
  aliases:'SELECT kind,alias,canonical,created_at FROM memory_key_aliases WHERE scope_id=? ORDER BY kind,alias',
  tombstones:'SELECT kind,id,forgotten_at FROM memory_tombstones WHERE scope_id=? ORDER BY kind,id',
@@ -148,6 +154,13 @@ export async function importMemorySnapshot(env:Env,a:MemoryAccess,raw:unknown,dr
  // Session watermarks and deferred items restore as-is; existing ones win.
  for(const x of d.sessions)statements.push(q(env,'INSERT OR IGNORE INTO memory_sessions(scope_id,id,actor_id,parent_id,captured_seq,processed_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
   S,x.id,x.actor_id,x.parent_id,x.captured_seq,x.processed_seq,x.created_at,x.updated_at));
+ // Scenes restore if absent; membership only for entries that exist after the import.
+ for(const x of d.scenes)statements.push(q(env,`INSERT OR IGNORE INTO memory_scenes(scope_id,id,kind,name,description,status,goal_status,external_ref,state_revision,created_at,updated_at)
+  VALUES(?,?,?,?,?,?,?,?,?,?,?)`,S,x.id,x.kind,x.name,x.description,x.status,x.goal_status,x.external_ref,x.state_revision,x.created_at,x.updated_at));
+ for(const x of d.checkpoints)statements.push(q(env,`INSERT OR IGNORE INTO memory_checkpoints(scope_id,scene_id,approval_json,verified_json,next_json,constraint_refs,resource_refs,source_ids,state_revision,updated_at)
+  SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM memory_scenes WHERE scope_id=? AND id=?)`,S,x.scene_id,x.approval_json,x.verified_json,x.next_json,x.constraint_refs,x.resource_refs,x.source_ids,x.state_revision,x.updated_at,S,x.scene_id));
+ const membershipStatements=d.sceneMembers.map(x=>q(env,`INSERT OR IGNORE INTO memory_scene_members(scope_id,scene_id,entry_id,created_at)
+  SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM memory_scenes WHERE scope_id=? AND id=?) AND EXISTS(SELECT 1 FROM memory_entries WHERE scope_id=? AND id=?)`,S,x.scene_id,x.entry_id,x.created_at,S,x.scene_id,S,x.entry_id));
  for(const x of d.deferred)statements.push(q(env,'INSERT OR IGNORE INTO memory_deferred(scope_id,id,source_ids,reason,state,offered,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
   S,x.id,x.source_ids,x.reason,x.state,x.offered,x.created_at,x.updated_at));
  for(const e of keepEntries)statements.push(
@@ -166,6 +179,7 @@ export async function importMemorySnapshot(env:Env,a:MemoryAccess,raw:unknown,dr
  for(const m of d.mutations)statements.push(q(env,'INSERT OR IGNORE INTO memory_mutations(scope_id,mutation_id,actor_id,payload_hash,receipt_json,committed_at) VALUES(?,?,?,?,?,?)',S,m.mutation_id,m.actor_id,m.payload_hash,m.receipt_json,m.committed_at));
  for(const ev of rowsOf(d.events))statements.push(q(env,'INSERT INTO memory_events(scope_id,entry_id,kind,actor_id,reason,recorded_at) VALUES(?,?,?,?,?,?)',S,ev.entry_id,ev.kind,ev.actor_id,ev.reason,ev.recorded_at));
  statements.push(q(env,"INSERT INTO memory_events(scope_id,entry_id,kind,actor_id,reason,recorded_at) SELECT ?,value,'restore',?,'snapshot import',? FROM json_each(?)",S,a.actorId,ts,JSON.stringify([...keep])));
+ statements.push(...membershipStatements);
  // Vectors are not part of the backup; imported entries are re-embedded.
  for(const id of keep)statements.push(enqueueMemoryIndex(env,S,id,ts));
  try{await env.DB.batch(statements);}

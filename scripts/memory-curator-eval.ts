@@ -6,7 +6,7 @@
  *   npx tsx scripts/memory-curator-eval.ts score <prepared.json> <replies.json>
  * Scores operation labels (op:type for creates, op:target otherwise) per case. */
 import {readFileSync,writeFileSync} from 'node:fs';
-import {buildCuratorPrompt,parseCuratorReply,curatorPlan,type CuratorCandidate,type CuratorSource} from '../src/memory/curator.js';
+import {buildCuratorPrompt,parseCuratorReply,parseCuratorReplyFull,curatorPlan,curatorScenePlan,type CuratorCandidate,type CuratorSource,type CuratorScene} from '../src/memory/curator.js';
 import {unknownInterval} from '../src/memory/time.js';
 
 type Case={id:string;scene:string;old:{id:string;type:string;content:string;stateRevision:number}[];messages:{id:string;role:string;text:string}[];gold:string[];note:string};
@@ -29,13 +29,35 @@ export function matchesGold(gold:string[],labels:string[]){
  for(const g of gold.filter(g=>g.startsWith('?')))take(g.slice(1));
  return rest.length===0;
 }
+type SceneCase={id:string;note:string;scenes:{handle:string;name:string;kind:'goal'|'persistent';checkpoint:{approval:string|null;verified:string[];next:string[]}|null}[];
+ old:Case['old'];messages:Case['messages'];expect:{newScenes?:number;approval?:boolean;next?:string[];nextIncludes?:string;noVerified?:boolean;noVerifiedText?:string;attachOrCheckpoint?:string[]}};
+const sceneCases=(JSON.parse(readFileSync('test/fixtures/memory-eval/curator-scene-cases.json','utf8')) as {cases:SceneCase[]}).cases;
+const sceneInputs=(c:SceneCase)=>({...inputs({...c,scene:'',gold:[]} as Case),scenes:c.scenes.map((s,i)=>({...s,id:'aaaaaaaa-aaaa-4aaa-8aaa-00000000000'+i,goalStatus:s.kind==='goal'?'active':null,checkpointRevision:s.checkpoint?1:null})) as CuratorScene[]});
 if(mode==='prepare'){
- writeFileSync(a!,JSON.stringify(cases.map(c=>{const {candidates,sources}=inputs(c);return {id:c.id,prompt:buildCuratorPrompt(candidates,sources,{})};})));
+ writeFileSync(a!,JSON.stringify([...cases.map(c=>{const {candidates,sources}=inputs(c);return {id:c.id,prompt:buildCuratorPrompt(candidates,sources,{})};}),
+  ...sceneCases.map(c=>{const x=sceneInputs(c);return {id:c.id,prompt:buildCuratorPrompt(x.candidates,x.sources,{},x.scenes)};})]));
  console.log('prepared',cases.length,'prompts ->',a);
 }else if(mode==='score'){
  const replies=JSON.parse(readFileSync(b!,'utf8')) as {id:string;run:number;reply:string;error?:string;ms:number;usage?:Record<string,number>}[];
  const confusion=new Map<string,number>();let exact=0,total=0,tokensIn=0,tokensOut=0;const ms:number[]=[];
- for(const r of replies){
+ for(const r of replies.filter(r=>r.id.startsWith('S'))){
+  const c=sceneCases.find(x=>x.id===r.id)!,x=sceneInputs(c),problems:string[]=[];
+  try{
+   const full=parseCuratorReplyFull(r.reply),plan=curatorPlan(full.ops,x.candidates,x.sources),sp=curatorScenePlan(full.scenes,full.checkpoints,x.scenes,x.candidates,x.sources,plan.indexMap);
+   const touched=new Set([...sp.attach,...sp.checkpoints].map(t=>'existing' in t.scene?x.scenes.find(s=>s.id===(t.scene as {existing:string}).existing)?.handle:'new'));
+   const e=c.expect;
+   if(e.newScenes!==undefined&&sp.creates.length!==e.newScenes)problems.push('newScenes '+sp.creates.length);
+   if(e.approval!==undefined&&sp.checkpoints.some(k=>k.approval)!==e.approval)problems.push('approval');
+   if(e.next){const got=sp.checkpoints.flatMap(k=>k.next??[]).map(n=>n.status);if(!e.next.every((st,i)=>got[i]===st))problems.push('next '+JSON.stringify(got));}
+   if(e.nextIncludes&&!sp.checkpoints.flatMap(k=>k.next??[]).some(n=>n.status===e.nextIncludes))problems.push('missing '+e.nextIncludes+' next step');
+   if(e.noVerified&&sp.checkpoints.some(k=>k.verified?.length))problems.push('verified from assistant');
+   if(e.noVerifiedText&&sp.checkpoints.some(k=>k.verified?.some(v=>v.text.includes(e.noVerifiedText!))))problems.push('assistant claim verified');
+   for(const h of e.attachOrCheckpoint??[])if(!touched.has(h))problems.push('missed '+h);
+   console.log(`${problems.length?'DIFF':'OK  '} ${c.id}#${r.run} ops=[${plan.operations.map(o=>o.op+(o.op==='create'?':'+o.type:''))}] creates=${JSON.stringify(sp.creates)} touched=[${[...touched]}] `+
+    `checkpoints=${JSON.stringify(sp.checkpoints.map(k=>({approval:k.approval?.text,verified:k.verified?.map(v=>v.text),next:k.next?.map(n=>n.text+':'+n.status)})))} ${problems.join('; ')}  (${c.note})`);
+  }catch(e){console.log('ERR  '+c.id+'#'+r.run+' '+(e instanceof Error?e.message:e));}
+ }
+ for(const r of replies.filter(r=>!r.id.startsWith('S'))){
   const c=cases.find(x=>x.id===r.id)!;total++;ms.push(r.ms);tokensIn+=r.usage?.prompt_tokens??0;tokensOut+=r.usage?.completion_tokens??0;
   let labels:string[]=[],deferred:string[]=[];
   try{
