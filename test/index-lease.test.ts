@@ -389,3 +389,27 @@ test('large garbage manifest reads respect Vectorize 20-ID limit',async()=>{
  assert.equal(f.vectors.size,0);
  assert.equal(f.sql.prepare("SELECT id FROM index_vector_garbage WHERE id='large-gc'").get(),undefined);
 });
+
+test('visibility propagation has a longer bounded retry window without reupload',async()=>{
+ const f=fixture(),record=await createRecord(f.env,{name:'slow-visibility.md',content:'body'});
+ const get=f.env.VECTORIZE.getByIds;
+ f.env.VECTORIZE.getByIds=async()=>[];
+ await processIndexJobs(f.env,1);
+ const initial=f.embeddings.length;
+ const upload=f.env.VECTORIZE.upsert;
+ f.env.VECTORIZE.upsert=async()=>{throw Error('unexpected repeat upload');};
+ for(let i=0;i<6;i++){
+  f.sql.prepare("UPDATE index_jobs SET next_retry_at='2000-01-01' WHERE record_id=?").run(record.id);
+  await processIndexJobs(f.env,1);
+ }
+ const job=f.sql.prepare('SELECT state,attempts,next_retry_at FROM index_jobs').get()!;
+ assert.equal(job.state,'retry');
+ assert.ok(Number(job.attempts)>5);
+ assert.ok(Date.parse(String(job.next_retry_at))>Date.now());
+ f.env.VECTORIZE.getByIds=get;
+ f.env.VECTORIZE.upsert=upload;
+ f.sql.prepare("UPDATE index_jobs SET next_retry_at='2000-01-01' WHERE record_id=?").run(record.id);
+ await processIndexJobs(f.env,1);
+ assert.equal(f.sql.prepare('SELECT state FROM index_jobs').get()!.state,'done');
+ assert.equal(f.embeddings.length,initial);
+});

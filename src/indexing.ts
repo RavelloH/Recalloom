@@ -39,6 +39,9 @@ const VECTOR_BATCH_SIZE = 32;
 // Actual Vectorize Worker getByIds API accepts at most 20 IDs.
 const VECTOR_READ_BATCH_SIZE = 20;
 const MAX_VECTOR_BATCHES = 8;
+// Index propagation can take minutes during Vectorize backlog. Do not treat
+// ordinary not-yet-readable uploads like five consecutive execution failures.
+const MAX_VISIBILITY_ATTEMPTS = 15;
 class IndexYield extends Error {}
 const validVector=(value:unknown):value is number[]=>Array.isArray(value)&&
   value.length===EMBEDDING_DIMENSIONS&&value.every(x=>typeof x==='number'&&Number.isFinite(x));
@@ -375,17 +378,22 @@ export async function processIndexJobs(
       const superseded = error instanceof StorageError &&
         (error.code === 'INDEX_SUPERSEDED' || error.code === 'METADATA_CONFLICT');
       const message = error instanceof Error ? error.message : String(error);
+      const waitingForVisibility=error instanceof StorageError&&error.code==='INDEX_VECTORS_PENDING';
+      const maxAttempts=waitingForVisibility?MAX_VISIBILITY_ATTEMPTS:5;
+      const delaySeconds=waitingForVisibility
+        ? Math.min(60,15*2**Math.min(2,madeProgress?0:job.attempts))
+        : Math.min(3600,30*2**(madeProgress?0:job.attempts));
       await env.DB.prepare(
         `UPDATE index_jobs SET
          state=CASE WHEN generation<>? THEN 'pending'
-           WHEN ?=0 AND attempts>=5 THEN 'failed' ELSE 'retry' END,
+           WHEN ?=0 AND attempts>=? THEN 'failed' ELSE 'retry' END,
          attempts=CASE WHEN generation<>? THEN 0 WHEN ?=1 THEN 1 ELSE attempts END,
          stage=CASE WHEN generation=? AND vector_generation=generation
            AND indexed_revision=revision THEN 'tagging' ELSE 'queued' END,
-         next_retry_at=CASE WHEN generation<>? OR (?=0 AND attempts>=5) THEN NULL ELSE ? END,
+         next_retry_at=CASE WHEN generation<>? OR (?=0 AND attempts>=?) THEN NULL ELSE ? END,
          last_error=?,lease_token=NULL,lease_expires_at=NULL WHERE id=? AND lease_token=?`
-      ).bind(job.generation, Number(madeProgress), job.generation, Number(madeProgress), job.generation, job.generation, Number(madeProgress),
-        new Date(Date.now() + (error instanceof StorageError&&error.code==='INDEX_VECTORS_PENDING' ? 10 : Math.min(3600, 30 * 2 ** (madeProgress?0:job.attempts))) * 1000).toISOString(),
+      ).bind(job.generation, Number(madeProgress), maxAttempts, job.generation, Number(madeProgress), job.generation, job.generation, Number(madeProgress), maxAttempts,
+        new Date(Date.now()+delaySeconds*1000).toISOString(),
         superseded ? null : message.slice(0, 800), job.id, token).run();
       await logRun(env, token, job, superseded ? 'superseded' : 'failed',
         total, Date.now() - start, superseded ? null : message.slice(0, 800));
