@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { consentForm, page } from '../src/auth-page.js';
+import { consentForm, consentPage, page } from '../src/auth-page.js';
 
 test('OAuth consent CSP permits verified client redirect origin (including redirect after POST)', () => {
   const response=page('授权','<form method="post"></form>',200,'https://chatgpt.com');
@@ -52,4 +52,19 @@ test('OAuth page escapes untrusted title', async () => {
   const html=await response.text();
   assert.doesNotMatch(html,/<script>/);
   assert.match(html,/&#60;script&#62;/);
+});
+
+test('consent shell embeds inert escaped data and permits only self-hosted scripts',async()=>{
+ const assets={fetch:async()=>new Response('<html><div id="oauth-consent-placeholder"></div><script src="/assets/oauth.js"></script></html>')} as unknown as Fetcher;
+ const response=await consentPage(new Request('https://example.org/authorize?state=x'),assets,{
+  clientName:'<script>alert(1)</script>',redirectHost:'client.example',handle:'handle',scopes:['notes:read'],signature:'sig'
+ },200,'https://client.example/cb');
+ const html=await response.text();
+ assert.equal(response.status,200);
+ assert.match(html,/data-consent=/);
+ assert.doesNotMatch(html,/<script>alert/);
+ assert.match(html,/name="consentSignature" value="sig"/);
+ assert.match(response.headers.get('content-security-policy')??'',/script-src 'self' 'wasm-unsafe-eval'/);
+ assert.equal(response.headers.get('referrer-policy'),'same-origin');
+ assert.equal(response.headers.get('cache-control'),'no-store');
 });

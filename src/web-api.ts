@@ -24,7 +24,7 @@ import {collectionResults,deleteCollection,getCollection,listCollections,resolve
 import {feedListInput,feedStateInput} from './feed-model.js';
 import {listFeed,getFeedItem,updateFeedState} from './feed.js';
 import {parsePublicImageUrl,proxyRemoteImage,privateImageResponse} from './link-image-proxy.js';
-import { capChallenge,capRedeem,webLogin,session,logout,listWebSessions,revokeWebSession,checkOrigin,cookie,WEB_COOKIE,type WebSession } from './web-auth.js';
+import { capChallenge,capRedeem,oauthProofContext,webLogin,session,logout,listWebSessions,revokeWebSession,checkOrigin,cookie,WEB_COOKIE,type WebSession } from './web-auth.js';
 
 type Vars={webSession:WebSession};
 export const webApi=new Hono<{Bindings:Env;Variables:Vars}>().basePath('/api');
@@ -78,7 +78,7 @@ webApi.use('*',async(c,next)=>{
   // Always restrict browser credential-bearing mutations to the same origin.
   if(!['GET','HEAD','OPTIONS'].includes(method)&&!checkOrigin(c.req.raw))return err('INVALID_ORIGIN',403);
   if(method==='OPTIONS')return err('METHOD_NOT_ALLOWED',405);
-  if((path==='/api/auth/cap/challenge'||path==='/api/auth/cap/redeem'||path==='/api/auth/login')&&method==='POST')return next();
+  if((path==='/api/auth/cap/challenge'||path==='/api/auth/cap/redeem'||path==='/api/auth/login'||/^\/api\/auth\/oauth-cap\/[A-Za-z0-9_-]{1,2048}\/(challenge|redeem)$/.test(path))&&method==='POST')return next();
   let renewal:{token:string;expiresAt:number}|undefined;
   const who=await session(c.req.raw,c.env,(token,expiresAt)=>{renewal={token,expiresAt};});
   if(!who)return err('UNAUTHORIZED',401);
@@ -88,6 +88,16 @@ webApi.use('*',async(c,next)=>{
 });
 webApi.post('/auth/cap/challenge',(c)=>capChallenge(c.req.raw,c.env));
 webApi.post('/auth/cap/redeem',async(c)=>capRedeem(c.req.raw,c.env,await jsonBody(c.req.raw,z.unknown(),16000)));
+webApi.post('/auth/oauth-cap/:handle/challenge',async(c)=>{
+ const handle=c.req.param('handle');
+ if(!/^[A-Za-z0-9_-]{1,2048}$/.test(handle))return err('INVALID_CONSENT',400);
+ return capChallenge(c.req.raw,c.env,await oauthProofContext(handle));
+});
+webApi.post('/auth/oauth-cap/:handle/redeem',async(c)=>{
+ const handle=c.req.param('handle');
+ if(!/^[A-Za-z0-9_-]{1,2048}$/.test(handle))return err('INVALID_CONSENT',400);
+ return capRedeem(c.req.raw,c.env,await jsonBody(c.req.raw,z.unknown(),16000),await oauthProofContext(handle));
+});
 webApi.post('/auth/login',async(c)=>webLogin(c.req.raw,c.env,await jsonBody(c.req.raw,
   z.object({secret:z.string().min(1).max(4096),capToken:z.string().min(1).max(2048)}).strict(),8192)));
 webApi.get('/auth/session',(c)=>asJson({authenticated:true,session:c.get('webSession')}));

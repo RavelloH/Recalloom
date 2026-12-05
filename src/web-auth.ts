@@ -20,21 +20,25 @@ const sessionHash=(env:Env,token:string)=>webHmacHex(mainSecret(env),'session',t
 async function key(env:Env){return webCryptoKey(mainSecret(env),'proof');}
 async function capSecret(env:Env){return bytesToHex(await deriveWebKey(mainSecret(env),'cap'));}
 const error=(code:string,status=400)=>Response.json({code},{status,headers:{'cache-control':'no-store'}});
-type Proof={v:1;id:string;expires:number;purpose:'web-login'};
-async function signProof(env:Env,expires:number){
-  const data:Proof={v:1,id:crypto.randomUUID(),expires,purpose:'web-login'};
+type Proof={v:1;id:string;expires:number;purpose:'web-login'|'oauth-consent';binding?:string};
+type ProofContext={purpose:Proof['purpose'];binding?:string};
+const WEB_PROOF:ProofContext={purpose:'web-login'};
+const proofScope=(context:ProofContext)=>'recalloom:'+context.purpose+(context.binding?':'+context.binding:'');
+export async function oauthProofContext(handle:string):Promise<ProofContext>{return {purpose:'oauth-consent',binding:await sha(handle)};}
+async function signProof(env:Env,expires:number,context:ProofContext){
+  const data:Proof={v:1,id:crypto.randomUUID(),expires,...context};
   const payload=b64(utf8.encode(JSON.stringify(data)));
   const sig=await crypto.subtle.sign('HMAC',await key(env),utf8.encode(payload));
   return payload+'.'+b64(new Uint8Array(sig));
 }
-async function parseProof(env:Env,token:unknown):Promise<Proof|null>{
+async function parseProof(env:Env,token:unknown,context:ProofContext):Promise<Proof|null>{
   if(typeof token!=='string'||token.length>1024||!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token))return null;
   try{
     const [payload,signature]=token.split('.') as [string,string];
     const valid=await crypto.subtle.verify('HMAC',await key(env),unb64(signature),utf8.encode(payload));
     if(!valid)return null;
     const proof=JSON.parse(new TextDecoder().decode(unb64(payload))) as Proof;
-    if(proof.v!==1||proof.purpose!=='web-login'||!Number.isSafeInteger(proof.expires)||
+    if(proof.v!==1||proof.purpose!==context.purpose||proof.binding!==context.binding||!Number.isSafeInteger(proof.expires)||
       proof.expires<=Date.now()||proof.expires>Date.now()+CAP_TTL+10000||
       !/^[a-f0-9-]{36}$/.test(proof.id))return null;
     return proof;
@@ -104,26 +108,33 @@ export async function session(req:Request,env:Env,onRenew?:(token:string,expires
   return {id:row.id,createdAt:row.created_at,lastSeenAt,expiresAt,userAgent:row.user_agent_hint};
 }
 
-export async function capChallenge(req:Request,env:Env){
+export async function capChallenge(req:Request,env:Env,context=WEB_PROOF){
   if(!secretOk(env))return error('web_auth_not_configured',503);
   if(!checkOrigin(req))return error('invalid_origin',403);
-  if(!await rateLimit(req,env,'challenge',30,60_000))return error('rate_limited',429);
+  if(!await rateLimit(req,env,context.purpose+':challenge',30,60_000))return error('rate_limited',429);
   const challenge=await generateChallenge(await capSecret(env),{
-    scope:'recalloom:web-login',challengeCount:12,challengeDifficulty:4,expiresMs:5*60_000
+    scope:proofScope(context),challengeCount:12,challengeDifficulty:4,expiresMs:5*60_000
   });
   return Response.json(challenge,{headers:{'cache-control':'no-store'}});
 }
-export async function capRedeem(req:Request,env:Env,payload:unknown){
+export async function capRedeem(req:Request,env:Env,payload:unknown,context=WEB_PROOF){
   if(!secretOk(env))return error('web_auth_not_configured',503);
   if(!checkOrigin(req))return error('invalid_origin',403);
-  if(!await rateLimit(req,env,'redeem',60,60_000))return error('rate_limited',429);
+  if(!await rateLimit(req,env,context.purpose+':redeem',60,60_000))return error('rate_limited',429);
   const result=await validateChallenge(await capSecret(env),payload as Parameters<typeof validateChallenge>[1],{
-    scope:'recalloom:web-login',
+    scope:proofScope(context),
     tokenTtlMs:CAP_TTL,
     consumeNonce:async(signature,ttlMs)=>consume(env,'cap:'+signature,Date.now()+ttlMs),
-    signToken:async({expires})=>signProof(env,Math.min(expires,Date.now()+CAP_TTL))
+    signToken:async({expires})=>signProof(env,Math.min(expires,Date.now()+CAP_TTL),context)
   });
   return Response.json(result,{status:result.success?200:403,headers:{'cache-control':'no-store'}});
+}
+export async function consumeCapProof(env:Env,token:unknown,context=WEB_PROOF){
+ const proof=await parseProof(env,token,context);
+ return Boolean(proof&&await consume(env,'proof:'+proof.id,proof.expires));
+}
+export async function allowOAuthApproval(req:Request,env:Env){
+ return rateLimit(req,env,'oauth-consent:approve',15,15*60_000);
 }
 async function equal(a:string,b:string){
   const x=utf8.encode(a),y=utf8.encode(b);
@@ -135,8 +146,7 @@ export async function webLogin(req:Request,env:Env,body:{secret:string;capToken:
   if(!secretOk(env))return error('web_auth_not_configured',503);
   if(!checkOrigin(req))return error('invalid_origin',403);
   if(!await rateLimit(req,env,'login',15,15*60_000))return error('rate_limited',429);
-  const proof=await parseProof(env,body.capToken);
-  if(!proof||!await consume(env,'proof:'+proof.id,proof.expires))return error('invalid_proof',403);
+  if(!await consumeCapProof(env,body.capToken))return error('invalid_proof',403);
   if(!await equal(body.secret,mainSecret(env)))return error('invalid_credentials',401);
   const token=b64(crypto.getRandomValues(new Uint8Array(32)));
   const id=crypto.randomUUID(),now=Date.now(),expiresAt=now+SESSION_IDLE;

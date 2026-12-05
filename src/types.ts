@@ -6,6 +6,7 @@ export interface Env {
   OAUTH_PROVIDER: OAuthHelpers;
   VECTORIZE: VectorizeIndex;
   AI: Ai;
+  ASSETS?: Fetcher;
   INDEX_QUEUE?: Queue<{token:string}>;
   MAIN_SECRET?: string;
   MCP_AUTH_SECRET?: string;

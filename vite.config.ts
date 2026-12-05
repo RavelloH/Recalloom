@@ -18,7 +18,7 @@ const workerProxy:ProxyOptions={
 export default defineConfig({
  root:'web',
  plugins:[react()],
- build:{outDir:'../dist/web',emptyOutDir:true,rollupOptions:{output:{
+ build:{outDir:'../dist/web',emptyOutDir:true,rollupOptions:{input:{main:'web/index.html',oauth:'web/oauth-consent.html'},output:{
   // Keep the shared document motion module independent when new Astryx
   // primitives change Rollup's automatic shared-chunk grouping.
   onlyExplicitManualChunks:true,

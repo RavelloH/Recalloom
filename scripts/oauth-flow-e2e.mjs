@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
+import {generateChallenge} from 'capjs-core';
+import {readLocalAuthVars} from './local-auth-config.mjs';
 
 const base = process.env.RECALLOOM_TEST_BASE || 'http://127.0.0.1:8897';
-const secret = process.env.RECALLOOM_TEST_SECRET || 'recalloom-local-web-test-secret-32-bytes-only';
+const raw=readLocalAuthVars().split(/\r?\n/).find(line=>/^\s*MCP_AUTH_SECRET\s*=/.test(line));
+const secret=process.env.RECALLOOM_TEST_SECRET??raw?.slice(raw.indexOf('=')+1).trim().replace(/^["']|["']$/g,'');
+assert.ok(secret,'Local test secret is required');
 const callback = 'http://127.0.0.1:7365/oauth/callback';
 const verifier = randomBytes(32).toString('base64url');
 const challenge = createHash('sha256').update(verifier).digest('base64url');
@@ -16,6 +20,17 @@ async function request(path, init={}) {
 }
 const json = (path,data) => request(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)});
 const formPost = (path,data,headers={}) => request(path,{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded',...headers},body:data instanceof URLSearchParams?data:new URLSearchParams(data)});
+const signatureOf=res=>/<input type="hidden" name="consentSignature" value="([^"]+)"/.exec(res.body)?.[1];
+async function capProof(handle){
+ assert.ok(['127.0.0.1','localhost','[::1]'].includes(new URL(base).hostname),'isolated OAuth fixture only');
+ const key=createHmac('sha256',secret).update('recalloom:web:v1:cap').digest('hex');
+ const scope='recalloom:oauth-consent:'+createHash('sha256').update(handle).digest('hex');
+ const c=await generateChallenge(key,{scope,format:2,protocols:['sha256-pow'],challengeCount:1,challengeDifficulty:1});
+ const challenge=c.challenges[0].payload;let nonce=0;
+ while(!createHash('sha256').update(challenge.salt+nonce).digest('hex').startsWith(challenge.target))nonce++;
+ const result=await request('/api/auth/oauth-cap/'+handle+'/redeem',{method:'POST',headers:{origin:base,'content-type':'application/json'},body:JSON.stringify({token:c.token,solutions:[{nonce}]})});
+ status(result,200,'redeem OAuth proof');return result.data.token;
+}
 function status(res,expected,label) { assert.equal(res.status,expected,label+': '+String(res.body).slice(0,800)); }
 async function main(){
   const server=await request('/.well-known/oauth-authorization-server');
@@ -55,12 +70,19 @@ async function main(){
   assert.ok(handle,'consent transaction handle present');
   const cookie=(consent.headers.get('set-cookie')??'').split(';')[0];
   const headers={'cookie':cookie,'origin':base};
-  const bad=await formPost(path,{handle,secret:'bad e2e password',decision:'approve','scope':'notes:read'},headers);
+  const consentSignature=signatureOf(consent);assert.ok(consentSignature);
+  const missing=await formPost(path,{handle,consentSignature,secret,decision:'approve',scope:'notes:read'},headers);
+  status(missing,403,'missing Cap proof rejected');
+  const wrong=await capProof('different-handle');
+  status(await formPost(path,{handle,consentSignature,secret,decision:'approve',scope:'notes:read',capToken:wrong},headers),403,'wrong consent proof rejected');
+  const badToken=await capProof(handle);
+  const bad=await formPost(path,{handle,consentSignature,capToken:badToken,secret:'bad e2e password',decision:'approve','scope':'notes:read'},headers);
   status(bad,401,'bad secret rejected');
   assert.match(bad.body,/授权密钥不正确/);
   assert.match(bad.body,/value="notes:write">/,'retry preserves unchecked write');
   assert.doesNotMatch(bad.body,/value="notes:write" checked/);
-  const allowed=await formPost(path,new URLSearchParams([['handle',handle],['secret',secret],['decision','approve'],['scope','notes:read'],['scope','notes:write']]),headers);
+  status(await formPost(path,{handle,consentSignature,secret,decision:'approve',scope:'notes:read',capToken:badToken},headers),403,'consumed proof rejected');
+  const allowed=await formPost(path,new URLSearchParams([['handle',handle],['consentSignature',consentSignature],['capToken',await capProof(handle)],['secret',secret],['decision','approve'],['scope','notes:read'],['scope','notes:write']]),headers);
   status(allowed,302,'complete authorization');
   const redirect=new URL(allowed.headers.get('location')??'');
   assert.equal(redirect.origin,new URL(callback).origin);
@@ -111,7 +133,7 @@ async function main(){
   const readHandle=/<input type="hidden" name="handle" value="([^"]+)"/.exec(readConsent.body)?.[1];
   assert.ok(readHandle);
   const readApproval=await formPost(readPath,{
-    handle:readHandle,secret,decision:'approve',scope:'notes:read'
+    handle:readHandle,consentSignature:signatureOf(readConsent),capToken:await capProof(readHandle),secret,decision:'approve',scope:'notes:read'
   },{cookie:(readConsent.headers.get('set-cookie')??'').split(';')[0],origin:base});
   status(readApproval,302,'approve read-only client');
   const readCode=new URL(readApproval.headers.get('location')??'').searchParams.get('code');
@@ -149,18 +171,21 @@ async function main(){
   assert.match(blockedWrite.body,/INSUFFICIENT_SCOPE/,'read-only OAuth scope must block writes');
   // Rate-limit invalid secrets without affecting a successful distinct source.
   // Local tests can choose an isolated synthetic CF source address.
+  const limitedConsent=await request(readPath);status(limitedConsent,200,'fresh consent for rate limit');
+  const limitedHandle=/<input type="hidden" name="handle" value="([^"]+)"/.exec(limitedConsent.body)?.[1];
+  const limitedSignature=signatureOf(limitedConsent);assert.ok(limitedHandle&&limitedSignature);
   const limitedHeaders={
-    cookie:(readConsent.headers.get('set-cookie')??'').split(';')[0],
+    cookie:(limitedConsent.headers.get('set-cookie')??'').split(';')[0],
     origin:base,'cf-connecting-ip':'2001:db8::'+randomBytes(2).toString('hex')
   };
   for(let i=0;i<8;i++){
     const rejected=await formPost(readPath,{
-      handle:readHandle,secret:'invalid-password-'+i,decision:'approve',scope:'notes:read'
+      handle:limitedHandle,consentSignature:limitedSignature,capToken:await capProof(limitedHandle),secret:'invalid-password-'+i,decision:'approve',scope:'notes:read'
     },limitedHeaders);
     status(rejected,401,'invalid secret attempt '+(i+1));
   }
   const locked=await formPost(readPath,{
-    handle:readHandle,secret:'invalid-password-9',decision:'approve',scope:'notes:read'
+    handle:limitedHandle,consentSignature:limitedSignature,capToken:await capProof(limitedHandle),secret:'invalid-password-9',decision:'approve',scope:'notes:read'
   },limitedHeaders);
   status(locked,429,'OAuth secret rate limit');
   console.log('PASS isolated OAuth E2E: discovery, DCR, consent, bad secret, PKCE, token, MCP, replay, refresh, read-only scope, write guard and rate limiting');

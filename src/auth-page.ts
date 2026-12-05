@@ -51,6 +51,28 @@ export function consentForm(
     + '<form method="post" action="' + escapeHtml(url.pathname + url.search) + '">'
     + '<input type="hidden" name="handle" value="' + escapeHtml(handle) + '">' + scopeInputs
     + '<label>授权密钥<input type="password" name="secret" required autocomplete="current-password"></label>'
+    + '<input type="hidden" name="capToken" value=""><input type="hidden" name="decision" value="approve">'
     + '<button name="decision" value="approve">授权</button><button name="decision" value="deny" formnovalidate>拒绝</button>'
     + '</form>';
+}
+
+export type ConsentPageData={
+ clientName:string;redirectHost:string;handle:string;scopes:readonly string[];
+ error?:string;clientDomain?:string|null;redirectIsLoopback?:boolean;signature:string;
+};
+export async function consentPage(request:Request,assets:Fetcher|undefined,data:ConsentPageData,status:number,callbackOrigin:string){
+ const shell=assets?await assets.fetch(new Request(new URL('/oauth-consent',request.url))):null;
+ if(!shell?.ok)return page('授权页面暂不可用','<h1>授权页面暂不可用</h1><p>请重新连接客户端。</p>',503);
+ const html=await shell.text();
+ const marker='<div id="oauth-consent-placeholder"></div>';
+ if(!html.includes(marker))return page('授权页面暂不可用','<h1>授权页面暂不可用</h1>',503);
+ const form=consentForm(request,data.clientName,data.redirectHost,data.handle,data.scopes,data.error,data.clientDomain,data.redirectIsLoopback).replace('</form>',()=>'<input type="hidden" name="consentSignature" value="'+escapeHtml(data.signature)+'"></form>');
+ // HTML attribute encoding is used instead of executable inline JSON.
+ const content='<div id="oauth-data" hidden data-consent="'+escapeHtml(JSON.stringify(data))+'">'+form+
+  '</div><noscript><p>授权需要启用 JavaScript 以完成人机验证。请启用后重新连接。</p></noscript>';
+ const headers=page('Recalloom OAuth','',status,callbackOrigin).headers;
+ // Keep a same-origin Origin on native form POST; never send a cross-origin Referer.
+ headers.set('referrer-policy','same-origin');
+ headers.set('content-security-policy',"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; worker-src 'self' blob:; img-src 'self' data:; font-src 'self'; form-action 'self' "+new URL(callbackOrigin).origin+"; base-uri 'none'; frame-ancestors 'none'");
+ return new Response(html.replace(marker,()=>content),{status,headers});
 }

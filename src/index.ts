@@ -9,11 +9,12 @@ import {scheduleIndexWork,consumeIndexWake} from './index-scheduler.js';
 import {pruneIndexRuns} from './index-observability.js';
 import {processVectorDeleteJobs} from './lifecycle.js';
 import { webApi } from './web-api.js';
-import { cleanupWebAuth } from './web-auth.js';
+import { cleanupWebAuth,checkOrigin,oauthProofContext,consumeCapProof,allowOAuthApproval } from './web-auth.js';
 import { rememberOAuthActor } from './web-activity.js';
 import {TOOL_GUIDANCE,type RecalloomToolName} from './mcp-guidance.js';
 import type { Env } from './types.js';
-import { page, escapeHtml, consentForm } from './auth-page.js';
+import {webHmacHex} from './web-keys.js';
+import { page, escapeHtml, consentPage } from './auth-page.js';
 
 const SCOPES=['notes:read','notes:write'];
 const MAX_AUTH_FAILURES=8;
@@ -49,6 +50,7 @@ function safeEqual(a:string,b:string):boolean{
   for(let i=0;i<Math.max(x.length,y.length);i++)mismatch|=(x[i]??0)^(y[i]??0);
   return mismatch===0;
 }
+const consentSignature=(request:Request,env:Env,handle:string)=>webHmacHex(mainSecret(env),'proof',JSON.stringify(['oauth-consent-page',handle,new URL(request.url).pathname+new URL(request.url).search]));
 async function authorize(request:Request,env:Env):Promise<Response>{
   if(request.method!=='GET'&&request.method!=='POST')return new Response('Method not allowed',{status:405});
   if(!hasMainSecret(env))return new Response('MAIN_SECRET is not configured (MCP_AUTH_SECRET fallback is supported)',{status:503});
@@ -61,15 +63,14 @@ async function authorize(request:Request,env:Env):Promise<Response>{
       // Offer read/write by default even when discovery led the client to request read only.
       // The owner can deselect write on the consent page; existing grants are unaffected.
       const callbackOrigin = new URL(parsed.redirectUri).origin;
-      const res = page(
-        'Recalloom OAuth',
-        consentForm(request, details.clientName, details.redirectHost, consent.handle, SCOPES, '', details.clientDomain, details.redirectIsLoopback),
-        200,
-        callbackOrigin
-      );
+      const res=await consentPage(request,env.ASSETS,{
+        clientName:details.clientName,redirectHost:details.redirectHost,handle:consent.handle,
+        scopes:SCOPES,signature:await consentSignature(request,env,consent.handle),clientDomain:details.clientDomain,redirectIsLoopback:details.redirectIsLoopback
+      },200,callbackOrigin);
       consent.headers.forEach((value,key)=>res.headers.append(key,value));
       return res;
     }
+    if(!checkOrigin(request))return page('授权失败','<h1>授权来源无效</h1>',403);
     const declaredLength=Number(request.headers.get('content-length')??0);
     if(declaredLength>8192)return page('授权失败','<h1>授权表单过大</h1>',413);
     const rawBody=await request.text();
@@ -78,32 +79,35 @@ async function authorize(request:Request,env:Env):Promise<Response>{
       return page('授权失败','<h1>授权表单格式不正确</h1>',400);
     const form=new URLSearchParams(rawBody);
     const handle=String(form.get('handle')??'');
-    if(!handle)return page('授权已失效','<h1>授权已失效</h1><p>请从客户端重新开始连接。</p>',400);
-    if(form.get('decision')!=='approve'){
+    if(!/^[A-Za-z0-9_-]{1,2048}$/.test(handle))return page('授权已失效','<h1>授权已失效</h1><p>请从客户端重新开始连接。</p>',400);
+    if(!safeEqual(String(form.get('consentSignature')??''),await consentSignature(request,env,handle)))return page('授权已失效','<h1>授权请求已改变</h1><p>请从客户端重新连接。</p>',403);
+    if(form.get('decision')==='deny'){
       const denied=await oauth.denyConsent(request,handle);
       return new Response(null,{status:302,headers:denied.headers});
     }
+    if(form.get('decision')!=='approve')return page('授权失败','<h1>无效授权操作</h1>',400);
+    if(!await allowOAuthApproval(request,env))return page('授权已暂停','<h1>尝试次数过多</h1>',429);
+    const selectedScopes=[...new Set(form.getAll('scope'))];
+    if(!selectedScopes.includes('notes:read')||selectedScopes.some(scope=>!SCOPES.includes(scope)))
+      return page('授权失败','<h1>授权权限无效</h1><p>请从客户端重新开始连接。</p>',400);
+    const renderRetry=async(error:string,status:number)=>{
+      const parsed=await oauth.parseAuthRequest(request);
+      const details=await oauth.describeConsent(parsed);
+      return consentPage(request,env.ASSETS,{clientName:details.clientName,redirectHost:details.redirectHost,
+        handle,scopes:selectedScopes,signature:await consentSignature(request,env,handle),error,clientDomain:details.clientDomain,redirectIsLoopback:details.redirectIsLoopback},status,new URL(parsed.redirectUri).origin);
+    };
+    if(!await consumeCapProof(env,form.get('capToken'),await oauthProofContext(handle)))
+      return renderRetry('人机验证无效或已过期，请重新验证。',403);
     const attemptsKey=await rateLimitKey(request);
     const attempts=Number(await env.OAUTH_KV.get(attemptsKey)??'0');
     if(attempts>=MAX_AUTH_FAILURES)return page('授权已暂停','<h1>尝试次数过多</h1><p>请稍后重新发起授权。</p>',429);
     const supplied=String(form.get('secret')??'');
     if(!safeEqual(supplied,mainSecret(env))){
       await env.OAUTH_KV.put(attemptsKey,String(attempts+1),{expirationTtl:AUTH_FAILURE_TTL});
-      const parsed = await oauth.parseAuthRequest(request);
-      const details = await oauth.describeConsent(parsed);
-      // Preserve the owner's selection on a failed password attempt.
-      return page(
-        '授权密钥不正确',
-        consentForm(request, details.clientName, details.redirectHost, handle, form.getAll('scope'), '授权密钥不正确，请重试或取消。', details.clientDomain, details.redirectIsLoopback),
-        401,
-        new URL(parsed.redirectUri).origin
-      );
+      return renderRetry('授权密钥不正确，请重试或取消。',401);
     }
-    const details=await oauth.describeConsent(await oauth.parseAuthRequest(request));
-    const selectedScopes=form.getAll('scope');
-    if(!selectedScopes.includes('notes:read')||selectedScopes.some(scope=>!SCOPES.includes(scope)))
-      return page('授权失败','<h1>授权权限无效</h1><p>请从客户端重新开始连接。</p>',400);
     const approved=await oauth.approveConsent(request,handle,{scope:selectedScopes});
+    const details=await oauth.describeConsent(approved.request);
     const actorId=crypto.randomUUID();
     await env.DB.prepare('INSERT INTO oauth_actor_names(actor_id,client_name,created_at) VALUES(?,?,?)')
       .bind(actorId,details.clientName.trim().slice(0,200)||'Unnamed Agent',new Date().toISOString()).run();
