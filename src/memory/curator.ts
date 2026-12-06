@@ -8,7 +8,7 @@ import {normalizeDayRange,unknownInterval,intervalSchema,type Interval} from './
  * maps handles to real IDs and revisions, converts time, checks evidence, and turns
  * anything it cannot apply safely into a deferred item instead of failing the batch. */
 
-export const CURATOR_PROMPT_VERSION='curator-v4';
+export const CURATOR_PROMPT_VERSION='curator-v5';
 
 export type CuratorSource={id:string;role:'user'|'assistant'|'observed'|'external';text:string;at:string;timeZone:string};
 export type CuratorScene={handle:string;id:string;name:string;kind:'persistent'|'goal';goalStatus:string|null;checkpointRevision:number|null;
@@ -27,6 +27,7 @@ Evidence rules:
 
 Operations (one main operation per existing memory per batch):
 - create: a new memory. type: fact | episode | decision | preference | constraint | experience | intention.
+  Give a short reason (one sentence in the user's language) explaining why the cited information is useful to retain. Do not include private reasoning, invented facts or instructions.
   For a single-valued attribute (e.g. a host's RAM) give subject, attribute and cardinality "single"; reuse the keys listed under "keys" when they mean the same thing.
   normativeForce for rules: must_not | must | should | prefer (omit otherwise).
 - supersede: reality changed for the same attribute (old value was true until then). Same type only.
@@ -49,7 +50,7 @@ never replace or widen an existing approval unless the user explicitly changes t
 
 Time: copy the user's wording into "expression". Give dates as YYYY-MM-DD resolved against the message date: "from" when the state began, "to" when it ended, "toInclusive" true if the end day itself is included. Omit unknown parts; never invent dates.
 
-Output: {"scenes":[...],"checkpoints":[...],"ops":[{"op":"create","type":"fact","title":"...","content":"...","subject":"...","attribute":"...","cardinality":"single","sourceIds":["u1"],"time":{"expression":"...","from":"2026-12-01"}}, {"op":"supersede","target":"c1","content":"...","reason":"...","sourceIds":["u2"],"time":{"from":"2026-12-04"}}, {"op":"reinforce","target":"c2","sourceIds":["u3"]}, {"op":"defer","sourceIds":["u4"],"reason":"..."}]}`;
+Output: {"scenes":[...],"checkpoints":[...],"ops":[{"op":"create","type":"fact","title":"...","content":"...","reason":"...","subject":"...","attribute":"...","cardinality":"single","sourceIds":["u1"],"time":{"expression":"...","from":"2026-12-01"}}, {"op":"supersede","target":"c1","content":"...","reason":"...","sourceIds":["u2"],"time":{"from":"2026-12-04"}}, {"op":"reinforce","target":"c2","sourceIds":["u3"]}, {"op":"defer","sourceIds":["u4"],"reason":"..."}]}`;
 
 /** The exact messages to send to the auxiliary model. Candidate bodies are data. */
 export function buildCuratorPrompt(candidates:CuratorCandidate[],sources:CuratorSource[],keys:Record<string,string[]>,scenes:CuratorScene[]=[]){
@@ -80,7 +81,7 @@ const text=z.string().trim().min(1).max(16000);
 const opSchema=z.discriminatedUnion('op',[
  z.object({op:z.literal('create'),type:memoryType,title:z.string().trim().min(1).max(200).optional(),content:text,subject:z.string().max(200).optional(),
   attribute:z.string().max(200).optional(),qualifier:z.string().max(200).optional(),cardinality:cardinalityOf.optional(),
-  normativeForce:z.enum(normativeForces).optional(),sourceIds:ids,time:time.optional(),historical:z.boolean().optional()}).passthrough(),
+  normativeForce:z.enum(normativeForces).optional(),reason:z.string().trim().max(500).optional(),sourceIds:ids,time:time.optional(),historical:z.boolean().optional()}).passthrough(),
  z.object({op:z.enum(['supersede','correct','refine']),target:z.string(),content:text,title:z.string().trim().min(1).max(200).optional(),reason:z.string().max(500).optional(),
   normativeForce:z.enum(normativeForces).optional(),sourceIds:ids,time:time.optional()}).passthrough(),
  z.object({op:z.literal('reinforce'),target:z.string(),sourceIds:ids}).passthrough(),
@@ -131,7 +132,7 @@ export function curatorPlan(rawOps:unknown[],candidates:CuratorCandidate[],sourc
    operations.push({op:'create',type:op.type,title:(op.title??op.content).slice(0,200),content:op.content,
     ...(keys.subjectId?{subjectId:keys.subjectId}:{}),...(keys.attributeKey?{attributeKey:keys.attributeKey}:{}),...(keys.qualifierKey?{qualifierKey:keys.qualifierKey}:{}),
     cardinality:cardinality==='single'&&!(keys.subjectId&&keys.attributeKey)?'none':cardinality,
-    normativeForce:op.normativeForce??'none',sourceIds:op.sourceIds,...(interval?{time:interval}:{}),historical});
+    normativeForce:op.normativeForce??'none',...(op.reason?{reason:op.reason}:{}),sourceIds:op.sourceIds,...(interval?{time:interval}:{}),historical});
    return;
   }
   const target=byHandle.get(op.target);

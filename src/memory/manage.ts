@@ -79,6 +79,24 @@ export async function memoryEntryHistory(env:Env,a:MemoryAccess,id:string,limit=
   events:events.map(e=>({kind:e.kind,...(owner?{actorId:e.actor_id,reason:e.reason}:{}),recordedAt:e.recorded_at}))};
 }
 
+/** Read one cited source, only for the authenticated owner. Raw interaction
+ * text is never included in agent recall, history or list responses. */
+export async function memoryEntryEvidence(env:Env,a:MemoryAccess,id:string,revision:number,sourceId:string){
+ if(a.grantId)throw new MemoryError('OWNER_REQUIRED');
+ await requireScope(env,a);
+ const row=await q(env,`SELECT s.id,s.source_kind,s.basis,s.content,s.content_sha256,s.observed_at,s.recorded_at,s.time_zone,s.session_id,s.seq
+ FROM memory_evidence v JOIN memory_sources s ON s.scope_id=v.scope_id AND s.id=v.source_id
+ JOIN memory_entries e ON e.scope_id=v.scope_id AND e.id=v.entry_id
+ JOIN memory_scopes scope ON scope.id=e.scope_id
+ WHERE v.scope_id=? AND v.entry_id=? AND v.semantic_revision=? AND v.source_id=?
+ AND scope.status='active' AND scope.epoch=?`,a.scopeId,id,revision,sourceId,a.scopeEpoch)
+ .first<{id:string;source_kind:string;basis:string;content:string;content_sha256:string;observed_at:string|null;recorded_at:string;time_zone:string|null;session_id:string|null;seq:number|null}>();
+ if(!row)throw new MemoryError('MEMORY_NOT_FOUND');
+ if(await sha256(row.content)!==row.content_sha256)throw new MemoryError('MEMORY_CONTENT_CORRUPT');
+ return {id:row.id,sourceKind:row.source_kind,basis:row.basis,content:row.content,observedAt:row.observed_at,
+  recordedAt:row.recorded_at,timeZone:row.time_zone,sessionId:row.session_id,sequence:row.seq};
+}
+
 const stateInput=z.object({expectedStateRevision:z.number().int().min(1),reason:z.string().trim().min(1).max(500)}).strict();
 async function setWithdrawn(env:Env,a:MemoryAccess,id:string,raw:unknown,withdraw:boolean){
  const input=stateInput.parse(raw);await requireScope(env,a);

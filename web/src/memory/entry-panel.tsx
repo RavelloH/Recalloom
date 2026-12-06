@@ -9,10 +9,31 @@ import {TextInput} from '@astryxdesign/core/TextInput';
 import {SegmentedControl,SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {ErrorText,fmt} from '../pages/shared';
 import {useConfirmDialog} from '../confirm-dialog';
-import {memoryEntry,memoryHistory,changeMemory,setWithdrawn,forgetMemory,validityText,TYPE_LABELS,FORCE_LABELS,DISPOSITION_LABELS,BASIS_LABELS} from './data';
+import {memoryEntry,memoryHistory,memoryEvidence,changeMemory,setWithdrawn,forgetMemory,validityText,TYPE_LABELS,FORCE_LABELS,DISPOSITION_LABELS,BASIS_LABELS,type MemoryRevision} from './data';
 
 type ChangeKind='correct'|'supersede'|'refine';
 const CHANGE_HELP:Record<ChangeKind,string>={correct:'原内容一直是错的；旧版本保留为审计，不再作为历史事实。',supersede:'现实发生了变化；旧内容保留为曾经有效的历史。',refine:'说法更准确，现实没有变化。'};
+
+const CHANGE_LABELS:Record<string,string>={create:'首次创建',correct:'纠错',supersede:'现实变化',refine:'认知细化',invalidate:'失效'};
+function EvidenceText({id,revision,sourceId}:{id:string;revision:number;sourceId:string}){
+ const source=useQuery({queryKey:['memory-evidence',id,revision,sourceId],queryFn:({signal})=>memoryEvidence(id,revision,sourceId,signal),
+  gcTime:0,staleTime:0,retry:false});
+ if(source.isError)return <ErrorText error={source.error}/>;
+ if(!source.data)return <p className="muted small" role="status">正在读取证据…</p>;
+ const e=source.data;
+ return <div className="memory-evidence-body">
+  <p className="memory-evidence-text">{e.content}</p>
+  <p className="muted small">{e.sourceKind==='manual'?'手动记录':e.sourceKind==='observation'?'观测来源':'对话来源'} · {fmt(e.observedAt??e.recordedAt)}{e.sequence!==null?' · 消息 '+e.sequence:''}{e.timeZone?' · '+e.timeZone:''}</p>
+ </div>;
+}
+function EvidenceItem({id,revision,evidence}:{id:string;revision:number;evidence:MemoryRevision['evidence'][number]}){
+ const [open,setOpen]=useState(false);
+ return <div className="memory-evidence">
+  <Button label={(open?'收起原始证据':'展开原始证据')+' · '+(BASIS_LABELS[evidence.basis]??evidence.basis)} size="sm" variant="secondary" width="100%"
+   aria-expanded={open} onClick={()=>setOpen(!open)}/>
+  {open&&<EvidenceText id={id} revision={revision} sourceId={evidence.id}/>}
+ </div>;
+}
 
 /** One memory: current statement, validity, full audit history and owner actions. */
 export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;withdrawn:boolean;listRevision:number;onClose:()=>void}){
@@ -29,7 +50,7 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
  const current=withdrawn?undefined:entry.data;
  // The entry endpoint hides withdrawn memories, so their revision comes from the list row.
  const revision=current?.state_revision??listRevision;
- return <Drawer isOpen onOpenChange={open=>{if(!open)onClose();}} label="记忆详情" side="end" width={480} padding={4} hasScrim>
+ return <Drawer isOpen onOpenChange={open=>{if(!open)onClose();}} label="记忆详情" side="end" width={560} padding={4} hasScrim>
   {confirmation}
   <div className="memory-panel">
    {current&&<>
@@ -56,13 +77,24 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
      onClick={()=>void run(async()=>{await changeMemory(id,{kind:editing,expectedStateRevision:current.state_revision,content,reason});setEditing(null);})}/>
      <Button label="取消" size="sm" isDisabled={busy} onClick={()=>setEditing(null)}/></div>
    </div>}
-   <h3>历史</h3>
+   <section className="memory-provenance" aria-label="形成依据">
+    <h3>形成依据</h3>
+    {history.isPending?<p className="muted small">正在读取形成依据…</p>:history.data&&(()=>{
+     const initial=history.data.revisions.find(r=>r.changeKind==='create');
+     return initial?<><p className="memory-reason">{initial.reason||'首次归纳时未记录形成原因。'}</p>
+      <p className="muted small">首次记录 · {fmt(initial.recordedAt)} · {initial.evidence.length} 条来源</p></>:
+      <p className="muted small">首次创建版本不在本次历史返回范围内。</p>;
+    })()}
+   </section>
+   <h3>版本与证据</h3>
    {history.isError&&<ErrorText error={history.error}/>}
    <ol className="memory-history">{history.data?.revisions.map(r=><li key={r.semanticRevision}>
-    <div><Badge label={DISPOSITION_LABELS[r.disposition]??r.disposition}/> <span className="muted small">{fmt(r.recordedAt)} · {validityText(r.time)}</span></div>
-    <p>{r.content}</p>
+    <div className="memory-revision-head"><strong>R{r.semanticRevision} · {CHANGE_LABELS[r.changeKind]??r.changeKind}</strong><Badge label={DISPOSITION_LABELS[r.disposition]??r.disposition}/></div>
+    <span className="muted small">{fmt(r.recordedAt)} · {validityText(r.time)}</span>
+    <p className="memory-content">{r.content}</p>
     {r.reason&&<p className="muted small">原因：{r.reason}</p>}
-    <p className="muted small">证据：{r.evidence.map(e=>BASIS_LABELS[e.basis]??e.basis).join('、')||'—'}</p>
+    <p className="muted small">关联证据（{r.evidence.length}）</p>
+    {r.evidence.map(e=><EvidenceItem key={e.id} id={id} revision={r.semanticRevision} evidence={e}/>)}
    </li>)}</ol>
    {!!history.data?.events.length&&<p className="muted small">{history.data.events.map(e=>({withdraw:'撤回',restore:'恢复',forget:'遗忘'} as Record<string,string>)[e.kind]+' '+fmt(e.recordedAt)).join(' · ')}</p>}
    <div className="memory-actions memory-danger">
@@ -72,7 +104,7 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
      const preview=await forgetMemory(id,revision,true);
      const ok=await confirm({title:'永久遗忘这条记忆？',destructive:true,actionLabel:'永久遗忘',
       description:`正文、全部历史和 ${preview.exclusiveSources} 条仅它使用的证据会被永久删除；${preview.sharedSourcesKept} 条被其他记忆引用的证据保留。已经发送给模型的上下文和外部备份无法撤回。`});
-     if(ok)await forgetMemory(id,revision,false);
+     if(ok){await forgetMemory(id,revision,false);await client.cancelQueries({queryKey:['memory-evidence',id]});client.removeQueries({queryKey:['memory-evidence',id]});}
     },true)}/>
    </div>
   </div>

@@ -4,8 +4,8 @@ import type {Env} from '../types.js';
 import type {WebSession} from '../web-auth.js';
 import {ownerWebAccess} from './auth.js';
 import {commitMemoryMutation,readMemoryEntry,registerMemorySource} from './store.js';
-import {listMemoryEntries,memoryEntryHistory,withdrawMemoryEntry,restoreMemoryEntry,forgetMemoryEntry,registerKeyAlias} from './manage.js';
-import {memoryTypes,normativeForces,memoryKeySchema} from './model.js';
+import {listMemoryEntries,memoryEntryHistory,memoryEntryEvidence,withdrawMemoryEntry,restoreMemoryEntry,forgetMemoryEntry,registerKeyAlias} from './manage.js';
+import {memoryTypes,normativeForces,memoryKeySchema,memoryIdSchema} from './model.js';
 import {intervalSchema} from './time.js';
 import {MemoryError} from './access.js';
 import {exportMemorySnapshot,importMemorySnapshot} from './snapshot.js';
@@ -41,6 +41,9 @@ memoryWebApi.get('/entries',async c=>{
 });
 memoryWebApi.get('/entries/:id',async c=>json(await readMemoryEntry(c.env,await access(c),entryId(c.req.param('id')))));
 memoryWebApi.get('/entries/:id/history',async c=>json(await memoryEntryHistory(c.env,await access(c),entryId(c.req.param('id')))));
+
+memoryWebApi.get('/entries/:id/history/:revision/evidence/:sourceId',async c=>json(await memoryEntryEvidence(
+ c.env,await access(c),entryId(c.req.param('id')),z.coerce.number().int().positive().safe().parse(c.req.param('revision')),memoryIdSchema.parse(c.req.param('sourceId')))));
 
 const createInput=z.object({
  requestId,type:z.enum(memoryTypes),title:z.string().trim().min(1).max(200),content:memoryContent,

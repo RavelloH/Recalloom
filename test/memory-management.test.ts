@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {commitMemoryMutation,readMemoryEntry,registerMemorySource,type MemoryAccess} from '../src/memory/store.js';
-import {listMemoryEntries,memoryEntryHistory,withdrawMemoryEntry,restoreMemoryEntry,forgetMemoryEntry,registerKeyAlias} from '../src/memory/manage.js';
+import {listMemoryEntries,memoryEntryHistory,memoryEntryEvidence,withdrawMemoryEntry,restoreMemoryEntry,forgetMemoryEntry,registerKeyAlias} from '../src/memory/manage.js';
 import {effectiveNormativeForce,normalizeKey,memoryPlanSchema} from '../src/memory/model.js';
 import {memoryFixture as fixture,memoryErr as err} from './memory-fixture.js';
 
@@ -120,5 +120,25 @@ test('owner listing pages by recency with literal query, type and force filters'
  assert.equal((await listMemoryEntries(f.env,f.owner,{query:'r%'})).items.length,0);
  assert.equal((await listMemoryEntries(f.env,f.owner,{type:'preference'})).items.length,2);
  await assert.rejects(listMemoryEntries(f.env,f.owner,{cursor:'garbage'}),err('INVALID_CURSOR'));
+ f.sql.close();
+});
+
+test('formation reason and original evidence are version-bound and owner-only, with no history body leak',async()=>{
+ const f=fixture();
+ await f.source('s1','User explicitly said the server uses 8GB.');
+ await f.source('s2','Unrelated private source.');
+ const id=(await f.create('m1','s1','Atlas has 8GB',{reason:'Useful for deployment sizing'})).items[0]!.id;
+ const other=(await f.create('m2','s2','Other project',{subjectId:'orion'})).items[0]!.id;
+ const h=await memoryEntryHistory(f.env,f.owner,id);
+ assert.equal(h.revisions[0]!.reason,'Useful for deployment sizing');
+ assert.ok(!JSON.stringify(h).includes('User explicitly said'));
+ assert.equal((await memoryEntryEvidence(f.env,f.owner,id,1,'s1')).content,'User explicitly said the server uses 8GB.');
+ await assert.rejects(memoryEntryEvidence(f.env,f.owner,id,1,'s2'),err('MEMORY_NOT_FOUND'));
+ await assert.rejects(memoryEntryEvidence(f.env,f.owner,other,1,'s1'),err('MEMORY_NOT_FOUND'));
+ await assert.rejects(memoryEntryEvidence(f.env,f.owner,id,2,'s1'),err('MEMORY_NOT_FOUND'));
+ await assert.rejects(memoryEntryEvidence(f.env,f.other,id,1,'s1'),err('MEMORY_NOT_FOUND'));
+ await assert.rejects(memoryEntryEvidence(f.env,{...f.owner,grantId:'g'},id,1,'s1'),err('OWNER_REQUIRED'));
+ await forgetMemoryEntry(f.env,f.owner,id,{expectedStateRevision:1,confirm:'FORGET',dryRun:false});
+ await assert.rejects(memoryEntryEvidence(f.env,f.owner,id,1,'s1'),err('MEMORY_NOT_FOUND'));
  f.sql.close();
 });

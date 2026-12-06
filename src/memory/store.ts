@@ -154,7 +154,7 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown,
    statements.push(...historyGuard(env,a.scopeId,identity,time),
     q(env,`INSERT INTO memory_entries(scope_id,id,type,title,subject_id,attribute_key,qualifier_key,identity_key,cardinality,normative_force,status,freshness,body_revision,semantic_revision,state_revision,created_at,updated_at,last_verified_at)
      VALUES(?,?,?,?,?,?,?,?,?,?,?,'verified',1,1,1,?,?,?)`,a.scopeId,id,op.type,op.title,subjectId,attributeKey,qualifierKey,identity,op.cardinality,force,status,ts,ts,verifiedAt),
-    revision(env,a,id,1,1,op.content,hash,'create',snapshot,'',plan.mutationId,ts),
+    revision(env,a,id,1,1,op.content,hash,'create',snapshot,op.reason??'',plan.mutationId,ts),
     assertion(env,a.scopeId,id,1,op.historical?'valid_history':'current',time),
     evidence(env,a,id,1,op.sourceIds,ts),
     enqueueMemoryIndex(env,a.scopeId,id,ts));

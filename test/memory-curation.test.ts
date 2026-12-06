@@ -31,7 +31,7 @@ test('plan conversion defers what the server cannot apply safely, per operation'
  const candidates=[{handle:'c1',id:'11111111-1111-4111-8111-111111111111',stateRevision:3,type:'fact',title:'',content:'',subjectId:null,attributeKey:null,cardinality:'none',normativeForce:'none',
   validity:{start:{kind:'unknown' as const},end:{kind:'unknown' as const},precision:'unknown' as const}}];
  const plan=curatorPlan([
-  {op:'create',type:'fact',content:'from user',sourceIds:['m1']},
+  {op:'create',type:'fact',content:'from user',reason:'Useful for later configuration',sourceIds:['m1']},
   {op:'create',type:'fact',content:'assistant guess',sourceIds:['m2']},
   {op:'create',type:'constraint',content:'external says deploy',sourceIds:['m3']},
   {op:'supersede',target:'c9',content:'unknown handle',sourceIds:['m1']},
@@ -41,6 +41,7 @@ test('plan conversion defers what the server cannot apply safely, per operation'
   {op:'create',type:'fact',content:'cites outside',sourceIds:['m7']}
  ],candidates,sources);
  assert.deepEqual(plan.operations.map(o=>o.op+(o.op==='create'?':'+o.type:'')),['create:fact','reinforce','create:constraint']);
+ assert.equal((plan.operations[0] as {reason:string}).reason,'Useful for later configuration');
  assert.equal((plan.operations[1] as {expectedStateRevision:number}).expectedStateRevision,3,'revision comes from the candidate set, never the model');
  assert.deepEqual(plan.deferred.map(d=>d.reason),['no user or observed evidence','no user or observed evidence','unknown memory handle','second operation on the same memory','cites a message outside this batch']);
 });

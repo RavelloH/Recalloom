@@ -45,12 +45,22 @@ async function main(){
  assert.equal(list.data.items.length,1,'prohibition routed to the constraint channel on real D1');
  const history=await api('/api/memory/entries/'+atlas+'/history');expect(history,200,'history');
  assert.deepEqual(history.data.revisions.map(r=>r.content),['Atlas has 16GB RAM','Atlas has 8GB RAM']);
+ const ev=history.data.revisions[0].evidence[0].id;
+ const evidencePath='/api/memory/entries/'+atlas+'/history/2/evidence/'+encodeURIComponent(ev);
+ const source=await api(evidencePath);expect(source,200,'owner source body');assert.equal(source.data.content,'Atlas has 16GB RAM');
+ expect(await api(evidencePath,{auth:false}),401,'evidence requires owner session');
+ expect(await api('/api/memory/entries/'+atlas+'/history/1/evidence/'+encodeURIComponent(ev)),404,'wrong revision rejected');
+ expect(await api('/api/memory/entries/'+pref.data.items[0].id+'/history/1/evidence/'+encodeURIComponent(ev)),404,'unrelated source rejected');
+ const prefHistory=await api('/api/memory/entries/'+pref.data.items[0].id+'/history');
+ const prefEvidence='/api/memory/entries/'+pref.data.items[0].id+'/history/1/evidence/'+encodeURIComponent(prefHistory.data.revisions[0].evidence[0].id);
+
  const backup=await api('/api/memory/snapshot');expect(backup,200,'export');
  assert.equal(backup.data.format,'recalloom-memory-snapshot-v1');assert.equal(backup.data.data.entries.length,2,'export reads all tables in one D1 batch');
  const forgetPreview=await api('/api/memory/entries/'+pref.data.items[0].id+'/forget',{method:'POST',body:{expectedStateRevision:1,confirm:'FORGET'}});
  expect(forgetPreview,200,'forget preview');assert.equal(forgetPreview.data.dryRun,true);
  expect(await api('/api/memory/entries/'+pref.data.items[0].id+'/forget',{method:'POST',body:{expectedStateRevision:1,confirm:'FORGET',dryRun:false}}),200,'forget');
  expect(await api('/api/memory/entries/'+pref.data.items[0].id),404,'forgotten entry is gone');
+ expect(await api(prefEvidence),404,'forgotten evidence is gone');
  const restorePreview=await api('/api/memory/snapshot/import',{method:'POST',body:{bundle:backup.data}});
  expect(restorePreview,200,'import preview');
  assert.deepEqual(restorePreview.data.skippedForgotten,{entries:1,sources:1},'an older backup cannot resurrect forgotten memory');

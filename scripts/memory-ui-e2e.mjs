@@ -34,6 +34,14 @@ try{
  // Detail + correction keeps an audit trail.
  await page.getByText('Atlas 内存',{exact:true}).first().click();
  const drawer=page.getByRole('dialog',{name:'记忆详情'});await drawer.waitFor();
+ await drawer.getByRole('heading',{name:'形成依据'}).waitFor();
+ await drawer.getByText('首次归纳时未记录形成原因。',{exact:true}).waitFor();
+ assert.equal(await drawer.locator('.memory-evidence-text').count(),0);
+ await drawer.getByRole('button',{name:/展开原始证据/}).first().click();
+ await drawer.locator('.memory-evidence-text').filter({hasText:'Atlas 主机内存为 8GB'}).waitFor();
+ await drawer.getByRole('button',{name:/收起原始证据/}).first().click();
+ assert.equal(await drawer.locator('.memory-evidence-text').count(),0);
+
  await drawer.getByRole('button',{name:'已变化'}).click();
  await drawer.getByLabel('新的内容').fill('Atlas 主机内存为 16GB');
  await drawer.getByLabel('原因').fill('升级');
@@ -77,6 +85,13 @@ try{
  const overflow=await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth);
  assert.ok(overflow<=1,'no horizontal overflow on mobile: '+overflow);
  await page.screenshot({path:out+'/mobile-dark.png',fullPage:true});
+ await page.getByText('Atlas 内存',{exact:true}).first().click();
+ const mobile=page.getByRole('dialog',{name:'记忆详情'});
+ await mobile.getByRole('button',{name:/展开原始证据/}).first().click();
+ await mobile.locator('.memory-evidence-text').waitFor();
+ const detailOverflow=await mobile.evaluate(e=>e.scrollWidth-e.clientWidth);
+ assert.ok(detailOverflow<=1,'no detail overflow on mobile: '+detailOverflow);
+ await page.screenshot({path:out+'/mobile-evidence.png',fullPage:true});
  assert.deepEqual(errors,[]);
  void atlas;
  console.log('PASS Memory UI E2E: list, force badge, detail history, supersede, withdraw/restore, forget with preview, scenes, status, backup controls, mobile dark');

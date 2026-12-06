@@ -33,7 +33,7 @@ const change={...target,content,title:z.string().trim().min(1).max(200).optional
 export const memoryOperationSchema=z.discriminatedUnion('op',[
  z.object({op:z.literal('create'),type:z.enum(memoryTypes),title:z.string().trim().min(1).max(200),content,
    subjectId:memoryKeySchema.optional(),attributeKey:memoryKeySchema.optional(),qualifierKey:memoryKeySchema.optional(),cardinality:z.enum(['single','multi','none']),
-   normativeForce:force.default('none'),sourceIds:sources,time:intervalSchema.optional(),historical:z.boolean().default(false)}).strict(),
+   normativeForce:force.default('none'),reason:z.string().trim().min(1).max(500).optional(),sourceIds:sources,time:intervalSchema.optional(),historical:z.boolean().default(false)}).strict(),
  z.object({op:z.literal('correct'),...change,time:intervalSchema.optional()}).strict(),
  z.object({op:z.literal('supersede'),...change,time:intervalSchema.optional()}).strict(),
  z.object({op:z.literal('refine'),...change}).strict(),

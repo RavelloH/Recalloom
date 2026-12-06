@@ -11,6 +11,7 @@ export type MemoryEntry={id:string;type:MemoryType;title:string;subject_id:strin
  state_revision:number;semantic_revision:number;content:string;time:Validity;updated_at:string;last_verified_at:string|null};
 export type MemoryRevision={semanticRevision:number;changeKind:string;disposition:string;time:Validity;reason:string;recordedAt:string;content:string;
  evidence:{id:string;sourceKind:string;basis:string;observedAt:string|null}[]};
+export type MemoryEvidence={id:string;sourceKind:string;basis:string;content:string;observedAt:string|null;recordedAt:string;timeZone:string|null;sessionId:string|null;sequence:number|null};
 export type MemoryHistory={id:string;status:string;revisions:MemoryRevision[];events:{kind:string;reason:string;recordedAt:string}[]};
 export type Checkpoint={approval:{text:string}|null;verified:{text:string}[];next:{text:string;status:'proposed'|'confirmed'}[];stateRevision:number;updatedAt:string};
 export type Scene={id:string;kind:'persistent'|'goal';name:string;status:string;goalStatus:string|null;externalRef:string|null;stateRevision:number;updatedAt:string;
@@ -30,6 +31,8 @@ export const memoryList=(filters:{status:string;query?:string;type?:string},curs
  api<{items:MemoryListItem[];page:{hasMore:boolean;nextCursor:string|null}}>('/memory/entries?'+queryString({status:filters.status,query:filters.query||undefined,type:filters.type||undefined,cursor,limit:50}));
 export const memoryEntry=(id:string)=>api<MemoryEntry>('/memory/entries/'+id);
 export const memoryHistory=(id:string)=>api<MemoryHistory>('/memory/entries/'+id+'/history');
+export const memoryEvidence=(id:string,revision:number,sourceId:string,signal?:AbortSignal)=>api<MemoryEvidence>(
+ '/memory/entries/'+encodeURIComponent(id)+'/history/'+revision+'/evidence/'+encodeURIComponent(sourceId),{signal});
 export const createMemory=(input:{type:MemoryType;title:string;content:string;normativeForce:NormativeForce})=>mutate('/memory/entries',{requestId:requestId(),...input});
 export const changeMemory=(id:string,input:{kind:'correct'|'supersede'|'refine';expectedStateRevision:number;content:string;reason:string})=>mutate('/memory/entries/'+id+'/change',{requestId:requestId(),...input});
 export const setWithdrawn=(id:string,withdraw:boolean,expectedStateRevision:number,reason:string)=>mutate('/memory/entries/'+id+(withdraw?'/withdraw':'/restore'),{expectedStateRevision,reason});
