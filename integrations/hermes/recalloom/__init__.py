@@ -23,6 +23,28 @@ try:  # Inside Hermes.
 except ImportError:  # Tests outside Hermes use a minimal stand-in.
     from ._compat import MemoryProvider, RecallStatus, spawn_context_thread  # type: ignore
 
+try:  # Profile-scoped secrets and home: a profile's .env is not in os.environ under Hermes.
+    from agent.secret_scope import get_secret as _hermes_secret
+    from hermes_constants import get_hermes_home as _hermes_home
+except ImportError:
+    _hermes_secret = None
+    _hermes_home = None
+
+
+def _secret(name: str) -> Optional[str]:
+    if _hermes_secret is None:
+        return os.environ.get(name)
+    try:
+        return _hermes_secret(name)
+    except Exception:  # no profile scope while multiplexing: fail closed, treat as unset
+        return None
+
+
+def _home() -> Path:
+    if _hermes_home is not None:
+        return Path(_hermes_home())
+    return Path(os.environ.get('HERMES_HOME', str(Path.home() / '.hermes')))
+
 from .client import RecalloomClient, RecalloomError, TokenStore
 from .store import Outbox
 from .worker import CurationWorker, strip_recall
@@ -44,9 +66,9 @@ def _load_config(home: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         config = {}
     env = {
-        'base_url': os.environ.get('RECALLOOM_BASE_URL'), 'client_id': os.environ.get('RECALLOOM_CLIENT_ID'),
-        'refresh_token': os.environ.get('RECALLOOM_REFRESH_TOKEN'), 'time_zone': os.environ.get('RECALLOOM_TIME_ZONE'),
-        'curator_provider': os.environ.get('RECALLOOM_CURATOR_PROVIDER'), 'curator_model': os.environ.get('RECALLOOM_CURATOR_MODEL'),
+        'base_url': _secret('RECALLOOM_BASE_URL'), 'client_id': _secret('RECALLOOM_CLIENT_ID'),
+        'refresh_token': _secret('RECALLOOM_REFRESH_TOKEN'), 'time_zone': _secret('RECALLOOM_TIME_ZONE'),
+        'curator_provider': _secret('RECALLOOM_CURATOR_PROVIDER'), 'curator_model': _secret('RECALLOOM_CURATOR_MODEL'),
     }
     config.update({k: v for k, v in env.items() if v})
     return config
@@ -77,7 +99,7 @@ class RecalloomMemoryProvider(MemoryProvider):
 
     # --- lifecycle -----------------------------------------------------------
     def is_available(self) -> bool:
-        home = Path(os.environ.get('HERMES_HOME', str(Path.home() / '.hermes')))
+        home = _home()
         config = _load_config(home)
         return bool(config.get('base_url') and config.get('client_id') and (config.get('refresh_token') or (home / 'recalloom' / 'token.json').exists()))
 

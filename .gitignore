@@ -35,3 +35,4 @@ AGENTS.md
 # Python bytecode (Hermes provider integration)
 __pycache__/
 *.pyc
+wrangler.staging.jsonc
