@@ -25,7 +25,8 @@ try{
  const atlas=(await post('/memory/entries',{requestId:id(),type:'fact',title:'Atlas 内存',content:'Atlas 主机内存为 8GB',subjectId:'atlas-ui-'+id(),attributeKey:'ram',cardinality:'single'})).items[0].id;
  await post('/memory/entries',{requestId:id(),type:'preference',title:'部署习惯',content:'不要在周五部署生产环境'});
  await post('/memory/entries',{requestId:id(),type:'episode',title:'临时记录',content:'一条会被永久遗忘的合成记录'});
- await page.goto(base+'/memory');
+ await page.getByRole('navigation',{name:'主导航'}).getByRole('link',{name:'记忆',exact:true}).click();
+ await page.waitForURL(base+'/memory');
  await page.getByRole('heading',{name:'记忆',level:1}).waitFor();
  for(const title of ['Atlas 内存','部署习惯','临时记录'])await page.getByText(title,{exact:true}).first().waitFor();
  assert.equal(await page.getByText('应当',{exact:true}).count()>0,true,'prohibition shows its normative force');
@@ -68,7 +69,10 @@ try{
  await page.screenshot({path:out+'/status.png',fullPage:true});
  // Mobile dark layout does not overflow.
  await page.evaluate(()=>localStorage.setItem('recalloom:mode','dark'));
- await page.setViewportSize({width:390,height:844});await page.goto(base+'/memory');
+ await page.setViewportSize({width:390,height:844});await page.goto(base+'/');
+ await page.getByRole('button',{name:'打开导航'}).click();
+ await page.getByRole('navigation',{name:'主导航'}).getByRole('link',{name:'记忆',exact:true}).click();
+ await page.waitForURL(base+'/memory');
  await page.getByText('Atlas 内存',{exact:true}).first().waitFor();
  const overflow=await page.evaluate(()=>document.documentElement.scrollWidth-innerWidth);
  assert.ok(overflow<=1,'no horizontal overflow on mobile: '+overflow);
