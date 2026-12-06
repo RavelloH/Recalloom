@@ -20,6 +20,7 @@ const error=(code:string,status:number)=>json({code},status);
 
 async function readJson(request:Request){
  if(!(request.headers.get('content-type')??'').toLowerCase().startsWith('application/json'))throw new MemoryError('INVALID_CONTENT_TYPE');
+ if(Number(request.headers.get('content-length')??0)>MAX_BODY)throw new MemoryError('PAYLOAD_TOO_LARGE');
  const text=await request.text();
  if(new TextEncoder().encode(text).length>MAX_BODY)throw new MemoryError('PAYLOAD_TOO_LARGE');
  try{return JSON.parse(text) as unknown;}catch{throw new MemoryError('INVALID_JSON');}

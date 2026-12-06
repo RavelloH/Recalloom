@@ -230,6 +230,15 @@ export function curatorScenePlan(rawScenes:unknown[],rawCheckpoints:unknown[],sc
   const constraintRefs=(op.constraints??[]).map(memoryRef).filter((m):m is MemoryRef=>m!==null);
   if(approval===undefined&&!verified?.length&&next===undefined&&!constraintRefs.length)return;
   const existing='existing' in ref?scenes.find(s=>s.id===ref.existing):undefined;
+  // Two patches for one scene in a reply are merged (a second patch would fail its CAS).
+  const key=JSON.stringify(ref),prior=plan.checkpoints.find(c=>JSON.stringify(c.scene)===key);
+  if(prior){
+   if(approval!==undefined)prior.approval=approval?{text:approval.text,sourceIds:approval.sourceIds}:null;
+   if(verified?.length)prior.verified=[...(prior.verified??[]),...verified.map(v=>({text:v.text,sourceIds:v.sourceIds}))];
+   if(next!==undefined)prior.next=next;
+   prior.constraintRefs.push(...constraintRefs);prior.sourceIds=[...new Set([...prior.sourceIds,...used])];
+   return;
+  }
   plan.checkpoints.push({scene:ref,expectedRevision:existing?.checkpointRevision??null,
    ...(approval!==undefined?{approval:approval?{text:approval.text,sourceIds:approval.sourceIds}:null}:{}),
    ...(verified?.length?{verified:verified.map(v=>({text:v.text,sourceIds:v.sourceIds}))}:{}),

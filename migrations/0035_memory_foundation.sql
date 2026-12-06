@@ -167,12 +167,12 @@ CREATE TABLE memory_candidate_sets (
 -- retry limit or age it is dropped (kept as evidence, no longer offered). No human queue.
 CREATE TABLE memory_deferred (
   scope_id TEXT NOT NULL REFERENCES memory_scopes(id) ON DELETE RESTRICT,
-  id TEXT NOT NULL, source_ids TEXT NOT NULL CHECK(json_valid(source_ids)),
+  id TEXT NOT NULL, session_id TEXT, source_ids TEXT NOT NULL CHECK(json_valid(source_ids)),
   reason TEXT NOT NULL CHECK(length(reason)<=500), state TEXT NOT NULL CHECK(state IN ('open','resolved','dropped')),
   offered INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   PRIMARY KEY(scope_id,id)
 );
-CREATE INDEX memory_deferred_open ON memory_deferred(scope_id,state,created_at);
+CREATE INDEX memory_deferred_open ON memory_deferred(scope_id,session_id,state,created_at);
 -- Scenes organize memories across sessions and projects (many-to-many). A goal is a scene
 -- kind with its own lifecycle; scene status and goal status are independent.
 CREATE TABLE memory_scenes (

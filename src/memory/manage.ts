@@ -74,7 +74,9 @@ export async function memoryEntryHistory(env:Env,a:MemoryAccess,id:string,limit=
    mutationId:r.mutation_id,recordedAt:r.recorded_at,content,
    evidence:sources.filter(s=>s.semantic_revision===r.semantic_revision).map(s=>({id:s.id,sourceKind:s.source_kind,basis:s.basis,observedAt:s.observed_at,recordedAt:s.recorded_at}))};
  }));
- return {id,status:current.status,revisions,events:events.map(e=>({kind:e.kind,actorId:e.actor_id,reason:e.reason,recordedAt:e.recorded_at}))};
+ const owner=!a.grantId;
+ return {id,status:current.status,revisions:owner?revisions:revisions.map(({actorId:_,...r})=>r),
+  events:events.map(e=>({kind:e.kind,...(owner?{actorId:e.actor_id,reason:e.reason}:{}),recordedAt:e.recorded_at}))};
 }
 
 const stateInput=z.object({expectedStateRevision:z.number().int().min(1),reason:z.string().trim().min(1).max(500)}).strict();
@@ -118,8 +120,28 @@ export async function forgetMemoryEntry(env:Env,a:MemoryAccess,id:string,raw:unk
   limits:['Content already sent to a model context cannot be withdrawn.','External or earlier backups are not modified.']};
  if(input.dryRun)return {dryRun:true,...preview};
  const ts=now();
+ // Checkpoints may quote the forgotten evidence: drop items citing exclusive sources and
+ // references to this entry, under CAS on each checkpoint's revision.
+ const gone=new Set(exclusive);
+ const checkpoints=(await q(env,`SELECT scene_id,approval_json,verified_json,next_json,constraint_refs,source_ids,state_revision FROM memory_checkpoints c
+  WHERE c.scope_id=? AND (EXISTS(SELECT 1 FROM json_each(c.source_ids) j WHERE j.value IN (SELECT value FROM json_each(?)))
+   OR EXISTS(SELECT 1 FROM json_each(c.constraint_refs) j WHERE j.value=?))`,a.scopeId,JSON.stringify(exclusive),id)
+  .all<{scene_id:string;approval_json:string|null;verified_json:string;next_json:string;constraint_refs:string;source_ids:string;state_revision:number}>()).results;
+ const clean=<T extends {sourceIds?:string[]}>(items:T[])=>items.filter(i=>!(i.sourceIds??[]).some(s=>gone.has(s)));
+ const scrub=checkpoints.flatMap(c=>{
+  const approval=c.approval_json?JSON.parse(c.approval_json) as {sourceIds?:string[]}:null;
+  return [guard(env,'EXISTS(SELECT 1 FROM memory_checkpoints WHERE scope_id=? AND scene_id=? AND state_revision=?)',a.scopeId,c.scene_id,c.state_revision),
+   q(env,`UPDATE memory_checkpoints SET approval_json=?,verified_json=?,next_json=?,constraint_refs=?,source_ids=?,state_revision=state_revision+1,updated_at=?
+    WHERE scope_id=? AND scene_id=?`,approval&&clean([approval]).length?c.approval_json:null,JSON.stringify(clean(JSON.parse(c.verified_json))),
+    JSON.stringify(clean(JSON.parse(c.next_json))),JSON.stringify((JSON.parse(c.constraint_refs) as string[]).filter(r=>r!==id)),
+    JSON.stringify((JSON.parse(c.source_ids) as string[]).filter(s=>!gone.has(s))),ts,a.scopeId,c.scene_id)];
+ });
  await batchOrExplain(env,a,[scopeGuard(env,a),
   guard(env,'EXISTS(SELECT 1 FROM memory_entries WHERE scope_id=? AND id=? AND state_revision=?)',a.scopeId,id,input.expectedStateRevision),
+  ...scrub,
+  // Earlier withdraw/restore reasons are free text; deferred items quote the evidence.
+  q(env,'DELETE FROM memory_events WHERE scope_id=? AND entry_id=?',a.scopeId,id),
+  q(env,'DELETE FROM memory_deferred WHERE scope_id=? AND EXISTS(SELECT 1 FROM json_each(source_ids) j WHERE j.value IN (SELECT value FROM json_each(?)))',a.scopeId,JSON.stringify(exclusive)),
   // Vectors are queued for deletion before the index job row cascades away.
   retireMemoryVectors(env,a.scopeId,id,ts),
   // Evidence must go before entries (revisions cascade) and before exclusive sources (RESTRICT).

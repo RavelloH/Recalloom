@@ -52,5 +52,8 @@ export async function oauthMemoryAccess(env:Env,auth:OAuthCaller,actorId:string,
 
 /** Called when the owner revokes an OAuth grant, so in-flight Memory writes fail closed. */
 export async function revokeMemoryGrant(env:Env,grantId:string){
- await q(env,'UPDATE memory_grants SET revoked_at=? WHERE scope_id=? AND grant_id=? AND revoked_at IS NULL',now(),OWNER_SCOPE,grantId).run();
+ // Upsert: a request already past the token check must not create a fresh, unrevoked row.
+ const ts=now();
+ await q(env,`INSERT INTO memory_grants(scope_id,grant_id,actor_id,capabilities,created_at,last_seen_at,revoked_at) VALUES(?,?,'revoked','[]',?,?,?)
+  ON CONFLICT(scope_id,grant_id) DO UPDATE SET revoked_at=COALESCE(memory_grants.revoked_at,excluded.revoked_at)`,OWNER_SCOPE,grantId,ts,ts,ts).run();
 }

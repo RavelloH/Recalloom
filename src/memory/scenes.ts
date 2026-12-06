@@ -73,7 +73,7 @@ export function patchCheckpoint(env:Env,scopeId:string,sceneId:string,expected:n
   q(env,`INSERT INTO memory_checkpoints(scope_id,scene_id,updated_at) VALUES(?,?,?) ON CONFLICT(scope_id,scene_id) DO NOTHING`,scopeId,sceneId,ts),
   q(env,`UPDATE memory_checkpoints SET
     approval_json=CASE WHEN ? THEN ? ELSE approval_json END,
-    verified_json=(SELECT json_group_array(json(value)) FROM (SELECT value FROM (SELECT value,key FROM json_each(verified_json) UNION ALL SELECT value,1000+key FROM json_each(?)) ORDER BY key DESC LIMIT 8)),
+    verified_json=(SELECT json_group_array(json(value)) FROM (SELECT value,k FROM (SELECT value,k FROM (SELECT value,key AS k FROM json_each(verified_json) UNION ALL SELECT value,1000+key FROM json_each(?)) ORDER BY k DESC LIMIT 8) ORDER BY k)),
     next_json=CASE WHEN ? THEN ? ELSE next_json END,
     constraint_refs=(SELECT json_group_array(value) FROM (SELECT DISTINCT value FROM (SELECT value FROM json_each(constraint_refs) UNION SELECT value FROM json_each(?)))),
     source_ids=(SELECT json_group_array(value) FROM (SELECT DISTINCT value FROM (SELECT value FROM json_each(source_ids) UNION SELECT value FROM json_each(?)) LIMIT 60)),

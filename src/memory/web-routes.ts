@@ -23,6 +23,7 @@ const json=(value:unknown,status:200|201=200)=>Response.json(value,{status,heade
 const MAX_BODY=40000,MAX_SNAPSHOT=50_000_000;
 async function body<T extends z.ZodTypeAny>(req:Request,schema:T):Promise<z.infer<T>>{
  if(!(req.headers.get('content-type')??'').toLowerCase().startsWith('application/json'))throw new MemoryError('INVALID_CONTENT_TYPE');
+ if(Number(req.headers.get('content-length')??0)>MAX_BODY)throw new MemoryError('PAYLOAD_TOO_LARGE');
  const text=await req.text();
  if(new TextEncoder().encode(text).length>MAX_BODY)throw new MemoryError('PAYLOAD_TOO_LARGE');
  try{return schema.parse(JSON.parse(text));}catch(e){if(e instanceof SyntaxError)throw new MemoryError('INVALID_JSON');throw e;}
@@ -100,6 +101,7 @@ memoryWebApi.get('/snapshot',async c=>{
   'content-disposition':'attachment; filename="recalloom-memory-'+snapshot.exportedAt.slice(0,10)+'.json"'}});
 });
 memoryWebApi.post('/snapshot/import',async c=>{
+ if(Number(c.req.header('content-length')??0)>MAX_SNAPSHOT)throw new MemoryError('PAYLOAD_TOO_LARGE');
  const text=await c.req.text();
  if(new TextEncoder().encode(text).length>MAX_SNAPSHOT)throw new MemoryError('PAYLOAD_TOO_LARGE');
  let parsed:unknown;try{parsed=JSON.parse(text);}catch{throw new MemoryError('INVALID_JSON');}
