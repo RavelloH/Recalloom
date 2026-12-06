@@ -128,6 +128,8 @@ class RecalloomMemoryProvider(MemoryProvider):
             self._worker.stop(timeout=3.0)
         if self._outbox:
             self._outbox.close()
+        if self._client is not None and hasattr(self._client, 'close'):
+            self._client.close()
 
     def system_prompt_block(self) -> str:
         return SYSTEM_BLOCK

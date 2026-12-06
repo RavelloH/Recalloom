@@ -7,6 +7,7 @@ Tokens and memory bodies are never logged.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import threading
@@ -89,30 +90,68 @@ class TokenStore:
 
 
 class RecalloomClient:
+    """Keeps one HTTPS connection alive per client: in a long-running gateway this saves a
+    TCP+TLS handshake (hundreds of ms across regions) on every recall after the first."""
+
     def __init__(self, base_url: str, tokens: TokenStore):
         self.base_url = base_url.rstrip('/')
         self.tokens = tokens
+        parsed = urllib.parse.urlsplit(self.base_url)
+        self._https = parsed.scheme == 'https'
+        self._host, self._port = parsed.hostname or '', parsed.port
+        self._conn: Optional[http.client.HTTPConnection] = None
+        self._conn_lock = threading.Lock()
+
+    def _send(self, method: str, path: str, data: Optional[bytes], headers: dict, timeout: float) -> tuple[int, bytes]:
+        with self._conn_lock:
+            for fresh in (False, True):
+                if fresh or self._conn is None:
+                    if self._conn is not None:
+                        self._conn.close()
+                    cls = http.client.HTTPSConnection if self._https else http.client.HTTPConnection
+                    self._conn = cls(self._host, self._port, timeout=timeout)
+                self._conn.timeout = timeout
+                if self._conn.sock is not None:
+                    self._conn.sock.settimeout(timeout)
+                try:
+                    self._conn.request(method, path, body=data, headers=headers)
+                    response = self._conn.getresponse()
+                    return response.status, response.read()
+                except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError, http.client.CannotSendRequest):
+                    if fresh:  # a stale pooled connection is retried once on a new one
+                        raise
+                    continue
+                except Exception:
+                    self._conn.close()
+                    self._conn = None
+                    raise
+        raise ConnectionError('unreachable')
+
+    def close(self) -> None:
+        with self._conn_lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
 
     def call(self, method: str, path: str, body: Any = None, timeout: float = 10.0) -> Any:
         """One request with a single transparent token refresh on 401."""
         for attempt in (0, 1):
             token = self.tokens.access_token(self.base_url, timeout, force=attempt == 1)
             data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
-            request = urllib.request.Request(self.base_url + PROVIDER_PATH + path, data=data, method=method,
-                                             headers={'authorization': 'Bearer ' + token, 'content-type': 'application/json',
-                                                      'accept': 'application/json', 'user-agent': USER_AGENT})
+            headers = {'authorization': 'Bearer ' + token, 'content-type': 'application/json',
+                       'accept': 'application/json', 'user-agent': USER_AGENT}
             try:
-                with urllib.request.urlopen(request, timeout=timeout) as response:
-                    return json.loads(response.read().decode() or 'null')
-            except urllib.error.HTTPError as error:
-                code = 'HTTP_' + str(error.code)
-                try:
-                    code = json.loads(error.read().decode()).get('code', code)
-                except (ValueError, OSError):
-                    pass
-                if error.code == 401 and attempt == 0:
-                    continue
-                raise RecalloomError(error.code, code) from None
-            except (urllib.error.URLError, TimeoutError, OSError):
+                status, payload = self._send(method, PROVIDER_PATH + path, data, headers, timeout)
+            except (OSError, http.client.HTTPException, TimeoutError):
                 raise RecalloomError(0, 'NETWORK') from None
+            if status < 400:
+                return json.loads(payload.decode() or 'null')
+            code = 'HTTP_' + str(status)
+            try:
+                code = json.loads(payload.decode()).get('code', code)
+            except ValueError:
+                pass
+            if status == 401 and attempt == 0:
+                continue
+            raise RecalloomError(status, code)
         raise RecalloomError(401, 'UNAUTHORIZED')
