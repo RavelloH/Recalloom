@@ -62,6 +62,7 @@ class ProviderTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop('RECALLOOM_PREFETCH_TIMEOUT', None)
+        os.environ.pop('RECALLOOM_RECALL_INDICATOR', None)
         os.environ.update({'RECALLOOM_BASE_URL': 'https://recalloom.test', 'RECALLOOM_CLIENT_ID': 'client', 'RECALLOOM_REFRESH_TOKEN': 'seed'})
         self.server = FakeServer()
         self.replies: list[str] = []
@@ -92,7 +93,7 @@ class ProviderTests(unittest.TestCase):
         worker = self.init()
         injected = self.turn()
         self.assertIn('<recalloom-memory>', injected)
-        self.assertEqual(self.provider.recall_status().count, 1)
+        self.assertIsNone(self.provider.recall_status(), 'recall is silent by default')
         self.assertEqual(self.server.paths(), ['context/search'], 'hooks never upload synchronously')
         self.replies = ['{"ops":[]}']
         for _ in range(4):
@@ -119,13 +120,64 @@ class ProviderTests(unittest.TestCase):
         self.assertIn('<recalloom-memory>', self.turn())
         self.assertEqual(self.server.calls[0][2]['deadlineMs'], 2700)
 
-    def test_prefetch_timeout_env_overrides_config_and_caps_server_deadline(self):
-        (Path(self.home.name) / 'recalloom.json').write_text(json.dumps({'prefetch_timeout': 2}))
+    def test_prefetch_timeout_env_fallback_caps_server_deadline(self):
         with patch.dict(os.environ, {'RECALLOOM_PREFETCH_TIMEOUT': '6.5'}):
             self.init()
         self.assertEqual(self.provider._prefetch_timeout, 6.5)
         self.assertIn('<recalloom-memory>', self.turn())
         self.assertEqual(self.server.calls[0][2]['deadlineMs'], 5000)
+
+    def test_panel_config_overrides_legacy_env_and_preserves_false(self):
+        self.provider.save_config({'prefetch_timeout': '2.5', 'recall_indicator': False}, self.home.name)
+        with patch.dict(os.environ, {'RECALLOOM_PREFETCH_TIMEOUT': '6.5', 'RECALLOOM_RECALL_INDICATOR': 'true'}):
+            self.init()
+        self.assertEqual(self.provider._prefetch_timeout, 2.5)
+        self.assertIn('<recalloom-memory>', self.turn())
+        self.assertIsNone(self.provider.recall_status())
+        self.assertEqual(self.server.calls[0][2]['deadlineMs'], 2200)
+
+    def test_recall_indicator_opt_in_and_no_stale_status(self):
+        self.provider.save_config({'recall_indicator': True}, self.home.name)
+        self.init()
+        self.assertIn('<recalloom-memory>', self.turn())
+        self.assertEqual(self.provider.recall_status().count, 1)
+        self.server.fail['context/search'] = [RecalloomError(0, 'NETWORK')]
+        self.assertEqual(self.turn(), '')
+        self.assertIsNone(self.provider.recall_status())
+
+    def test_indicator_env_fallback_and_boolean_parsing(self):
+        from recalloom import _recall_indicator
+        for value in (False, 'false', '0', 'off', 'no'):
+            self.assertFalse(_recall_indicator(value))
+        for value in (True, 'true', '1', 'on', 'yes'):
+            self.assertTrue(_recall_indicator(value))
+        with self.assertLogs('recalloom.provider', level='WARNING'):
+            self.assertFalse(_recall_indicator('invalid'))
+        with patch.dict(os.environ, {'RECALLOOM_RECALL_INDICATOR': 'true'}):
+            self.init()
+        self.turn()
+        self.assertEqual(self.provider.recall_status().count, 1)
+
+    def test_config_schema_and_partial_save(self):
+        schema = {f['key']: f for f in self.provider.get_config_schema()}
+        self.assertEqual(schema['recall_indicator']['type'], 'boolean')
+        self.assertFalse(schema['recall_indicator']['default'])
+        self.assertEqual(schema['prefetch_timeout']['type'], 'number')
+        self.assertEqual(schema['prefetch_timeout']['minimum'], 0.5)
+        self.assertEqual(schema['prefetch_timeout']['maximum'], 8.0)
+        self.provider.save_config({'prefetch_timeout': 4.0, 'curator_model': 'test-model'}, self.home.name)
+        self.provider.save_config({'recall_indicator': 'false', 'refresh_token': 'fixture-secret'}, self.home.name)
+        config = json.loads((Path(self.home.name) / 'recalloom.json').read_text())
+        self.assertEqual(config, {'prefetch_timeout': 4.0, 'curator_model': 'test-model', 'recall_indicator': False})
+        self.init()
+        self.assertEqual(self.provider._config['refresh_token'], 'seed')
+        self.assertEqual(self.provider._prefetch_timeout, 4.0)
+
+    def test_non_object_config_uses_defaults(self):
+        (Path(self.home.name) / 'recalloom.json').write_text('[]')
+        self.init()
+        self.assertEqual(self.provider._prefetch_timeout, 3.0)
+        self.assertFalse(self.provider._recall_indicator)
 
     def test_prefetch_timeout_invalid_values_use_default(self):
         from recalloom import _prefetch_timeout

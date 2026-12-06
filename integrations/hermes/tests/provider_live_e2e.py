@@ -36,7 +36,7 @@ def main():
         provider.on_turn_start(1, '项目里用哪个包管理器？', previous_message='')
         recalled = provider.prefetch('项目里用哪个包管理器？', session_id='live-session')
         assert 'pnpm' in recalled, recalled
-        assert provider.recall_status().count >= 1
+        assert provider.recall_status() is None, "recall indicator must be silent by default"
         again = provider.prefetch('项目里用哪个包管理器？', session_id='live-session')
         assert 'pnpm' not in again, 'already-injected memory is not repeated in the same context'
         provider.on_session_switch('live-session-2', parent_session_id='live-session', reason='compression')
