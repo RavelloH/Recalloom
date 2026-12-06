@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 PROVIDER_PATH = '/mcp/provider/v1/'
+# Cloudflare rejects the default Python-urllib user agent (error 1010) before the Worker runs.
+USER_AGENT = 'recalloom-hermes-provider/1'
 
 
 class RecalloomError(Exception):
@@ -67,7 +69,7 @@ class TokenStore:
             body = urllib.parse.urlencode({'grant_type': 'refresh_token', 'client_id': self.client_id,
                                            'refresh_token': self._refresh, 'resource': base_url.rstrip('/') + '/mcp'}).encode()
             request = urllib.request.Request(base_url.rstrip('/') + '/oauth/token', data=body, method='POST',
-                                             headers={'content-type': 'application/x-www-form-urlencoded'})
+                                             headers={'content-type': 'application/x-www-form-urlencoded', 'user-agent': USER_AGENT})
             try:
                 with urllib.request.urlopen(request, timeout=timeout) as response:
                     data = json.loads(response.read().decode())
@@ -98,7 +100,7 @@ class RecalloomClient:
             data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
             request = urllib.request.Request(self.base_url + PROVIDER_PATH + path, data=data, method=method,
                                              headers={'authorization': 'Bearer ' + token, 'content-type': 'application/json',
-                                                      'accept': 'application/json', 'user-agent': 'recalloom-hermes-provider/1'})
+                                                      'accept': 'application/json', 'user-agent': USER_AGENT})
             try:
                 with urllib.request.urlopen(request, timeout=timeout) as response:
                     return json.loads(response.read().decode() or 'null')

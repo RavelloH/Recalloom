@@ -122,7 +122,10 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(self.turn(), '')
         self.assertEqual(worker.run_once(), {'uploaded': 0, 'curated': 0})
         self.assertEqual(self.server.calls, [])
-        self.assertEqual(self.provider.get_tool_schemas(), [])
+        # Schemas are collected before initialize(), so they are always listed; calls are refused.
+        self.assertEqual(len(self.provider.get_tool_schemas()), 2)
+        self.assertIn('MEMORY_DISABLED_IN_THIS_CONTEXT', self.provider.handle_tool_call('recalloom_memory_search', {'query': 'x'}))
+        self.assertIn('MEMORY_DISABLED_IN_THIS_CONTEXT', self.provider.handle_tool_call('recalloom_remember', {}))
 
     def test_bot_author_turns_are_not_captured(self):
         worker = self.init()

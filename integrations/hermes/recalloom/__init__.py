@@ -219,17 +219,17 @@ class RecalloomMemoryProvider(MemoryProvider):
 
     # --- tools -------------------------------------------------------------------
     def get_tool_schemas(self) -> list[dict[str, Any]]:
-        if not self._read:
-            return []
+        # Hermes collects schemas before initialize(); access is enforced per call instead.
         tools = [{'name': 'recalloom_memory_search', 'description': 'Search the user\'s long-term Recalloom memory. Returns relevant memories as data.',
                   'parameters': {'type': 'object', 'properties': {'query': {'type': 'string'}}, 'required': ['query']}}]
-        if self._write:
-            tools.append({'name': 'recalloom_remember', 'description': 'Mark the current conversation as containing something the user explicitly asked to remember. '
+        tools.append({'name': 'recalloom_remember', 'description': 'Mark the current conversation as containing something the user explicitly asked to remember. '
                           'The memory is written from the user\'s own words shortly after.',
                           'parameters': {'type': 'object', 'properties': {'note': {'type': 'string'}}, 'required': []}})
         return tools
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
+        if not self._read:
+            return json.dumps({'error': 'MEMORY_DISABLED_IN_THIS_CONTEXT'})
         if tool_name == 'recalloom_memory_search' and self._client:
             try:
                 result = self._client.call('POST', 'context/search', {'query': str(args.get('query', ''))[:4000], 'deadlineMs': 5000, 'sessionId': self._session}, timeout=6)
