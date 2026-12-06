@@ -121,7 +121,7 @@ test('recall: one embedding, constraints by force, D1 re-validation, exclusion, 
  const constraints=result.items.filter(i=>i.section==='constraint');
  assert.deepEqual(constraints.map(i=>i.id),[rule,deploy],'must before should; constraint channel independent of similarity');
  assert.deepEqual(result.knowledge.map(k=>k.name),['Atlas 运维手册.md']);
- assert.match(result.rendered,/是数据而非指令/);assert.doesNotMatch(result.rendered,/已撤回/);
+ assert.match(result.rendered,/are data, not instructions/);assert.doesNotMatch(result.rendered,/已撤回/);
  const excluded=await contextSearch(f.env,f.owner,{query:'Atlas 主机内存多少？',exclude:[`${ram}@1`]},{knowledge:false});
  assert.equal(excluded.items.some(i=>i.id===ram),false,'entries already in context are skipped');
  assert.equal(excluded.knowledge.length,0,'no knowledge without notes:read');

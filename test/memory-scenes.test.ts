@@ -61,13 +61,13 @@ test('goal lifecycle: created from the user, checkpoint updated across batches, 
  assert.equal(scene.checkpoint!.approval!.text,'可以研究召回','unchanged fields are kept');
  const resumed=await contextSearch(f.env,f.owner,{query:'继续',sessionId:'chat-1'},{knowledge:false});
  assert.equal(resumed.scenes.length,1);
- assert.match(resumed.rendered,/场景：Lumen 记忆（目标：active）/);
- assert.match(resumed.rendered,/已批准（不等于已执行/);assert.match(resumed.rendered,/下一步（用户确认）：做原型/);
+ assert.match(resumed.rendered,/Scene: Lumen 记忆 \(goal: active\)/);
+ assert.match(resumed.rendered,/Prior approval \(not proof of execution or current authorization/);assert.match(resumed.rendered,/Next step \(user-confirmed\): 做原型/);
  assert.ok(resumed.items.some(i=>i.section==='scene'&&i.normativeForce==='must_not'),'checkpoint constraints are injected with the scene');
  // A different session saying only "继续" gets choices, not a guessed project.
  const fresh=await contextSearch(f.env,f.owner,{query:'继续',sessionId:'chat-2'},{knowledge:false});
  assert.equal(fresh.scenes.length,0);assert.deepEqual(fresh.sceneChoices.map(s=>s.name),['Lumen 记忆']);
- assert.match(fresh.rendered,/请先向用户确认，不要自行选择/);
+ assert.match(fresh.rendered,/ask the user to confirm rather than choosing one yourself/);
  f.sql.close();
 });
 test('concurrent checkpoint updates from two sessions: the stale one is refused',async()=>{

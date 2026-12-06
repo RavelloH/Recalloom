@@ -136,3 +136,15 @@ test('a batch naming a scene always sees that scene\'s rules as candidates',asyn
  assert.match(String(next.prompt![1]!.content),/只研究不写代码/,'the rule to lift is offered even with no textual overlap');
  f.sql.close();
 });
+
+test('recall framing is English while stored multilingual text remains unchanged',()=>{
+ const rendered=renderContext([{id:'fixture',semanticRevision:1,section:'memory',type:'fact',title:'服务器配置',subjectId:null,normativeForce:'none',content:'内存 16GB'}],
+ [{id:'doc',name:'部署手册',folder:null}],'',[{id:'scene',name:'项目甲'}]);
+ assert.match(rendered,/## Relevant memories/);
+ assert.match(rendered,/## Ambiguous continuation target/);
+ assert.match(rendered,/## Potentially relevant knowledge documents/);
+ assert.match(rendered,/服务器配置: 内存 16GB/);
+ assert.match(rendered,/部署手册/);
+ assert.match(rendered,/项目甲/);
+ assert.doesNotMatch(rendered,/以下是 Recalloom|相关记忆|请先向用户确认/);
+});
