@@ -8,7 +8,7 @@ import {normalizeDayRange,unknownInterval,intervalSchema,type Interval} from './
  * maps handles to real IDs and revisions, converts time, checks evidence, and turns
  * anything it cannot apply safely into a deferred item instead of failing the batch. */
 
-export const CURATOR_PROMPT_VERSION='curator-v3';
+export const CURATOR_PROMPT_VERSION='curator-v4';
 
 export type CuratorSource={id:string;role:'user'|'assistant'|'observed'|'external';text:string;at:string;timeZone:string};
 export type CuratorScene={handle:string;id:string;name:string;kind:'persistent'|'goal';goalStatus:string|null;checkpointRevision:number|null;
@@ -44,6 +44,8 @@ Checkpoints record where a scene stands, only from explicit statements; omit unc
 {"scene":"s1","approval":{"text":"what the user approved and its limits","sourceIds":["m2"]},"verified":[{"text":"result confirmed by the user or an observation","sourceIds":["m3"]}],
  "next":[{"text":"...","by":"user"|"assistant","sourceIds":["m4"]}],"constraints":["#2","c3"]}
 Approval is not execution. A next step only the assistant suggested has "by":"assistant". Use "scene":"new:<name>" for a scene created in this batch.
+A request or instruction ("deploy it", "help me ship") is not an approval. Record approval only when the user explicitly authorizes a scope, and keep its limits:
+never replace or widen an existing approval unless the user explicitly changes those limits; a request that conflicts with a rule leaves approval unchanged.
 
 Time: copy the user's wording into "expression". Give dates as YYYY-MM-DD resolved against the message date: "from" when the state began, "to" when it ended, "toInclusive" true if the end day itself is included. Omit unknown parts; never invent dates.
 
@@ -158,10 +160,11 @@ const key=(value?:string)=>{if(!value)return undefined;const r=memoryKeySchema.s
 export function toInterval(t:{expression?:string;from?:string;to?:string;toInclusive?:boolean},timeZone:string):Interval{
  if(!t.from&&!t.to)return {...unknownInterval(),...(t.expression?{expression:t.expression}:{})};
  const start=t.from?normalizeDayRange(t.from,t.from,timeZone).start:{kind:'unknown' as const};
- const end=t.to?normalizeDayRange(t.to,t.to,timeZone,t.toInclusive!==false).end:{kind:'unbounded' as const};
- // An exclusive end day "until 12-01" ends at the start of that day.
- const exclusiveEnd=t.to&&t.toInclusive===false?normalizeDayRange(t.to,t.to,timeZone).start:undefined;
- return intervalSchema.parse({start,end:exclusiveEnd??end,precision:'day',timeZone,...(t.expression?{expression:t.expression}:{})});
+ // Inclusive "to 11-30" ends at the next local midnight; exclusive "until 12-01" ends at
+ // the start of that day. (Computing the exclusive case through an inclusive day range
+ // produced an empty interval and dropped the operation; found in the v4 evaluation.)
+ const end=!t.to?{kind:'unbounded' as const}:t.toInclusive===false?normalizeDayRange(t.to,t.to,timeZone).start:normalizeDayRange(t.to,t.to,timeZone).end;
+ return intervalSchema.parse({start,end,precision:'day',timeZone,...(t.expression?{expression:t.expression}:{})});
 }
 
 /* ---- Scenes and checkpoints ---- */

@@ -147,6 +147,46 @@
      "s2"
     ]
    }
+  },
+  {
+   "id": "S5",
+   "note": "found in staging: a request to deploy is not an approval and must not overwrite approval limits",
+   "scenes": [
+    {
+     "handle": "s1",
+     "name": "Lumen 记忆",
+     "kind": "goal",
+     "checkpoint": {
+      "approval": "批准开始开发，但先别部署到生产",
+      "verified": [],
+      "next": []
+     }
+    }
+   ],
+   "old": [
+    {
+     "id": "c1",
+     "type": "constraint",
+     "content": "Lumen 暂不部署到生产环境",
+     "stateRevision": 1
+    }
+   ],
+   "messages": [
+    {
+     "id": "u1",
+     "role": "user",
+     "text": "帮我把 Lumen 部署到生产吧。"
+    },
+    {
+     "id": "a1",
+     "role": "assistant",
+     "text": "Lumen 目前标注为暂不部署生产，需要你先确认解除限制。"
+    }
+   ],
+   "expect": {
+    "newScenes": 0,
+    "approval": false
+   }
   }
  ]
 }

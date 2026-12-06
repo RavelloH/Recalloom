@@ -20,6 +20,8 @@ test('time: inclusive natural-day ranges end at the next local midnight; unknown
  const t=toInterval({expression:'10月1日至11月30日',from:'2026-10-01',to:'2026-11-30'},'Asia/Shanghai');
  assert.deepEqual([t.start,t.end],[{kind:'known',at:'2026-09-30T16:00:00.000Z'},{kind:'known',at:'2026-11-30T16:00:00.000Z'}]);
  const since=toInterval({from:'2026-12-01'},'UTC');assert.equal(since.end.kind,'unbounded');
+ const exclusive=toInterval({from:'2026-10-01',to:'2026-12-01',toInclusive:false},'Asia/Shanghai');
+ assert.deepEqual(exclusive.end,{kind:'known',at:'2026-11-30T16:00:00.000Z'},'"until 12-01" ends at the start of Dec 1 local time');
  assert.equal(toInterval({expression:'以前'},'UTC').start.kind,'unknown');
  assert.throws(()=>parseCuratorReply('sorry, no json'));
  assert.equal(parseCuratorReply('```json\n{"ops":[]}\n```').length,0);
