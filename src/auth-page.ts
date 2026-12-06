@@ -54,7 +54,7 @@ export function consentForm(
     + '<form method="post" action="' + escapeHtml(url.pathname + url.search) + '">'
     + '<input type="hidden" name="handle" value="' + escapeHtml(handle) + '">' + scopeInputs
     + '<label>授权密钥<input type="password" name="secret" required autocomplete="current-password"></label>'
-    + '<input type="hidden" name="capToken" value=""><input type="hidden" name="decision" value="approve">'
+    + '<input type="hidden" name="capToken" value=""><input type="hidden" name="decision" value="approve"><input type="hidden" name="navigation" value="browser">'
     + '<button name="decision" value="approve">授权</button><button name="decision" value="deny" formnovalidate>拒绝</button>'
     + '</form>';
 }
@@ -76,6 +76,28 @@ export async function consentPage(request:Request,assets:Fetcher|undefined,data:
  const headers=page('Recalloom OAuth','',status,callbackOrigin).headers;
  // Keep a same-origin Origin on native form POST; never send a cross-origin Referer.
  headers.set('referrer-policy','same-origin');
- headers.set('content-security-policy',"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; worker-src 'self' blob:; img-src 'self' data:; font-src 'self'; form-action 'self' "+new URL(callbackOrigin).origin+"; base-uri 'none'; frame-ancestors 'none'");
+ headers.set('content-security-policy',"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; worker-src 'self' blob:; img-src 'self' data:; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
  return new Response(html.replace(marker,()=>content),{status,headers});
+}
+
+/** The SDK has already validated the exact redirect URI and created the code.
+ * A new document starts a navigation rather than extending the original form's
+ * CSP form-action redirect chain. Some clients (including account-linking
+ * gateways) subsequently redirect to a different HTTPS origin.
+ * Never accept a destination supplied directly by the form.
+ */
+export function consentRedirect(headers:Headers,browser:boolean):Response{
+ const target=headers.get('location');
+ if(!browser||!target)return new Response(null,{status:302,headers});
+ const url=new URL(target);
+ if(url.protocol!=='https:'&&url.protocol!=='http:')return new Response(null,{status:302,headers});
+ const escaped=escapeHtml(url.href);
+ const out=new Headers(headers);
+ out.delete('location');
+ out.set('content-type','text/html; charset=utf-8');
+ out.set('cache-control','no-store');
+ out.set('referrer-policy','no-referrer');
+ out.set('x-content-type-options','nosniff');
+ out.set('content-security-policy',"default-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'");
+ return new Response('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="0;url='+escaped+'"><title>正在返回客户端</title></head><body><p>正在返回客户端。</p><p><a rel="noreferrer" href="'+escaped+'">如果没有自动跳转，请点击继续。</a></p></body></html>',{status:200,headers:out});
 }

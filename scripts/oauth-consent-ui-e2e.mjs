@@ -12,12 +12,21 @@ const secret=process.env.RECALLOOM_TEST_SECRET??raw?.slice(raw.indexOf('=')+1).t
 assert.ok(secret,'Local test key required');
 const browserPath=[process.env.RECALLOOM_BROWSER_PATH,'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe','C:/Program Files/Google/Chrome/Application/chrome.exe','/usr/bin/chromium','/usr/bin/google-chrome'].find(file=>file&&existsSync(file));
 assert.ok(browserPath,'Chromium/Edge required');
-const callbackServer=createServer((_req,res)=>{res.writeHead(200,{'content-type':'text/plain','cache-control':'no-store'});res.end('OAuth test callback');});
+const finalServer=createServer((_req,res)=>{res.writeHead(200,{'content-type':'text/plain'});res.end('Cross-origin final callback');});
+await new Promise((resolve,reject)=>{finalServer.once('error',reject);finalServer.listen(0,'127.0.0.1',resolve);});
+finalServer.unref();
+const finalOrigin='http://127.0.0.1:'+finalServer.address().port;
+let chainCode=null;
+const callbackServer=createServer((req,res)=>{
+ const u=new URL(req.url,'http://127.0.0.1');
+ if(u.pathname==='/oauth/chain'){chainCode=u.searchParams.get('code');res.writeHead(302,{location:finalOrigin+'/done'});res.end();return;}
+ res.writeHead(200,{'content-type':'text/plain','cache-control':'no-store'});res.end('OAuth test callback');
+});
 await new Promise((resolve,reject)=>{callbackServer.once('error',reject);callbackServer.listen(0,'127.0.0.1',resolve);});
 callbackServer.unref();
 const callback='http://127.0.0.1:'+callbackServer.address().port+'/oauth/callback';
 const verifier=randomBytes(32).toString('base64url');
-const register=await fetch(base+'/oauth/register',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({client_name:'Recalloom consent browser test',redirect_uris:[callback],grant_types:['authorization_code','refresh_token'],response_types:['code'],token_endpoint_auth_method:'none'})});
+const register=await fetch(base+'/oauth/register',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({client_name:'Recalloom consent browser test',redirect_uris:[callback,callback.replace('/callback','/chain')],grant_types:['authorization_code','refresh_token'],response_types:['code'],token_endpoint_auth_method:'none'})});
 assert.equal(register.status,201);
 const client=await register.json();
 const url=new URL('/authorize',base);
@@ -49,5 +58,14 @@ try{
  await denial.getByRole('button',{name:'拒绝',exact:true}).click();
  await denial.waitForURL(u=>u.origin===new URL(callback).origin);
  assert.equal(new URL(denial.url()).searchParams.get('error'),'access_denied');
- console.log('PASS actual browser mobile dark OAuth, Cap challenge and redeem, read-only scope, native redirect, denial without proof');
-}finally{await browser.close();await new Promise(resolve=>callbackServer.close(resolve));}
+ const chained=await context.newPage(),chainUrl=new URL(url),chainCallback=callback.replace('/callback','/chain');
+ chainUrl.searchParams.set('redirect_uri',chainCallback);chainUrl.searchParams.set('state','chain-test');
+ await chained.goto(chainUrl.href);
+ await chained.getByPlaceholder('输入授权密钥').fill(secret);
+ await chained.getByRole('button',{name:'授权访问',exact:true}).click();
+ await chained.waitForURL(u=>u.origin===finalOrigin,{timeout:30000});
+ assert.ok(chainCode,'registered callback received authorization code before cross-origin redirect');
+ const chainToken=await fetch(base+'/oauth/token',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({grant_type:'authorization_code',client_id:client.client_id,redirect_uri:chainCallback,code:chainCode,code_verifier:verifier,resource:base+'/mcp'})});
+ assert.equal(chainToken.status,200);
+ console.log('PASS actual browser mobile dark OAuth, Cap, read-only scope, denial and cross-origin callback redirect chain');
+}finally{await browser.close();await new Promise(resolve=>callbackServer.close(resolve));await new Promise(resolve=>finalServer.close(resolve));}

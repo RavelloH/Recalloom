@@ -14,7 +14,7 @@ import { rememberOAuthActor } from './web-activity.js';
 import {TOOL_GUIDANCE,type RecalloomToolName} from './mcp-guidance.js';
 import type { Env } from './types.js';
 import {webHmacHex} from './web-keys.js';
-import { page, escapeHtml, consentPage } from './auth-page.js';
+import { page, escapeHtml, consentPage, consentRedirect } from './auth-page.js';
 import {OAUTH_SCOPES,validateScopeSelection,initialScopeSelection} from './oauth-scopes.js';
 import {oauthMemoryAccess} from './memory/auth.js';
 import {handleProviderRequest,PROVIDER_PREFIX} from './memory/provider-api.js';
@@ -86,7 +86,7 @@ async function authorize(request:Request,env:Env):Promise<Response>{
     if(!safeEqual(String(form.get('consentSignature')??''),await consentSignature(request,env,handle)))return page('授权已失效','<h1>授权请求已改变</h1><p>请从客户端重新连接。</p>',403);
     if(form.get('decision')==='deny'){
       const denied=await oauth.denyConsent(request,handle);
-      return new Response(null,{status:302,headers:denied.headers});
+      return consentRedirect(denied.headers,form.get('navigation')==='browser');
     }
     if(form.get('decision')!=='approve')return page('授权失败','<h1>无效授权操作</h1>',400);
     if(!await allowOAuthApproval(request,env))return page('授权已暂停','<h1>尝试次数过多</h1>',429);
@@ -120,7 +120,7 @@ async function authorize(request:Request,env:Env):Promise<Response>{
     });
     await env.OAUTH_KV.delete(attemptsKey);
     approved.headers.set('location',redirectTo);
-    return new Response(null,{status:302,headers:approved.headers});
+    return consentRedirect(approved.headers,form.get('navigation')==='browser');
   }catch(e){return oauthErrorResponse(e);}
 }
 let cachedProvider:{origin:string;value:OAuthProvider<Env>}|undefined;

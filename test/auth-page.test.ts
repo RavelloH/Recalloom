@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { consentForm, consentPage, page } from '../src/auth-page.js';
+import { consentForm, consentPage, consentRedirect, page } from '../src/auth-page.js';
 
 test('OAuth consent CSP permits verified client redirect origin (including redirect after POST)', () => {
   const response=page('授权','<form method="post"></form>',200,'https://chatgpt.com');
@@ -70,4 +70,17 @@ test('consent shell embeds inert escaped data and permits only self-hosted scrip
  assert.match(response.headers.get('content-security-policy')??'',/script-src 'self' 'wasm-unsafe-eval'/);
  assert.equal(response.headers.get('referrer-policy'),'same-origin');
  assert.equal(response.headers.get('cache-control'),'no-store');
+});
+
+test('browser consent starts a new document navigation with the SDK destination and no referrer',async()=>{
+ const headers=new Headers({'location':'https://oauth-redirect.example/r/test?code=fixture&state=demo','set-cookie':'consent=; Max-Age=0'});
+ const r=consentRedirect(headers,true),html=await r.text();
+ assert.equal(r.status,200);
+ assert.equal(r.headers.get('location'),null);
+ assert.equal(r.headers.get('set-cookie'),'consent=; Max-Age=0');
+ assert.equal(r.headers.get('referrer-policy'),'no-referrer');
+ assert.match(r.headers.get('content-security-policy')??'',/form-action 'none'/);
+ assert.match(html,/http-equiv="refresh"/);
+ assert.match(html,/code=fixture&#38;state=demo/);
+ assert.equal(consentRedirect(headers,false).status,302);
 });
