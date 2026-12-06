@@ -22,7 +22,7 @@ try{
  await page.getByPlaceholder('输入授权密钥').fill(secret);
  await page.getByRole('button',{name:'登录',exact:true}).click();await page.waitForURL(base+'/');
  const id=()=>'ui'+Math.random().toString(36).slice(2,14);
- const atlas=(await post('/memory/entries',{requestId:id(),type:'fact',title:'Atlas 内存',content:'Atlas 主机内存为 8GB',subjectId:'atlas',attributeKey:'ram',cardinality:'single'})).items[0].id;
+ const atlas=(await post('/memory/entries',{requestId:id(),type:'fact',title:'Atlas 内存',content:'Atlas 主机内存为 8GB',subjectId:'atlas-ui-'+id(),attributeKey:'ram',cardinality:'single'})).items[0].id;
  await post('/memory/entries',{requestId:id(),type:'preference',title:'部署习惯',content:'不要在周五部署生产环境'});
  await post('/memory/entries',{requestId:id(),type:'episode',title:'临时记录',content:'一条会被永久遗忘的合成记录'});
  await page.goto(base+'/memory');
