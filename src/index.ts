@@ -135,7 +135,11 @@ function provider(env:Env,request:Request){
         const scopes=ctx.auth?.scope??[];
         if(pathname.startsWith(PROVIDER_PREFIX)){
           const props=ctx.props&&typeof ctx.props==='object'?ctx.props as {actorId?:string}:{};
-          return handleProviderRequest(mcpRequest,requestEnv,ctx.auth??{},'grant:'+String(props.actorId??'unknown'));
+          const response=await handleProviderRequest(mcpRequest,requestEnv,ctx.auth??{},'grant:'+String(props.actorId??'unknown'));
+          // Provider commits register index jobs; wake the shared scheduler like Web writes do.
+          if(mcpRequest.method==='POST'&&pathname.endsWith('/mutations/commit')&&response.status<400)
+            ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('Memory indexing failed',e)));
+          return response;
         }
         if(pathname!=='/mcp')return new Response('Not Found',{status:404});
         // Knowledge-only, Memory-only and combined grants are all valid; tools check their own area.
