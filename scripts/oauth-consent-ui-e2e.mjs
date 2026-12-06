@@ -39,6 +39,23 @@ try{
  page.on('pageerror',e=>errors.push(e.message));page.on('response',r=>{if(r.request().method()==='POST'&&new URL(r.url()).pathname==='/authorize')console.log('Consent POST',r.status(),'origin',r.request().headers().origin??'missing');});page.on('request',r=>requests.push(new URL(r.url()).pathname));
  await page.goto(url.href);
  await page.getByRole('heading',{name:'授权 Recalloom',exact:true}).waitFor();
+ // Layout is part of the contract: all four presets, the scope groups and the
+ // actions stay within the viewport, even for a narrow mobile screen.
+ for(const width of [320,390,1365]){
+  await page.setViewportSize({width,height:width===320?568:900});
+  const layout=await page.evaluate(()=>{
+   const panel=document.querySelector('.consent-panel').getBoundingClientRect();
+   const presets=[...document.querySelectorAll('.consent-presets button')].map(e=>e.getBoundingClientRect());
+   return {width:innerWidth,scrollWidth:document.documentElement.scrollWidth,top:panel.top,left:panel.left,right:panel.right,
+    hidden:getComputedStyle(document.getElementById('oauth-data')).display,
+    presetCount:presets.length,gap:presets[1].left-presets[0].right,rows:presets[2].top>presets[0].top};
+  });
+  assert.ok(layout.scrollWidth<=width+1&&layout.left>=0&&layout.right<=width&&layout.top>=0,JSON.stringify(layout));
+  assert.equal(layout.hidden,'none');
+  assert.equal(layout.presetCount,4);
+  assert.ok(layout.gap>=7&&layout.rows,JSON.stringify(layout));
+ }
+ await page.setViewportSize({width:390,height:844});
  const write=page.getByRole('checkbox',{name:'写入知识库',exact:true});
  assert.equal(await write.isChecked(),true);
  await write.uncheck();
