@@ -24,6 +24,7 @@
 | features/rmd.css | 共享正文排版、RMD 块与标注，同时覆盖 `.record-main` 和独立预览的 `.rmd-preview-surface`（由记录编辑器和 Markdown 预览加载） |
 | features/editor-chrome.css | 可视化编辑器工具栏与浮动操作（由记录编辑器加载） |
 | features/records.css | Record 页面与其余编辑器外围样式（随记录页面加载） |
+| features/oauth-consent.css | 独立 OAuth 授权入口的布局（不进入主应用全局样式） |
 | features/document.css | Markdown、文档排版与内容呈现 |
 | features/graph.css | 关系图、图谱检查器（随关系网页面加载） |
 | features/relations.css | 文档关系面板（由关系网页面与记录关联组件加载） |
