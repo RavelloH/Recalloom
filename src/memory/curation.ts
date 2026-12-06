@@ -32,7 +32,7 @@ const sourceId=async(sessionId:string,hostId:string)=>'h:'+(await sha256(session
  * text under the same ID is a conflict. Never keyed by content hash. */
 export async function appendInteractions(env:Env,a:MemoryAccess,raw:unknown){
  const input=appendInput.parse(raw);await requireScope(env,a);
- const session=await sessionKey(input.sessionId),ts=now();
+ const session=await sessionKey(a,input.sessionId),ts=now();
  const rows=await Promise.all(input.messages.map(async m=>{
   // Never store a recalled-memory block as new evidence.
   const text=m.text.replace(RECALL_BLOCK,'').trim();
@@ -50,7 +50,7 @@ export async function appendInteractions(env:Env,a:MemoryAccess,raw:unknown){
   guard(env,"NOT EXISTS(SELECT 1 FROM memory_tombstones t WHERE t.scope_id=? AND t.kind='source' AND t.id IN (SELECT value FROM json_each(?)))",a.scopeId,JSON.stringify(fresh.map(r=>r.id))),
   q(env,`INSERT INTO memory_sessions(scope_id,id,actor_id,parent_id,captured_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?)
    ON CONFLICT(scope_id,id) DO UPDATE SET captured_seq=MAX(captured_seq,excluded.captured_seq),updated_at=excluded.updated_at`,
-   a.scopeId,session,a.actorId,input.parentSessionId?await sessionKey(input.parentSessionId):null,maxSeq,ts,ts),
+   a.scopeId,session,a.actorId,input.parentSessionId?await sessionKey(a,input.parentSessionId):null,maxSeq,ts,ts),
   ...fresh.map(r=>q(env,`INSERT INTO memory_sources(scope_id,id,actor_id,source_kind,basis,content,content_sha256,observed_at,recorded_at,session_id,seq,time_zone)
    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,a.scopeId,r.id,a.actorId,r.kind,r.basis,r.text,r.hash,r.at,ts,session,r.seq,r.tz))
  ]).catch(async error=>{
@@ -74,7 +74,7 @@ const SELECT_CANDIDATE=`SELECT e.id,e.type,e.title,e.subject_id,e.attribute_key,
  * existing memories most related to the batch. Returns the exact prompt to send. */
 export async function requestCandidates(env:Env,a:MemoryAccess,raw:unknown){
  const input=z.object({sessionId:z.string().min(1).max(200)}).strict().parse(raw);await requireScope(env,a);
- const session=await sessionKey(input.sessionId);
+ const session=await sessionKey(a,input.sessionId);
  const pending=(await q(env,`SELECT id,basis,content,observed_at,time_zone,seq FROM memory_sources WHERE scope_id=? AND session_id=? AND processed_at IS NULL ORDER BY seq LIMIT 200`,
   a.scopeId,session).all<SourceRow>()).results;
  if(!pending.length)return {candidateSetId:null,reason:'nothing to process'};

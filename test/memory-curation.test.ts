@@ -146,3 +146,14 @@ test('retention prunes processed, uncited interactions only; forgotten sources c
  await assert.rejects(appendInteractions(f.env,f.owner,{sessionId:'s',messages:[msg('user','Atlas 内存 8GB','1')]}),err('SOURCE_FORGOTTEN'));
  f.sql.close();
 });
+test('two clients reusing a host session ID never share captured messages or watermarks',async()=>{
+ const f=memoryFixture();seq=0;
+ const otherClient={...f.owner,actorId:'grant:other-client'};
+ await appendInteractions(f.env,f.owner,{sessionId:'same',messages:[msg('user','来自客户端 A 的消息')]});
+ await appendInteractions(f.env,otherClient,{sessionId:'same',messages:[msg('user','来自客户端 B 的消息')]});
+ const a=await requestCandidates(f.env,f.owner,{sessionId:'same'});
+ assert.match(String(a.prompt![1]!.content),/客户端 A/);
+ assert.doesNotMatch(String(a.prompt![1]!.content),/客户端 B/);
+ assert.equal(f.count('memory_sessions'),2);
+ f.sql.close();
+});

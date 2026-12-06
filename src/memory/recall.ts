@@ -91,7 +91,7 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
  const sceneTask=(async()=>{
   let ids=input.sceneIds??[];
   if(!ids.length&&input.sessionId){
-   const row=await q(env,'SELECT current_scene_id FROM memory_sessions WHERE scope_id=? AND id=?',a.scopeId,await sessionKey(input.sessionId)).first<{current_scene_id:string|null}>();
+   const row=await q(env,'SELECT current_scene_id FROM memory_sessions WHERE scope_id=? AND id=?',a.scopeId,await sessionKey(a,input.sessionId)).first<{current_scene_id:string|null}>();
    if(row?.current_scene_id)ids=[row.current_scene_id];
   }
   const scenes=ids.length?await loadScenes(env,a.scopeId,"AND s.status<>'archived' AND s.id IN (SELECT value FROM json_each(?))",JSON.stringify(ids)):[];

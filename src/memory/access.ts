@@ -10,8 +10,9 @@ export class MemoryError extends Error{
  constructor(readonly code:string,message=code){super(message);this.name='MemoryError';}
 }
 export const now=()=>new Date().toISOString();
-/** Opaque storage key for a host session ID (host IDs may contain arbitrary characters). */
-export const sessionKey=async(sessionId:string)=>'s'+(await sha256(sessionId)).slice(0,32);
+/** Opaque storage key for a host session, namespaced by the authorized actor so two
+ * clients reusing a session ID never share captured messages or the current scene. */
+export const sessionKey=async(a:{actorId:string},sessionId:string)=>'s'+(await sha256(a.actorId+'\u0000'+sessionId)).slice(0,32);
 export const q=(env:Env,sql:string,...args:unknown[])=>env.DB.prepare(sql).bind(...args);
 /** Inserting 0 into a CHECK(id=1) table aborts the whole D1 batch when `condition` is false. */
 export const guard=(env:Env,condition:string,...args:unknown[])=>q(env,'INSERT INTO memory_write_guard(id) SELECT 0 WHERE NOT ('+condition+')',...args);
