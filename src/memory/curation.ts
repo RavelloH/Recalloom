@@ -94,9 +94,11 @@ export async function requestCandidates(env:Env,a:MemoryAccess,raw:unknown){
    const vector=(await embed(env,[memoryQueryProjection(evidenceText)]))[0]!;
    const hits=await env.MEMORY_VECTORIZE.query(vector,{topK:24,filter:{scope:a.scopeId},returnMetadata:'all'});
    const order=new Map<string,number>();
-   for(const m of hits.matches)if(typeof m.metadata?.entry==='string'&&m.score>=0.6&&!order.has(m.metadata.entry))order.set(m.metadata.entry,order.size);
+   // Ordinary memories need 0.6; constraints get a lower bar (0.5) so a decision that lifts a
+   // rule (e.g. approval to start building) sees the rule it should invalidate.
+   for(const m of hits.matches)if(typeof m.metadata?.entry==='string'&&m.score>=0.5&&!order.has(m.metadata.entry))order.set(m.metadata.entry,m.score);
    if(order.size)rows=(await q(env,SELECT_CANDIDATE+' AND e.id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify([...order.keys()])).all<EntryRow>()).results
-    .sort((x,y)=>order.get(x.id)!-order.get(y.id)!);
+    .filter(r=>order.get(r.id)!>=0.6||r.normative_force!=='none').sort((x,y)=>order.get(y.id)!-order.get(x.id)!);
   }catch{/* fall through to literal */}
  }
  if(!rows.length&&evidenceText){
@@ -105,6 +107,16 @@ export async function requestCandidates(env:Env,a:MemoryAccess,raw:unknown){
    const hit=terms.map(()=>'(instr(lower(x.title),lower(?))>0 OR instr(lower(x.content),lower(?))>0)').join(' + ');
    rows=(await q(env,`SELECT * FROM (SELECT x.*,(${hit}) AS hits FROM (${SELECT_CANDIDATE}) x) WHERE hits>0 ORDER BY hits DESC LIMIT 24`,...terms.flatMap(t=>[t,t]),a.scopeId).all<EntryRow>()).results;
   }
+ }
+ // Scenes are chosen below; resolve the ones named in this batch first so their rules
+ // (constraints attached to the scene) are always candidates.
+ const lowerBatch=sources.map(s=>s.content).join('\n').toLowerCase();
+ const namedScenes=(await loadScenes(env,a.scopeId,"AND s.status<>'archived' ORDER BY s.updated_at DESC LIMIT 40")).filter(s=>lowerBatch.includes(s.name.toLowerCase())||
+  s.name.split(/[\s/·]+/).some(part=>part.length>=2&&lowerBatch.includes(part.toLowerCase())));
+ if(namedScenes.length){
+  const sceneRules=(await q(env,SELECT_CANDIDATE+` AND e.normative_force<>'none' AND e.id IN (SELECT entry_id FROM memory_scene_members WHERE scope_id=? AND scene_id IN (SELECT value FROM json_each(?)))`,
+   a.scopeId,a.scopeId,JSON.stringify(namedScenes.map(s=>s.id))).all<EntryRow>()).results;
+  rows=[...sceneRules,...rows.filter(r=>!sceneRules.some(x=>x.id===r.id))];
  }
  const candidates:CuratorCandidate[]=[];let used=0;
  for(const r of rows){

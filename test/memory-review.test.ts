@@ -98,3 +98,41 @@ test('agents reading history do not see web session actors or withdraw reasons',
  assert.doesNotMatch(JSON.stringify(h),/私人原因|local-test/);
  f.sql.close();
 });
+
+/* Staging findings (real Hermes + terra). */
+test('a relevant prohibition is repeated even when already injected; unrelated ones stay deduplicated',async()=>{
+ const f=memoryFixture();
+ const {commitMemoryMutation}=await import('../src/memory/store.js');
+ const {contextSearch}=await import('../src/memory/recall.js');
+ await f.source('a','Lumen 暂不部署到生产');await f.source('b','周末不开会');
+ const ban=(await commitMemoryMutation(f.env,f.owner,{mutationId:'m1',operations:[{op:'create',type:'constraint',title:'Lumen 暂不部署',content:'Lumen 暂不部署到生产环境',normativeForce:'must_not',cardinality:'none',sourceIds:['a']}]})).items[0]!.id;
+ const other=(await commitMemoryMutation(f.env,f.owner,{mutationId:'m2',operations:[{op:'create',type:'constraint',title:'周末',content:'周末不开会',normativeForce:'must_not',cardinality:'none',sourceIds:['b']}]})).items[0]!.id;
+ const env=f.env as any,unit=(i:number)=>{const v=new Array(512).fill(0);v[i]=1;return v;};
+ env.AI={run:async()=>({data:[{embedding:unit(0)}]})};
+ const store=new Map([[`m:${ban}:1:0`,{v:unit(0),m:{scope:'owner',entry:ban,gen:1}}],[`m:${other}:1:0`,{v:unit(1),m:{scope:'owner',entry:other,gen:1}}]]);
+ env.MEMORY_VECTORIZE={query:async()=>({matches:[...store].map(([id,x])=>({id,score:x.v[0],metadata:x.m}))})};
+ const r=await contextSearch(f.env,f.owner,{query:'帮我把 Lumen 部署到生产',exclude:[ban+'@1',other+'@1']},{knowledge:false});
+ assert.deepEqual(r.items.map(i=>i.id),[ban],'relevant ban repeated, unrelated ban not repeated');
+ f.sql.close();
+});
+test('project choices appear only for content-free continuation messages',async()=>{
+ const f=memoryFixture();seq=0;
+ const {contextSearch}=await import('../src/memory/recall.js');
+ await appendInteractions(f.env,f.owner,{sessionId:'s',messages:[msg('新目标：做 Lumen')]});
+ const s=await requestCandidates(f.env,f.owner,{sessionId:'s'});
+ await commitCandidates(f.env,f.owner,{candidateSetId:s.candidateSetId!,reply:reply({scenes:[{scene:'new',name:'Lumen',kind:'goal',memories:[],sourceIds:['m1']}]})});
+ assert.equal((await contextSearch(f.env,f.owner,{query:'Atlas 现在多大内存？'},{knowledge:false})).sceneChoices.length,0);
+ assert.equal((await contextSearch(f.env,f.owner,{query:'继续'},{knowledge:false})).sceneChoices.length,1);
+ f.sql.close();
+});
+test('a batch naming a scene always sees that scene\'s rules as candidates',async()=>{
+ const f=memoryFixture();seq=0;
+ await appendInteractions(f.env,f.owner,{sessionId:'s',messages:[msg('新目标：Lumen 记忆。先只研究，不要写代码。')]});
+ const s=await requestCandidates(f.env,f.owner,{sessionId:'s'});
+ await commitCandidates(f.env,f.owner,{candidateSetId:s.candidateSetId!,reply:reply({ops:[{op:'create',type:'constraint',content:'只研究不写代码',normativeForce:'must_not',sourceIds:['m1']}],
+  scenes:[{scene:'new',name:'Lumen 记忆',kind:'goal',memories:['#0'],sourceIds:['m1']}]})});
+ await appendInteractions(f.env,f.owner,{sessionId:'s',messages:[msg('Lumen 记忆评审通过，批准开始开发。')]});
+ const next=await requestCandidates(f.env,f.owner,{sessionId:'s'});
+ assert.match(String(next.prompt![1]!.content),/只研究不写代码/,'the rule to lift is offered even with no textual overlap');
+ f.sql.close();
+});

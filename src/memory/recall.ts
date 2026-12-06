@@ -32,6 +32,8 @@ const SELECT_CURRENT=`SELECT e.id,e.type,e.title,e.subject_id,e.normative_force,
  JOIN memory_revisions r ON r.scope_id=e.scope_id AND r.entry_id=e.id AND r.semantic_revision=e.semantic_revision
  JOIN memory_assertions a ON a.scope_id=e.scope_id AND a.entry_id=e.id AND a.semantic_revision=e.semantic_revision
  WHERE e.scope_id=? AND e.status='active' AND a.disposition='current'`;
+/** Content-free continuation ("继续", "go on"): only these may need a project choice. */
+const CONTINUATION=/^(继续|接着|接着来|然后呢?|下一步|继续吧|好的?继续|go on|continue|carry on|proceed|next|keep going)[\s。.!！?？…]*$/i;
 const FORCE_ORDER:Record<string,number>={must_not:0,must:1,should:2,prefer:3,none:4};
 const SHARES={core:0.12,constraint:0.2,scene:0.2,memory:0.38,knowledge:0.1};
 /** Calibrated for EmbeddingGemma 2 (512d). Internal seam for tests with other embedders. */
@@ -96,7 +98,7 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
   }
   const scenes=ids.length?await loadScenes(env,a.scopeId,"AND s.status<>'archived' AND s.id IN (SELECT value FROM json_each(?))",JSON.stringify(ids)):[];
   // A short message with no known scene: offer choices, do not resume one blindly.
-  const choices=!scenes.length&&estimateTokens(input.query)<=12?(await loadScenes(env,a.scopeId,"AND s.status='active' AND s.kind='goal' ORDER BY s.updated_at DESC LIMIT 3")):[];
+  const choices=!scenes.length&&CONTINUATION.test(input.query.trim())?(await loadScenes(env,a.scopeId,"AND s.status='active' AND s.kind='goal' ORDER BY s.updated_at DESC LIMIT 3")):[];
   const refs=[...new Set(scenes.flatMap(s=>s.checkpoint?.constraintRefs??[]))];
   const refRows=refs.length?(await q(env,SELECT_CURRENT+' AND e.id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify(refs)).all<EntryRow>()).results:[];
   mark('scenes');return {scenes,choices,refRows};
@@ -151,7 +153,10 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
   let allowance=Math.floor(budget*share)+carry,spent=0;
   for(const r of rows){
    if(seen.has(r.id))continue;seen.add(r.id);
-   if(excluded.has(r.id+'@'+r.semantic_revision))continue;
+   // A prohibition relevant to this turn is repeated even if an earlier turn injected it:
+   // models measurably ignore rules several turns back (staging, docs/16).
+   const resurface=r.normative_force==='must_not'&&(scores.get(r.id)??0)>=gates.constraintFloor;
+   if(excluded.has(r.id+'@'+r.semantic_revision)&&!resurface)continue;
    const cost=estimateTokens(r.title+r.content)+12;
    // Hard prohibitions are never dropped for budget; the overflow is reported.
    if(spent+cost>allowance&&!(section==='constraint'&&r.normative_force==='must_not'))continue;
