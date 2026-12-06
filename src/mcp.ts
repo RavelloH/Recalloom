@@ -22,6 +22,14 @@ import {publishFeed,listFeed,getFeedItem,listFeedFeedback} from './feed.js';
 import {getHelp,listHelpResources,HELP_TOPICS,RMD_COMPONENT_NAMES,RMD_NODE_NAMES,type HelpTopic} from './help/index.js';
 import {MemoryError,type MemoryAccess} from './memory/access.js';
 import {readMemoryEntry} from './memory/store.js';
+import {contextSearch,contextSearchInput} from './memory/recall.js';
+import {listScenes,readScene} from './memory/scenes.js';
+import {commitMcpMemory,memoryCreateInput,memoryUpdateInput,memoryReinforceInput,memoryInvalidateInput,memorySceneListInput} from './memory/mcp-operations.js';
+import {collectionDescription,collectionDraftSchema,collectionInputSchema} from './collection-model.js';
+import {parseCollectionDescription} from './collection-parser.js';
+import {collectionResults,deleteCollection,getCollection,listCollections,resolveCollectionDraft,saveCollection} from './collections.js';
+import {feedStateInput} from './feed-model.js';
+import {updateFeedState} from './feed.js';
 import {listMemoryInput,listMemoryEntries,memoryEntryHistory} from './memory/manage.js';
 
 const uuid=z.string().uuid().describe('Stable record/folder UUID returned by browse, search, or resolve_path.');
@@ -176,6 +184,24 @@ const toolSchemas={
   query_feed_feedback:feedFeedbackInput,
   get_feed_item:z.object({id:uuid}).strict(),
   export_snapshot:z.object({cursor:z.string().nullable().describe('Export page.nextCursor from the previous page; omit to start.').optional(),limit:z.number().int().min(1).max(5).describe('Maximum record entries in a backup page.').optional()}),
+  list_collections:z.object({cursor:pageCursor}).strict(),
+  get_collection:z.object({id:uuid}).strict(),
+  collection_results:z.object({id:uuid,cursor:pageCursor,revision:z.number().int().positive().optional()}).strict(),
+  parse_collection:z.object({description:collectionDescription.min(1)}).strict(),
+  preview_collection:z.object({draft:collectionDraftSchema,collectionId:uuid.optional()}).strict(),
+  manage_collection:z.discriminatedUnion('action',[
+   z.object({action:z.literal('create'),...collectionInputSchema.shape}).strict(),
+   z.object({action:z.literal('update'),id:uuid,expectedRevision,...collectionInputSchema.shape}).strict(),
+   z.object({action:z.literal('delete'),id:uuid,expectedRevision,confirm:z.literal('DELETE')}).strict()
+  ]),
+  manage_feed_state:z.object({id:uuid,state:feedStateInput}).strict(),
+  memory_search:contextSearchInput,
+  memory_create:memoryCreateInput,
+  memory_update:memoryUpdateInput,
+  memory_reinforce:memoryReinforceInput,
+  memory_invalidate:memoryInvalidateInput,
+  memory_scene_list:memorySceneListInput,
+  memory_scene_read:z.object({id:uuid}).strict(),
   memory_list:listMemoryInput,
   memory_read:z.object({id:z.string().uuid()}).strict(),
   memory_history:z.object({id:z.string().uuid(),limit:z.number().int().min(1).max(50).optional()}).strict(),
@@ -253,6 +279,31 @@ const toolDefinitions:Record<RecalloomToolName,ToolDefinition>={
   get_feed_item:{schema:toolSchemas.get_feed_item,write:false,action:(env,actor,x)=>getFeedItem(env,x.id)},
   export_snapshot:{schema:toolSchemas.export_snapshot,write:false,action:(env,actor,x)=>agent.exportSnapshot(env,x.cursor??null,x.limit)},
   import_snapshot:{schema:toolSchemas.import_snapshot,write:true,action:(env,actor,x)=>agent.importSnapshot(env,x.bundle,x.dryRun??true,actor)},
+  list_collections:{schema:toolSchemas.list_collections,write:false,action:(env,actor,x)=>listCollections(env,x.cursor)},
+  get_collection:{schema:toolSchemas.get_collection,write:false,action:async(env,actor,x)=>({item:await getCollection(env,x.id)})},
+  collection_results:{schema:toolSchemas.collection_results,write:false,action:async(env,actor,x)=>{
+   const item=await getCollection(env,x.id);if(x.revision!==undefined&&x.revision!==item.revision)throw new StorageError('METADATA_CONFLICT');
+   return collectionResults(env,item.rule,x.cursor);
+  }},
+  parse_collection:{schema:toolSchemas.parse_collection,write:false,action:(env,actor,x)=>parseCollectionDescription(env,x.description)},
+  preview_collection:{schema:toolSchemas.preview_collection,write:false,action:async(env,actor,x)=>{
+   const previous=x.collectionId?await getCollection(env,x.collectionId):undefined;
+   const resolved=await resolveCollectionDraft(env,x.draft,previous?.rule);
+   return {...resolved,results:resolved.rule?await collectionResults(env,resolved.rule,undefined,12):null};
+  }},
+  manage_collection:{schema:toolSchemas.manage_collection,write:true,action:async(env,actor,x)=>{
+   if(x.action==='delete'){await deleteCollection(env,x.id,x.expectedRevision);return {deleted:true};}
+   const {action,id,expectedRevision,...input}=x;
+   return {item:await saveCollection(env,input,action==='update'?{id,revision:expectedRevision}:undefined)};
+  }},
+  manage_feed_state:{schema:toolSchemas.manage_feed_state,write:true,action:(env,actor,x)=>updateFeedState(env,x.id,x.state)},
+  memory_search:{schema:toolSchemas.memory_search,write:false,area:'memory',action:async(env,actor,x,ctx)=>contextSearch(env,await ctx.memory(false),x,{knowledge:false})},
+  memory_create:{schema:toolSchemas.memory_create,write:true,area:'memory',action:async(env,actor,x,ctx)=>commitMcpMemory(env,await ctx.memory(true),'create',x)},
+  memory_update:{schema:toolSchemas.memory_update,write:true,area:'memory',action:async(env,actor,x,ctx)=>commitMcpMemory(env,await ctx.memory(true),'update',x)},
+  memory_reinforce:{schema:toolSchemas.memory_reinforce,write:true,area:'memory',action:async(env,actor,x,ctx)=>commitMcpMemory(env,await ctx.memory(true),'reinforce',x)},
+  memory_invalidate:{schema:toolSchemas.memory_invalidate,write:true,area:'memory',action:async(env,actor,x,ctx)=>commitMcpMemory(env,await ctx.memory(true),'invalidate',x)},
+  memory_scene_list:{schema:toolSchemas.memory_scene_list,write:false,area:'memory',action:async(env,actor,x,ctx)=>listScenes(env,await ctx.memory(false),x)},
+  memory_scene_read:{schema:toolSchemas.memory_scene_read,write:false,area:'memory',action:async(env,actor,x,ctx)=>readScene(env,await ctx.memory(false),x.id)},
   memory_list:{schema:toolSchemas.memory_list,write:false,area:'memory',action:async(env,actor,x,ctx)=>listMemoryEntries(env,await ctx.memory(false),x)},
   memory_read:{schema:toolSchemas.memory_read,write:false,area:'memory',action:async(env,actor,x,ctx)=>readMemoryEntry(env,await ctx.memory(false),x.id)},
   memory_history:{schema:toolSchemas.memory_history,write:false,area:'memory',action:async(env,actor,x,ctx)=>memoryEntryHistory(env,await ctx.memory(false),x.id,x.limit)}

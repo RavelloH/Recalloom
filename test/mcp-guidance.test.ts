@@ -68,7 +68,7 @@ test('MCP initialize advertises server usage instructions and tools/list exposes
     await clientTransport.send({jsonrpc:'2.0',method:'notifications/initialized'});
     const result=await request('tools/list',{});
     const tools=result.tools as Array<{name:string;title:string;description:string;inputSchema:{properties?:Record<string,{description?:string}>;required?:string[]};annotations?:{readOnlyHint?:boolean;destructiveHint?:boolean}}>;
-    assert.equal(tools.length,42);
+    assert.equal(tools.length,49);
     for(const name of ['publish_feed','query_feed','query_feed_feedback','get_feed_item']){
       assert.ok(tools.some(tool=>tool.name===name),'Feed intake and feedback must be discoverable: '+name);
     }

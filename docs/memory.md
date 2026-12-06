@@ -102,3 +102,10 @@ Memory migration 0036 adds durable per-generation embedding, upload and verifica
 新归纳的记忆可以记录简短形成原因（沿用首次语义版本 reason 字段），旧记忆没有记录时不会推测补写。记忆详情按版本展示证据，所有者可按需展开过滤后的原始消息及时间等信息。原文接口仅限已登录所有者，必须匹配记忆、语义版本与来源的关联；不加入普通召回、MCP/Provider 历史或列表响应。永久遗忘后关联证据不可通过该入口读取；其他记忆仍引用的共享来源按既有策略保留。无需新迁移。
 
 模型侧固定提示（自动召回、场景检查点、Curator 及 Hermes Provider）统一使用英文；用户原始消息、记忆正文、标题和项目名称保持原语言。管理界面继续使用中文，不改变协议字段、召回筛选或权限。
+
+
+### MCP formal memory operations
+
+The regular MCP interface exposes memory_list, memory_read, memory_history, memory_search, memory_scene_list and memory_scene_read under memory:read. memory_create, memory_update, memory_reinforce and memory_invalidate additionally require memory:write. Direct writes require a stable requestId and evidenceText (an actual explicit user statement, attested by the authorized client, not an independently verified transcript); existing entry mutations require expectedStateRevision. A repeated identical request returns the original receipt. Corrections, supersession and retirement preserve audit history. The server derives grant, actor and source ID, and uses the existing mutation and index pipeline. Memory search returns memory only; use the separate knowledge search for documents. Existing grants are not expanded automatically.
+
+Owner-only Web boundaries remain: raw evidence bodies, withdrawal and restoration, permanent forgetting, scene lifecycle changes, memory diagnostics and snapshots. The current MCP direct write path registers evidence before the mutation; if a mutation fails, uncited evidence can remain. Do not submit unnecessary private text.

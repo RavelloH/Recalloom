@@ -45,8 +45,9 @@ test('OAuth Memory access derives the grant from the verified token and fails cl
  f.sql.close();
 });
 
-async function mcpClient(scopes:string[],memory?:Parameters<typeof createRecalloomServer>[5]){
+async function mcpClient(scopes:string[],memory?:Parameters<typeof createRecalloomServer>[5],useOAuth=false){
  const f=fixture();
+ if(useOAuth)memory=write=>oauthMemoryAccess(f.env,{token:'owner:test-grant:fixture',userId:'owner',scope:scopes},'grant:test',write);
  const server=createRecalloomServer(f.env,scopes,'grant:test',undefined,undefined,memory);
  const [serverTransport,clientTransport]=InMemoryTransport.createLinkedPair();
  const pending=new Map<number,(x:any)=>void>();
@@ -119,4 +120,30 @@ test('owner Web API: create, idempotent retry, change kinds, withdraw and previe
  assert.equal(f.count('memory_sources',"id='web:req-create-01'"),0);
  assert.equal((await send('GET','/entries/not-a-uuid')).status,400);
  f.sql.close();
+});
+
+test('MCP memory lifecycle, idempotency and authorization using synthetic fixtures',async()=>{
+ const r=await mcpClient(['memory:read','memory:write'],undefined,true);
+ const call=async(name:string,args:Record<string,unknown>)=>{
+  const response=await r.call('tools/call',{name,arguments:args});
+  return {error:response.result?.isError,data:JSON.parse(response.result.content[0].text)};
+ };
+ const input={requestId:'fixture-create',type:'fact',title:'Atlas RAM',content:'Atlas has 8GB',subjectId:'atlas',attributeKey:'ram',cardinality:'single',reason:'Sizing',evidenceText:'Atlas has 8GB.'};
+ const created=await call('memory_create',input);assert.ok(!created.error,JSON.stringify(created));const id=created.data.items[0].id;
+ assert.deepEqual((await call('memory_create',input)).data,created.data);
+ const update={id,requestId:'fixture-update',kind:'supersede',expectedStateRevision:1,content:'Atlas has 16GB',reason:'Upgrade',evidenceText:'I upgraded Atlas to 16GB.'};
+ assert.ok(!(await call('memory_update',update)).error);
+ assert.equal((await call('memory_update',{...update,requestId:'fixture-stale'})).data.code,'STALE_REVISION');
+ assert.ok(!(await call('memory_reinforce',{id,requestId:'fixture-confirm',expectedStateRevision:2,evidenceText:'Yes, Atlas has 16GB.'})).error);
+ const h=await call('memory_history',{id});assert.equal(h.data.revisions[0].content,'Atlas has 16GB');assert.equal(h.data.revisions[0].evidence.length,2);
+ assert.ok(!(await call('memory_search',{query:'Atlas'})).error);
+ assert.ok(!(await call('memory_scene_list',{})).error);
+ assert.ok(!(await call('memory_invalidate',{id,requestId:'fixture-retire',expectedStateRevision:3,reason:'Retired',evidenceText:'Atlas has been retired.'})).error);
+ assert.equal((await call('memory_read',{id})).data.status,'retired');
+ const read=await mcpClient(['memory:read'],undefined,true);
+ const denied=await read.call('tools/call',{name:'memory_create',arguments:input});
+ assert.ok(denied.error||denied.result?.isError);
+ await revokeMemoryGrant(r.f.env,'test-grant');
+ assert.equal((await call('memory_create',{...input,requestId:'fixture-revoked'})).data.code,'MEMORY_ACCESS_REVOKED');
+ read.f.sql.close();r.f.sql.close();
 });
