@@ -36,9 +36,13 @@ export async function oauthMemoryAccess(env:Env,auth:OAuthCaller,actorId:string,
  if(auth.userId!=='owner'||!hasMemoryScope(scopes,write))throw new MemoryError('INSUFFICIENT_SCOPE');
  const grantId=grantIdFromToken(auth.token);
  if(!grantId)throw new MemoryError('MEMORY_ACCESS_REVOKED');
- const epoch=await ownerEpoch(env),capabilities=JSON.stringify(scopes.filter(s=>s.startsWith('memory:')).sort()),ts=now();
- const row=await q(env,'SELECT actor_id,capabilities,last_seen_at,revoked_at FROM memory_grants WHERE scope_id=? AND grant_id=?',OWNER_SCOPE,grantId)
-  .first<{actor_id:string;capabilities:string;last_seen_at:string;revoked_at:string|null}>();
+ const capabilities=JSON.stringify(scopes.filter(s=>s.startsWith('memory:')).sort()),ts=now();
+ const scoped=await q(env,`SELECT s.epoch,g.grant_id,g.actor_id,g.capabilities,g.last_seen_at,g.revoked_at
+  FROM memory_scopes s LEFT JOIN memory_grants g ON g.scope_id=s.id AND g.grant_id=?
+  WHERE s.id=? AND s.status='active'`,grantId,OWNER_SCOPE)
+  .first<{epoch:number;grant_id:string|null;actor_id:string;capabilities:string;last_seen_at:string;revoked_at:string|null}>();
+ if(!scoped)throw new MemoryError('MEMORY_ACCESS_REVOKED');
+ const epoch=scoped.epoch,row=scoped.grant_id?scoped:null;
  if(row?.revoked_at)throw new MemoryError('MEMORY_ACCESS_REVOKED');
  if(!row){
   await q(env,`INSERT INTO memory_grants(scope_id,grant_id,actor_id,capabilities,created_at,last_seen_at) VALUES(?,?,?,?,?,?)

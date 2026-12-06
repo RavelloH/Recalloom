@@ -1,7 +1,7 @@
 import {z} from 'zod';
 import type {Env} from '../types.js';
 import {embed} from '../indexing.js';
-import {requireScope,q,sessionKey,type MemoryAccess} from './access.js';
+import {requireScope,scopeRead,assertScopeRow,q,sessionKey,type MemoryAccess} from './access.js';
 import {loadScenes,type SceneSummary} from './scenes.js';
 import {memoryQueryProjection} from './indexing.js';
 
@@ -80,9 +80,8 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
  const text=recallQuery(input.query,input.previousMessage);
  const mark=(k:string)=>{timings[k]=Date.now()-started;};
 
- const coreTask=q(env,SELECT_CURRENT+" AND e.core_policy='pinned' AND e.normative_force NOT IN ('must','must_not') ORDER BY e.updated_at DESC LIMIT 20",a.scopeId).all<EntryRow>().then(r=>{mark('core');return r.results;});
- const constraintTask=q(env,SELECT_CURRENT+" AND e.normative_force IN ('must_not','must','should') AND e.applies_scope='global' ORDER BY CASE e.normative_force WHEN 'must_not' THEN 0 WHEN 'must' THEN 1 ELSE 2 END,e.updated_at DESC",a.scopeId)
-  .all<EntryRow>().then(r=>{mark('constraints');return r.results;});
+ const coreQuery=q(env,SELECT_CURRENT+" AND e.core_policy='pinned' AND e.normative_force NOT IN ('must','must_not') ORDER BY e.updated_at DESC LIMIT 20",a.scopeId);
+ const constraintQuery=q(env,SELECT_CURRENT+" AND e.normative_force IN ('must_not','must','should') AND e.applies_scope='global' ORDER BY CASE e.normative_force WHEN 'must_not' THEN 0 WHEN 'must' THEN 1 ELSE 2 END,e.updated_at DESC",a.scopeId);
  const vectorTask=(async()=>{
   if(!env.MEMORY_VECTORIZE&&!options.knowledge)return undefined;
   const vector=(await embed(env,[memoryQueryProjection(text)]))[0]!;mark('embedding');
@@ -107,56 +106,78 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
   const refRows=refs.length?(await q(env,SELECT_CURRENT+' AND e.id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify(refs)).all<EntryRow>()).results:[];
   mark('scenes');return {scenes,choices,refRows};
  })();
- const [core,constraints,vectors,sceneData]=await Promise.all([coreTask,constraintTask,withDeadline(vectorTask,deadline),sceneTask]);
+ const [vectors,sceneData]=await Promise.all([withDeadline(vectorTask,deadline),sceneTask]);
  if(!env.MEMORY_VECTORIZE)degraded.push('memory_index_unbound');
  else if(!vectors?.memory)degraded.push('memory_vector_unavailable');
  if(options.knowledge&&!vectors?.knowledge)degraded.push('knowledge_vector_unavailable');
 
- // Memory hits: vector scores (best chunk per entry), else literal fallback.
- const scores=new Map<string,number>();
+ // Validate ANN IDs against the published manifest and independently retrieve
+ // recent not-yet-published matches. Literal scores are not ANN similarities.
+ const scores=new Map<string,number>(),literalIds=new Set<string>();
  const hits=(vectors?.memory?.matches??[]).flatMap(m=>{
   const entry=typeof m.metadata?.entry==='string'?m.metadata.entry:null;
   const gen=m.metadata?.gen;
   return entry&&m.metadata?.scope===a.scopeId&&typeof gen==='number'?[{id:m.id,entry,gen,score:m.score}]:[];
  });
- let memoryRows:EntryRow[]=[];
- if(hits.length){
-  const live=(await q(env,`SELECT x.*,h.value AS hit FROM (${SELECT_CURRENT}) x
-    JOIN memory_index_jobs j ON j.scope_id=? AND j.entry_id=x.id
-    JOIN json_each(?) h ON json_extract(h.value,'$.entry')=x.id
-    WHERE j.state='done' AND j.published_generation=json_extract(h.value,'$.gen')
-    AND EXISTS(SELECT 1 FROM json_each(j.vector_ids) v WHERE v.value=json_extract(h.value,'$.id'))`,
-    a.scopeId,a.scopeId,JSON.stringify(hits)).all<EntryRow&{hit:string}>()).results;
-  const rows=new Map<string,EntryRow>();
-  for(const row of live){const h=JSON.parse(row.hit) as typeof hits[number];scores.set(h.entry,Math.max(scores.get(h.entry)??0,h.score));rows.set(row.id,row);}
-  memoryRows=[...rows.values()];
-  if(live.length!==hits.length)degraded.push('stale_vector_filtered');
- }
- const vectorBacked=memoryRows.length>0;
- if(!memoryRows.length&&Date.now()<deadline){
-  const terms=literalTerms(input.query);
-  if(terms.length){
-   const hits=terms.map(()=>'(instr(lower(x.title),lower(?))>0 OR instr(lower(x.content),lower(?))>0)').join(' + ');
-   const rows=(await q(env,`SELECT * FROM (SELECT x.*,(${hits}) AS hits FROM (${SELECT_CURRENT}) x) WHERE hits>0 ORDER BY hits DESC,updated_at DESC LIMIT 20`,
-    ...terms.flatMap(t=>[t,t]),a.scopeId).all<EntryRow&{hits:number}>()).results;
-   memoryRows=rows;for(const r of rows)scores.set(r.id,Math.min(0.99,r.hits/terms.length));
-   degraded.push('memory_literal_fallback');
-  }
- }
- mark('memory');
-
- // Knowledge metadata only: titles and IDs, re-validated against live records.
- let knowledge:{id:string;name:string;folder:string|null;score:number}[]=[];
  const knowledgeHits=new Map<string,number>();
  for(const m of vectors?.knowledge?.matches??[]){
   const id=typeof m.metadata?.record_id==='string'?m.metadata.record_id:null;
   if(id&&m.score>=0.68)knowledgeHits.set(id,Math.max(knowledgeHits.get(id)??0,m.score));
  }
- if(knowledgeHits.size){
-  const rows=(await q(env,`SELECT r.id,r.name,f.name AS folder FROM records r LEFT JOIN folders f ON f.id=r.folder_id
-   WHERE r.status<>'archived' AND r.id IN (SELECT value FROM json_each(?))`,JSON.stringify([...knowledgeHits.keys()])).all<{id:string;name:string;folder:string|null}>()).results;
-  knowledge=rows.map(r=>({...r,score:knowledgeHits.get(r.id)!})).sort((x,y)=>y.score-x.score).slice(0,5);
+ // Limit the pending pool before text matching. Failed jobs remain eligible,
+ // but no normal full-library scan is added when a published hit exists.
+ const terms=literalTerms(text);
+ const literalQuery=(pending:boolean)=>{
+  const source=pending?`SELECT * FROM (${SELECT_CURRENT}) x WHERE NOT EXISTS(
+   SELECT 1 FROM memory_index_jobs j WHERE j.scope_id=? AND j.entry_id=x.id AND j.state='done' AND j.published_generation IS NOT NULL)
+   ORDER BY x.updated_at DESC LIMIT 100`:SELECT_CURRENT;
+  const hitExpr=terms.length?terms.map(()=>'(instr(lower(x.title),lower(?))>0 OR instr(lower(x.content),lower(?))>0)').join(' + '):'0';
+  // A distinctive named token or multiple title/body terms can qualify. The
+  // whole query length does not dilute a fresh fact's explicit name match.
+  const named=terms.filter(t=>/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{2,39}$/.test(t)&&/[a-zA-Z]/.test(t));
+  const nameExpr=named.length?named.map(()=>'(instr(lower(x.title),lower(?))>0 OR instr(lower(COALESCE(x.subject_id,\'\')),lower(?))>0)').join(' + '):'0';
+  return q(env,`SELECT * FROM (SELECT x.*,( ${hitExpr} ) AS hits,( ${nameExpr} ) AS named FROM (${source}) x)
+   WHERE hits>0 ${pending?'AND (named>0 OR hits>=2)':''} ORDER BY named DESC,hits DESC,updated_at DESC LIMIT 20`,
+   ...terms.flatMap(t=>[t,t]),...named.flatMap(t=>[t,t]),a.scopeId,...(pending?[a.scopeId]:[]));
+ };
+ const liveQuery=q(env,`SELECT x.*,h.value AS hit FROM (${SELECT_CURRENT}) x
+    JOIN memory_index_jobs j ON j.scope_id=? AND j.entry_id=x.id
+    JOIN json_each(?) h ON json_extract(h.value,'$.entry')=x.id
+    WHERE j.state='done' AND j.published_generation=json_extract(h.value,'$.gen')
+    AND EXISTS(SELECT 1 FROM json_each(j.vector_ids) v WHERE v.value=json_extract(h.value,'$.id'))`,
+    a.scopeId,a.scopeId,JSON.stringify(hits));
+ const knowledgeQuery=q(env,`SELECT r.id,r.name,f.name AS folder FROM records r LEFT JOIN folders f ON f.id=r.folder_id
+   WHERE r.status<>'archived' AND r.id IN (SELECT value FROM json_each(?))`,JSON.stringify([...knowledgeHits.keys()]));
+ // Use a single D1 batch for final hydration and the revocation fence, rather
+ // than separate cross-region round trips for Memory, Knowledge and scope.
+ const [liveResult,literalResult,knowledgeResult,coreResult,constraintResult,fence]=await env.DB.batch([
+  liveQuery,literalQuery(hits.length>0),knowledgeQuery,coreQuery,constraintQuery,scopeRead(env,a)
+ ]);
+ assertScopeRow(a,fence!.results[0] as {epoch:number;grant_ok:number|null}|undefined);
+ const core=coreResult!.results as EntryRow[],constraints=constraintResult!.results as EntryRow[];
+ const live=liveResult!.results as (EntryRow&{hit:string})[];
+ const rows=new Map<string,EntryRow>();
+ for(const row of live){const h=JSON.parse(row.hit) as typeof hits[number];scores.set(h.entry,Math.max(scores.get(h.entry)??0,h.score));rows.set(row.id,row);}
+ if(live.length!==hits.length)degraded.push('stale_vector_filtered');
+ const vectorBacked=rows.size>0;
+ // If ANN returned only stale IDs, preserve the old full literal fallback,
+ // with a fresh fence in the same transaction.
+ let literals=literalResult!.results as (EntryRow&{hits:number;named:number})[];
+ if(hits.length&&!vectorBacked&&terms.length&&Date.now()<deadline){
+  const [fallback,check]=await env.DB.batch([literalQuery(false),scopeRead(env,a)]);
+  assertScopeRow(a,check!.results[0] as {epoch:number;grant_ok:number|null}|undefined);
+  literals=fallback!.results as typeof literals;
  }
+ for(const row of literals){
+  if(rows.has(row.id))continue;
+  rows.set(row.id,row);literalIds.add(row.id);
+  if(!vectorBacked)scores.set(row.id,Math.min(0.99,row.hits/Math.max(1,terms.length)));
+ }
+ if(literalIds.size)degraded.push(vectorBacked?'memory_pending_literal':'memory_literal_fallback');
+ let memoryRows=[...rows.values()];
+ mark('memory');
+ let knowledge=(knowledgeResult!.results as {id:string;name:string;folder:string|null}[])
+  .map(r=>({...r,score:knowledgeHits.get(r.id)!})).sort((x,y)=>y.score-x.score).slice(0,5);
 
  // Budgeted assembly. Unused share flows to later sections.
  const budget=input.budgetTokens,items:RecallItem[]=[],seen=new Set<string>();
@@ -182,7 +203,7 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
  // a gate only limits injection noise and is never treated as an answer/no-answer signal.
 
  const top=Math.max(0,...memoryRows.map(r=>scores.get(r.id)??0));
- if(vectorBacked)memoryRows=memoryRows.filter(r=>{const s=scores.get(r.id)??0;return s>=gates.memoryFloor&&s>=top-gates.memorySpread;});
+ if(vectorBacked)memoryRows=memoryRows.filter(r=>{const s=scores.get(r.id)??0;return literalIds.has(r.id)||(s>=gates.memoryFloor&&s>=top-gates.memorySpread);});
  // must_not always applies. Other constraints are dropped only when clearly unrelated;
  // without vector evidence every applicable constraint is kept (fail safe).
  const applicable=constraints.filter(r=>r.normative_force==='must_not'||r.normative_force==='must'||!vectorBacked||(scores.get(r.id)??0)>=gates.constraintFloor);
@@ -192,12 +213,11 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
  // Constraints: hard rules first, then those relevant to this turn, then recency.
  fill([...applicable].sort((x,y)=>(FORCE_ORDER[x.normative_force]!-FORCE_ORDER[y.normative_force]!)||((scores.get(y.id)??0)-(scores.get(x.id)??0))),'constraint',SHARES.constraint);
  fill(core,'core',SHARES.core);
- fill(memoryRows.sort((x,y)=>(scores.get(y.id)??0)-(scores.get(x.id)??0)),'memory',SHARES.memory);
+ fill(memoryRows.sort((x,y)=>Number(literalIds.has(y.id))-Number(literalIds.has(x.id))||(scores.get(y.id)??0)-(scores.get(x.id)??0)),'memory',SHARES.memory);
  const knowledgeCost=knowledge.reduce((n,k)=>n+estimateTokens(k.name)+8,0);
  if(used+knowledgeCost>budget)knowledge=knowledge.slice(0,Math.max(0,Math.floor((budget-used)/30)));
  used+=knowledge.reduce((n,k)=>n+estimateTokens(k.name)+8,0);
  if(used>budget)degraded.push('required_constraints_over_budget');
- await requireScope(env,a);
  mark('total');
  const sceneChoices=sceneData.choices.map(s=>({id:s.id,name:s.name}));
  return {items,knowledge,scenes:sceneData.scenes,sceneChoices,degraded,budget:{limitTokens:budget,usedTokens:used},

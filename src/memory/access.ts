@@ -18,10 +18,13 @@ export const q=(env:Env,sql:string,...args:unknown[])=>env.DB.prepare(sql).bind(
 export const guard=(env:Env,condition:string,...args:unknown[])=>q(env,'INSERT INTO memory_write_guard(id) SELECT 0 WHERE NOT ('+condition+')',...args);
 const SCOPE_OK="EXISTS(SELECT 1 FROM memory_scopes WHERE id=? AND epoch=? AND status='active')";
 const GRANT_OK="EXISTS(SELECT 1 FROM memory_grants WHERE scope_id=? AND grant_id=? AND revoked_at IS NULL)";
-export async function requireScope(env:Env,a:MemoryAccess){
- const row=await q(env,`SELECT s.epoch,(SELECT revoked_at IS NULL FROM memory_grants g WHERE g.scope_id=s.id AND g.grant_id=?) AS grant_ok
-  FROM memory_scopes s WHERE s.id=? AND s.status='active'`,a.grantId??null,a.scopeId).first<{epoch:number;grant_ok:number|null}>();
+export const scopeRead=(env:Env,a:MemoryAccess)=>q(env,`SELECT s.epoch,(SELECT revoked_at IS NULL FROM memory_grants g WHERE g.scope_id=s.id AND g.grant_id=?) AS grant_ok
+  FROM memory_scopes s WHERE s.id=? AND s.status='active'`,a.grantId??null,a.scopeId);
+export function assertScopeRow(a:MemoryAccess,row:{epoch:number;grant_ok:number|null}|null|undefined){
  if(row?.epoch!==a.scopeEpoch||(a.grantId&&row.grant_ok!==1))throw new MemoryError('MEMORY_ACCESS_REVOKED');
+}
+export async function requireScope(env:Env,a:MemoryAccess){
+ assertScopeRow(a,await scopeRead(env,a).first<{epoch:number;grant_ok:number|null}>());
 }
 /** Transactional re-check of scope epoch and, for OAuth clients, the grant. */
 export const scopeGuard=(env:Env,a:MemoryAccess)=>a.grantId

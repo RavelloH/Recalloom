@@ -282,3 +282,34 @@ test('migration 0036 preserves published manifest for retirement and schedules o
  assert.equal(await memoryIndexDueDelay(f.env),null);
  f.sql.close();
 });
+
+test('fresh named facts merge with unrelated published ANN hits without sharing similarity gates',async()=>{
+ const f=setup(),old=await create(f,'old','Unrelated','Other project operating system Debian');
+ await processMemoryIndexJobs(f.env);
+ const ram=await create(f,'fresh-ram','Quartz-1206 内存','Quartz-1206 使用 24GB 内存',{subjectId:'quartz-1206',attributeKey:'ram',cardinality:'single'});
+ const os=await create(f,'fresh-os','Quartz-1206 操作系统','Quartz-1206 运行 Alpine Linux',{subjectId:'quartz-1206',attributeKey:'os',cardinality:'single'});
+ const withdrawn=await create(f,'withdrawn','Quartz-1206 旧记录','Quartz-1206 使用 64GB');
+ await withdrawMemoryEntry(f.env,f.owner,withdrawn,{expectedStateRevision:1,reason:'wrong'});
+ const expired=await create(f,'expired','Quartz-1206 历史','Quartz-1206 使用 128GB',{time:{start:{kind:'known',at:'2000-01-01T00:00:00.000Z'},end:{kind:'known',at:'2001-01-01T00:00:00.000Z'},precision:'day'}});
+ await f.source('foreign','Quartz-1206 使用 256GB','user-stated',f.other);
+ await commitMemoryMutation(f.env,f.other,{mutationId:'foreign',operations:[{op:'create',type:'fact',title:'Quartz-1206 内存',content:'Quartz-1206 使用 256GB',cardinality:'none',sourceIds:['foreign']}]});
+ f.vec.index.query=async()=>({matches:[{id:`m:${old}:1:0`,score:.93,metadata:{scope:'owner',entry:old,gen:1}}],count:1});
+ const before=f.embeddings(),r=await realContextSearch(f.env,f.owner,{query:'请查询 Quartz-1206 项目的内存大小、操作系统和生产许可是什么？'},{knowledge:false});
+ assert.equal(f.embeddings()-before,1);
+ assert.ok(r.degraded.includes('memory_pending_literal'));
+ assert.ok(r.items.some(x=>x.id===ram&&x.score===undefined));assert.ok(r.items.some(x=>x.id===os&&x.score===undefined));
+ assert.ok(!r.items.some(x=>x.id===withdrawn||x.id===expired||x.content.includes('256GB')));
+ assert.ok(r.items.findIndex(x=>x.id===ram)<r.items.findIndex(x=>x.id===old));
+ f.sql.close();
+});
+test('revocation during vector query is checked in final hydration batch',async()=>{
+ const f=setup();await create(f,'fact','Quartz','Quartz has 24GB');
+ const grant={...f.owner,grantId:'recall-grant'};
+ f.sql.prepare("INSERT INTO memory_grants(scope_id,grant_id,actor_id,capabilities,created_at,last_seen_at) VALUES('owner',?,'test','[]','t','t')").run(grant.grantId);
+ f.vec.index.query=async()=>{
+  f.sql.prepare("UPDATE memory_grants SET revoked_at='now' WHERE scope_id='owner' AND grant_id=?").run(grant.grantId);
+  return {matches:[],count:0};
+ };
+ await assert.rejects(realContextSearch(f.env,grant,{query:'Quartz'},{knowledge:false}),e=>e instanceof Error&&e.message==='MEMORY_ACCESS_REVOKED');
+ f.sql.close();
+});
