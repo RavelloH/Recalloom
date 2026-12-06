@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from recalloom import RecalloomMemoryProvider  # noqa: E402
-from recalloom.client import RecalloomError, TokenStore  # noqa: E402
+from recalloom.client import RecalloomClient, RecalloomError, TokenStore  # noqa: E402
 from recalloom.worker import defer_all  # noqa: E402
 
 
@@ -108,6 +108,43 @@ class ProviderTests(unittest.TestCase):
         third = [b for _, p, b in self.server.calls if p == 'context/search'][2]
         self.assertEqual(third['exclude'], [])
 
+    def test_late_prefetch_cannot_inject_or_block_next_turn(self):
+        import threading
+        from unittest.mock import patch
+        worker = self.init()
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+        original = self.server.call
+
+        def slow(*args, **kwargs):
+            entered.set()
+            try:
+                release.wait(2)
+                return original(*args, **kwargs)
+            finally:
+                finished.set()
+
+        self.server.call = slow
+        try:
+            with patch('recalloom.PREFETCH_DEADLINE_S', 0.1):
+                self.provider.on_turn_start(1, 'Atlas')
+                started = time.monotonic()
+                self.assertEqual(self.provider.prefetch('Atlas'), '')
+                self.assertLess(time.monotonic() - started, 0.5)
+                self.assertTrue(entered.is_set())
+                self.provider.on_turn_start(2, 'Orion')
+                self.assertEqual(self.provider.prefetch('Orion'), '')
+                release.set()
+                self.assertTrue(finished.wait(1))
+                self.assertTrue(self.provider._prefetch_inflight.acquire(timeout=1))
+                self.provider._prefetch_inflight.release()
+                self.assertIsNone(self.provider.recall_status())
+                self.assertEqual(self.provider._outbox.injected('session-1'), [])
+        finally:
+            release.set()
+        self.server.call = original
+        self.provider.on_turn_start(3, 'Atlas')
+        self.assertIn('<recalloom-memory>', self.provider.prefetch('Atlas'))
+
     def test_recall_failure_injects_nothing_and_never_raises(self):
         self.init()
         self.server.fail['context/search'] = [RecalloomError(0, 'NETWORK')]
@@ -197,6 +234,45 @@ class ProviderTests(unittest.TestCase):
 
 
 class TokenTests(unittest.TestCase):
+    def test_connection_and_refresh_locks_obey_remaining_deadline(self):
+        with tempfile.TemporaryDirectory() as home:
+            tokens = TokenStore(Path(home) / 'token.json', 'seed', 'client')
+            tokens._access, tokens._expires = 'access', time.time() + 600
+            client = RecalloomClient('https://recalloom.test', tokens)
+            for lock in (tokens._lock, client._conn_lock):
+                lock.acquire()
+                try:
+                    started = time.monotonic()
+                    with self.assertRaises(RecalloomError) as error:
+                        client.call('POST', 'context/search', {}, timeout=0.05)
+                    self.assertEqual(error.exception.code, 'DEADLINE_EXCEEDED')
+                    self.assertLess(time.monotonic() - started, 0.5)
+                finally:
+                    lock.release()
+
+    def test_token_refresh_and_retry_share_one_deadline(self):
+        class SlowTokens:
+            def __init__(self):
+                self.timeouts = []
+
+            def access_token(self, base_url, timeout, force=False):
+                self.timeouts.append(timeout)
+                time.sleep(0.04)
+                return 'access'
+
+        tokens = SlowTokens()
+        client = RecalloomClient('https://recalloom.test', tokens)
+        deadlines = []
+
+        def send(method, path, data, headers, deadline):
+            deadlines.append(deadline)
+            return (401, b'{}') if len(deadlines) == 1 else (200, b'{}')
+
+        client._send = send
+        self.assertEqual(client.call('GET', 'memory/status', timeout=0.5), {})
+        self.assertEqual(deadlines[0], deadlines[1])
+        self.assertLess(tokens.timeouts[1], tokens.timeouts[0] - 0.02)
+
     def test_rotated_refresh_token_is_persisted_per_profile(self):
         import http.server
         import threading

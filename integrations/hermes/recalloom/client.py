@@ -34,6 +34,13 @@ class RecalloomError(Exception):
         return self.status in (0, 408, 429, 500, 502, 503, 504)
 
 
+def remaining(deadline: float) -> float:
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise RecalloomError(408, 'DEADLINE_EXCEEDED')
+    return seconds
+
+
 class TokenStore:
     """Refresh token persisted per profile; the environment value is only the seed."""
 
@@ -62,7 +69,10 @@ class TokenStore:
         os.replace(tmp, self.path)
 
     def access_token(self, base_url: str, timeout: float, force: bool = False) -> str:
-        with self._lock:
+        deadline = time.monotonic() + timeout
+        if not self._lock.acquire(timeout=remaining(deadline)):
+            raise RecalloomError(408, 'DEADLINE_EXCEEDED')
+        try:
             if self._access and not force and time.time() < self._expires - 60:
                 return self._access
             if not self._refresh:
@@ -72,7 +82,7 @@ class TokenStore:
             request = urllib.request.Request(base_url.rstrip('/') + '/oauth/token', data=body, method='POST',
                                              headers={'content-type': 'application/x-www-form-urlencoded', 'user-agent': USER_AGENT})
             try:
-                with urllib.request.urlopen(request, timeout=timeout) as response:
+                with urllib.request.urlopen(request, timeout=remaining(deadline)) as response:
                     data = json.loads(response.read().decode())
             except urllib.error.HTTPError as error:
                 raise RecalloomError(error.code, 'TOKEN_REFRESH_FAILED') from None
@@ -86,7 +96,8 @@ class TokenStore:
             elif not self.path.exists():
                 self._save()
             return self._access
-
+        finally:
+            self._lock.release()
 
 
 class RecalloomClient:
@@ -102,9 +113,12 @@ class RecalloomClient:
         self._conn: Optional[http.client.HTTPConnection] = None
         self._conn_lock = threading.Lock()
 
-    def _send(self, method: str, path: str, data: Optional[bytes], headers: dict, timeout: float) -> tuple[int, bytes]:
-        with self._conn_lock:
+    def _send(self, method: str, path: str, data: Optional[bytes], headers: dict, deadline: float) -> tuple[int, bytes]:
+        if not self._conn_lock.acquire(timeout=remaining(deadline)):
+            raise RecalloomError(408, 'DEADLINE_EXCEEDED')
+        try:
             for fresh in (False, True):
+                timeout = remaining(deadline)
                 if fresh or self._conn is None:
                     if self._conn is not None:
                         self._conn.close()
@@ -115,8 +129,14 @@ class RecalloomClient:
                     self._conn.sock.settimeout(timeout)
                 try:
                     self._conn.request(method, path, body=data, headers=headers)
+                    if self._conn.sock is not None:
+                        self._conn.sock.settimeout(remaining(deadline))
                     response = self._conn.getresponse()
-                    return response.status, response.read()
+                    if self._conn.sock is not None:
+                        self._conn.sock.settimeout(remaining(deadline))
+                    payload = response.read()
+                    remaining(deadline)
+                    return response.status, payload
                 except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError, http.client.CannotSendRequest):
                     if fresh:  # a stale pooled connection is retried once on a new one
                         raise
@@ -125,6 +145,8 @@ class RecalloomClient:
                     self._conn.close()
                     self._conn = None
                     raise
+        finally:
+            self._conn_lock.release()
         raise ConnectionError('unreachable')
 
     def close(self) -> None:
@@ -135,13 +157,14 @@ class RecalloomClient:
 
     def call(self, method: str, path: str, body: Any = None, timeout: float = 10.0) -> Any:
         """One request with a single transparent token refresh on 401."""
+        deadline = time.monotonic() + timeout
         for attempt in (0, 1):
-            token = self.tokens.access_token(self.base_url, timeout, force=attempt == 1)
+            token = self.tokens.access_token(self.base_url, remaining(deadline), force=attempt == 1)
             data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
             headers = {'authorization': 'Bearer ' + token, 'content-type': 'application/json',
                        'accept': 'application/json', 'user-agent': USER_AGENT}
             try:
-                status, payload = self._send(method, PROVIDER_PATH + path, data, headers, timeout)
+                status, payload = self._send(method, PROVIDER_PATH + path, data, headers, deadline)
             except (OSError, http.client.HTTPException, TimeoutError):
                 raise RecalloomError(0, 'NETWORK') from None
             if status < 400:

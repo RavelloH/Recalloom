@@ -92,6 +92,7 @@ class RecalloomMemoryProvider(MemoryProvider):
         self._turn: dict[str, Any] = {}
         self._last_recall: Optional[RecallStatus] = None
         self._lock = threading.Lock()
+        self._prefetch_inflight = threading.Lock()
 
     @property
     def name(self) -> str:
@@ -146,19 +147,40 @@ class RecalloomMemoryProvider(MemoryProvider):
             return ''
         session = session_id or self._session
         started = time.monotonic()
-        try:
-            body = {'query': query[:4000], 'sessionId': session, 'exclude': self._outbox.injected(session),
-                    'deadlineMs': int(PREFETCH_DEADLINE_S * 1000)}
-            if self._turn.get('previous'):
-                body['previousMessage'] = self._turn['previous'][:4000]
-            result = self._client.call('POST', 'context/search', body, timeout=PREFETCH_DEADLINE_S + 0.3)
-        except RecalloomError as error:
-            self._outbox.bump('recall_failures')
-            logger.debug('Recall skipped: %s', error.code)
+        turn = self._turn
+        client = self._client
+        # A timed-out DNS/socket call cannot be interrupted portably. Keep at most
+        # one in-flight recall and never let its late result mutate session state.
+        if not self._prefetch_inflight.acquire(blocking=False):
             return ''
-        finally:
-            self._outbox.bump('recall_ms', (time.monotonic() - started) * 1000)
-            self._outbox.bump('recalls')
+        outcome: dict[str, Any] = {}
+        body = {'query': query[:4000], 'sessionId': session, 'exclude': self._outbox.injected(session),
+                'deadlineMs': max(200, int((PREFETCH_DEADLINE_S - 0.3) * 1000))}
+        if turn.get('previous'):
+            body['previousMessage'] = turn['previous'][:4000]
+
+        def fetch():
+            try:
+                timeout = max(0.001, PREFETCH_DEADLINE_S - (time.monotonic() - started))
+                outcome['result'] = client.call('POST', 'context/search', body, timeout=timeout)
+            except Exception as error:
+                outcome['error'] = error
+            finally:
+                self._prefetch_inflight.release()
+
+        try:
+            thread = spawn_context_thread(fetch, name='recalloom-prefetch', daemon=True)
+            thread.start()
+        except Exception:
+            self._prefetch_inflight.release()
+            return ''
+        thread.join(max(0, PREFETCH_DEADLINE_S - (time.monotonic() - started)))
+        self._outbox.bump('recall_ms', (time.monotonic() - started) * 1000)
+        self._outbox.bump('recalls')
+        if thread.is_alive() or time.monotonic() - started >= PREFETCH_DEADLINE_S or 'error' in outcome or self._turn is not turn or self._session != session:
+            self._outbox.bump('recall_failures')
+            return ''
+        result = outcome.get('result') or {}
         items = result.get('items') or []
         rendered = result.get('rendered') or ''
         if rendered:

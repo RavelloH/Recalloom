@@ -27,6 +27,7 @@ const vz=(op:string,body:unknown,ndjson=false)=>api(`/accounts/${account}/vector
 const MEMORY_VECTORIZE={
  upsert:async(vectors:{id:string;values:number[];metadata?:unknown}[])=>vz('upsert',vectors.map(v=>JSON.stringify(v)).join('\n'),true),
  query:async(vector:number[],o:{topK:number;filter?:unknown;returnMetadata?:string})=>vz('query',{vector,topK:o.topK,filter:o.filter,returnMetadata:o.returnMetadata??'all'}),
+ getByIds:async(ids:string[])=>vz('get_by_ids',{ids}),
  deleteByIds:async(ids:string[])=>vz('delete_by_ids',{ids})
 };
 let embedCalls=0;const embedMs:number[]=[];
@@ -44,6 +45,17 @@ async function remember(title:string,content:string,extra:Record<string,unknown>
  return (await commitMemoryMutation(f.env,f.owner,{mutationId:'m-'+s,operations:[{op:'create',type:'fact',title,content,cardinality:'none',sourceIds:[s],...extra}]})).items[0]!.id;
 }
 const created:string[]=[];
+async function drain(){
+ const deadline=Date.now()+180_000;
+ while(Date.now()<deadline){
+  await processMemoryIndexJobs(f.env,8,Date.now()+60_000);
+  const left=f.count('memory_index_jobs',"state<>'done'");
+  if(!left)return;
+  assert.equal(f.count('memory_index_jobs',"state='failed'"),0);
+  await new Promise(r=>setTimeout(r,3000));
+ }
+ throw Error('Memory index did not publish within test deadline');
+}
 try{
  const ram=await remember('Atlas 内存','Atlas 主机内存为 8GB',{subjectId:'atlas',attributeKey:'ram',cardinality:'single'});
  const os=await remember('Atlas 系统','Atlas 主机运行 Debian 12',{subjectId:'atlas',attributeKey:'os',cardinality:'single'});
@@ -56,7 +68,7 @@ try{
  created.push(ram,os,temp);
 
  let t=performance.now();
- while((await processMemoryIndexJobs(f.env,8,Date.now()+60_000)).processed);
+ await drain();
  console.log(`index: 8 entries published in ${(performance.now()-t).toFixed(0)} ms, embedding calls ${embedCalls}, per call p50 ${embedMs.sort((a,b)=>a-b)[Math.floor(embedMs.length/2)]!.toFixed(0)} ms`);
  const ids=f.sql.prepare('SELECT vector_ids FROM memory_index_jobs').all().flatMap(r=>JSON.parse(String(r.vector_ids)));
  t=performance.now();let visible=0,polls=0;
@@ -95,18 +107,18 @@ try{
  // Supersede -> new generation published, old vector collected.
  await f.source('up-'+runId,'Atlas 升级到 16GB');
  await commitMemoryMutation(f.env,f.owner,{mutationId:'sup-'+runId,operations:[{op:'supersede',targetId:ram,expectedStateRevision:1,sourceIds:['up-'+runId],content:'Atlas 主机内存为 16GB',reason:'upgrade'}]});
- while((await processMemoryIndexJobs(f.env)).processed);
+ await drain();
  await forgetMemoryEntry(f.env,f.owner,temp,{expectedStateRevision:1,confirm:'FORGET',dryRun:false});
  const garbage=f.sql.prepare('SELECT vector_id FROM memory_vector_garbage').all().map(r=>String(r.vector_id));
  console.log('garbage queued:',garbage.join(', '));
- assert.deepEqual(await collectMemoryVectorGarbage(f.env),{deleted:2});
+ await collectMemoryVectorGarbage(f.env);
  t=performance.now();let remaining=garbage.length;
- while(performance.now()-t<120_000){remaining=(await vz('get_by_ids',{ids:garbage})).length;if(!remaining)break;await new Promise(r=>setTimeout(r,3000));}
+ while(performance.now()-t<120_000){await collectMemoryVectorGarbage(f.env);remaining=(await vz('get_by_ids',{ids:garbage})).length;if(!remaining&&!f.count('memory_vector_garbage'))break;await new Promise(r=>setTimeout(r,3000));}
  console.log(`deletion visible after ${(performance.now()-t).toFixed(0)} ms (remaining ${remaining})`);
- assert.equal(remaining,0);
+ assert.equal(remaining,0);assert.equal(f.count('memory_vector_garbage'),0);
  console.log(`total embedding calls: ${embedCalls}`);
 }finally{
- const all=f.sql.prepare('SELECT vector_ids FROM memory_index_jobs').all().flatMap(r=>JSON.parse(String(r.vector_ids)) as string[]);
+ const all=[...new Set([...f.sql.prepare('SELECT vector_ids FROM memory_index_jobs UNION ALL SELECT vector_ids FROM memory_index_checkpoints').all().flatMap(r=>JSON.parse(String(r.vector_ids)) as string[]),...f.sql.prepare('SELECT vector_id FROM memory_vector_garbage').all().map(r=>String(r.vector_id))])];
  if(all.length)await vz('delete_by_ids',{ids:all}).catch(e=>console.error('cleanup failed',e));
  console.log('cleanup: deleted',all.length,'test vectors');
  f.sql.close();

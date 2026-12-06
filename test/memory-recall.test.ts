@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {commitMemoryMutation,type MemoryAccess} from '../src/memory/store.js';
 import {withdrawMemoryEntry,forgetMemoryEntry} from '../src/memory/manage.js';
-import {processMemoryIndexJobs,collectMemoryVectorGarbage,memoryProjection} from '../src/memory/indexing.js';
+import {processMemoryIndexJobs,collectMemoryVectorGarbage,memoryProjection,memoryIndexDueDelay} from '../src/memory/indexing.js';
 import {contextSearch as realContextSearch,recallQuery,estimateTokens} from '../src/memory/recall.js';
 // The bigram fake embedder has a different score scale than EmbeddingGemma: open the gates.
 const OPEN={memoryFloor:0,memorySpread:1,constraintFloor:0};
@@ -20,6 +20,7 @@ function fakeVectorize(){
  const store=new Map<string,{values:number[];metadata:Record<string,unknown>}>();let fail=false;
  return {store,setFail:(x:boolean)=>{fail=x;},index:{
   async upsert(vectors:{id:string;values:number[];metadata?:Record<string,unknown>}[]){if(fail)throw Error('vectorize down');for(const v of vectors)store.set(v.id,{values:v.values,metadata:v.metadata??{}});return {mutationId:'m'};},
+  async getByIds(ids:string[]){assert.ok(ids.length<=20);return ids.flatMap(id=>store.has(id)?[{id,...store.get(id)!}]:[]);},
   async deleteByIds(ids:string[]){for(const id of ids)store.delete(id);return {mutationId:'d'};},
   async query(vector:number[],opts:{topK:number;filter?:Record<string,unknown>}){
    const matches=[...store].filter(([,v])=>!opts.filter||Object.entries(opts.filter).every(([k,x])=>v.metadata[k]===x))
@@ -81,7 +82,10 @@ test('a commit during embedding cannot publish stale vectors; they go to garbage
  f.vec.index.upsert=original;
  assert.equal(f.sql.prepare('SELECT state FROM memory_index_jobs').get()!.state,'pending');
  assert.equal(f.count('memory_vector_garbage',`vector_id='m:${id}:1:0'`),1);
- await processMemoryIndexJobs(f.env);await collectMemoryVectorGarbage(f.env);
+ await processMemoryIndexJobs(f.env);
+ // Abandoned uploads retain a grace interval before collection.
+ f.sql.prepare("UPDATE memory_vector_garbage SET next_retry_at='2000-01-01'").run();
+ await collectMemoryVectorGarbage(f.env);
  assert.deepEqual([...f.vec.store.keys()],[`m:${id}:2:0`]);
  f.sql.close();
 });
@@ -169,6 +173,7 @@ test('relevance gates: floor and spread limit noise, must_not always kept, no ve
  const should=await create(f,'s','S','should rule',{type:'constraint',normativeForce:'should'});
  const ban=await create(f,'n','N','forbidden rule',{type:'constraint',normativeForce:'must_not'});
  await f.vec.index.upsert([[a,0.86],[b,0.80],[c,0.66],[should,0.40],[ban,0.10]].map(([id,s])=>({id:`m:${id}:1:0`,values:mix(s as number),metadata:{scope:'owner',entry:id,gen:1}})));
+ for(const id of [a,b,c,should,ban])f.sql.prepare("UPDATE memory_index_jobs SET state='done',published_generation=1,vector_ids=? WHERE entry_id=?").run(JSON.stringify([`m:${id}:1:0`]),id);
  (f.env as any).AI={run:async()=>({data:[{embedding:unit(0)}]})};
  const gated=await realContextSearch(f.env,f.owner,{query:'anything'},{knowledge:false});
  assert.deepEqual(gated.items.filter(i=>i.section==='memory').map(i=>i.id),[a,b],'0.66 is below the floor; 0.80 is within spread of 0.86');
@@ -176,5 +181,104 @@ test('relevance gates: floor and spread limit noise, must_not always kept, no ve
  delete (f.env as any).MEMORY_VECTORIZE;
  const failSafe=await realContextSearch(f.env,f.owner,{query:'zzz'},{knowledge:false});
  assert.deepEqual(new Set(failSafe.items.filter(i=>i.section==='constraint').map(i=>i.id)),new Set([ban,should]),'without vectors every applicable constraint is kept');
+ f.sql.close();
+});
+
+test('independent A1: stale generation and forged manifest IDs cannot rank new content',async()=>{
+ const f=setup();
+ const id=await create(f,'stale','Atlas','Old RAM 8GB');
+ await processMemoryIndexJobs(f.env);
+ await f.source('new','New operating system Debian');
+ await commitMemoryMutation(f.env,f.owner,{mutationId:'new',operations:[{op:'refine',targetId:id,expectedStateRevision:1,content:'New operating system Debian',reason:'new content',sourceIds:['new']}]});
+ f.vec.index.query=async()=>({matches:[{id:`m:${id}:1:0`,score:.95,metadata:{scope:'owner',entry:id,gen:1}}],count:1});
+ const stale=await realContextSearch(f.env,f.owner,{query:'8GB'},{knowledge:false});
+ assert.equal(stale.items.some(i=>i.id===id),false);assert.ok(stale.degraded.includes('stale_vector_filtered'));
+ await processMemoryIndexJobs(f.env);
+ f.vec.index.query=async()=>({matches:[{id:'forged',score:.99,metadata:{scope:'owner',entry:id,gen:2}}],count:1});
+ assert.equal((await realContextSearch(f.env,f.owner,{query:'8GB'},{knowledge:false})).items.some(i=>i.id===id),false);
+ f.sql.close();
+});
+test('independent A2/A3: accepted uploads wait for visibility and resume without embedding or uploading again; GC waits for deletion',async()=>{
+ const f=setup(),id=await create(f,'delay','Atlas','Synthetic 8GB');
+ const get=f.vec.index.getByIds,upsert=f.vec.index.upsert,del=f.vec.index.deleteByIds;
+ let uploads=0;
+ f.vec.index.upsert=async v=>{uploads++;return upsert(v);};
+ f.vec.index.getByIds=async()=>[];
+ assert.equal((await processMemoryIndexJobs(f.env)).published,0);
+ assert.equal(f.sql.prepare('SELECT state FROM memory_index_jobs').get()!.state,'retry');
+ assert.equal(f.sql.prepare('SELECT uploaded,verified FROM memory_index_checkpoints').get()!.uploaded,1);
+ const calls=f.embeddings();
+ f.sql.prepare("UPDATE memory_index_jobs SET next_retry_at='2000-01-01'").run();
+ f.vec.index.getByIds=get;
+ assert.equal((await processMemoryIndexJobs(f.env)).published,1);
+ assert.equal(f.embeddings(),calls);assert.equal(uploads,1);assert.equal(f.count('memory_index_checkpoints'),0);
+ await forgetMemoryEntry(f.env,f.owner,id,{expectedStateRevision:1,confirm:'FORGET',dryRun:false});
+ f.vec.index.deleteByIds=async()=>({mutationId:'accepted'});
+ assert.deepEqual(await collectMemoryVectorGarbage(f.env),{deleted:0});assert.equal(f.count('memory_vector_garbage'),1);
+ f.sql.prepare("UPDATE memory_vector_garbage SET next_retry_at='2000-01-01'").run();
+ f.vec.index.deleteByIds=del;
+ assert.deepEqual(await collectMemoryVectorGarbage(f.env),{deleted:1});assert.equal(f.count('memory_vector_garbage'),0);
+ f.sql.close();
+});
+test('independent A4/A5: current mandatory rules bypass ANN, budget and exclusion; expired and future rules do not',async()=>{
+ const f=setup();
+ const expired=await create(f,'expired','Old rule','Do not deploy in November',{type:'constraint',normativeForce:'must_not',time:{start:{kind:'known',at:'2000-11-01T00:00:00.000Z'},end:{kind:'known',at:'2000-12-01T00:00:00.000Z'},precision:'day'}});
+ const future=await create(f,'future','Future rule','Future restriction',{type:'constraint',normativeForce:'must_not',time:{start:{kind:'known',at:'2099-01-01T00:00:00.000Z'},end:{kind:'unbounded'},precision:'day'}});
+ const must=await create(f,'must','Approval','Every production release requires approval',{type:'constraint',normativeForce:'must'});
+ const ordinary=await create(f,'ordinary','Debian','The project uses Debian');
+ await processMemoryIndexJobs(f.env);
+ f.vec.index.query=async()=>({matches:[{id:`m:${ordinary}:1:0`,score:.81,metadata:{scope:'owner',entry:ordinary,gen:1}}],count:1});
+ const r=await realContextSearch(f.env,f.owner,{query:'release now',budgetTokens:300,exclude:[must+'@1']},{knowledge:false});
+ assert.ok(r.items.some(i=>i.id===must&&i.section==='constraint'));assert.ok(!r.items.some(i=>i.id===expired||i.id===future));
+ f.sql.close();
+});
+test('independent A6: a slow D1 path cannot overrun the overall deadline or return late context',async()=>{
+ const f=setup(),db:any=f.env.DB,prepare=db.prepare;
+ db.prepare=(sql:string)=>{const p=prepare(sql);if(sql.includes("e.core_policy='pinned'")){const all=p.all;p.all=async()=>{await new Promise(r=>setTimeout(r,700));return all.call(p);};}return p;};
+ const start=Date.now(),r=await realContextSearch(f.env,f.owner,{query:'hello',deadlineMs:200},{knowledge:false});
+ assert.ok(Date.now()-start<500);assert.deepEqual(r.degraded,['deadline_exceeded']);assert.equal(r.rendered,'');
+ // Allow the simulated non-cancellable read to settle before closing SQLite.
+ await new Promise(r=>setTimeout(r,600));f.sql.close();
+});
+
+test('interrupted upload keeps embeddings and pre-registered garbage; retry does not re-embed',async()=>{
+ const f=setup(),id=await create(f,'interrupted','Atlas','Synthetic test content');
+ const original=f.vec.index.upsert;
+ let calls=0;
+ f.vec.index.upsert=async rows=>{
+  calls++;await original(rows);
+  throw Error('simulated lost upload acknowledgement');
+ };
+ assert.equal((await processMemoryIndexJobs(f.env)).published,0);
+ assert.equal(f.count('memory_vector_garbage'),1);
+ const checkpoint=f.sql.prepare('SELECT embeddings,uploaded FROM memory_index_checkpoints').get()!;
+ assert.equal(checkpoint.uploaded,0);
+ assert.equal(JSON.parse(String(checkpoint.embeddings)).length,1);
+ const embeddings=f.embeddings();
+ f.vec.index.upsert=async rows=>{calls++;return original(rows);};
+ f.sql.prepare("UPDATE memory_index_jobs SET next_retry_at='2000-01-01'").run();
+ assert.equal((await processMemoryIndexJobs(f.env)).published,1);
+ assert.equal(calls,2);assert.equal(f.embeddings(),embeddings);
+ assert.equal(f.count('memory_vector_garbage'),0);
+ assert.equal(f.count('memory_index_checkpoints'),0);
+ f.sql.close();
+});
+
+test('migration 0036 preserves published manifest for retirement and schedules one verified replacement',async()=>{
+ const f=setup(),id=await create(f,'migration','Synthetic','Migration data');
+ await processMemoryIndexJobs(f.env);
+ const {readFileSync}=await import('node:fs');
+ // Recreate the exact pre-0036 schema while retaining a synthetic published job.
+ f.sql.exec('DROP TABLE memory_index_checkpoints');
+ f.sql.exec(readFileSync('migrations/0036_memory_index_checkpoints.sql','utf8'));
+ const j=f.sql.prepare('SELECT generation,published_generation,published_hash,state,vector_ids FROM memory_index_jobs WHERE entry_id=?').get(id)!;
+ assert.equal(j.generation,2);assert.equal(j.published_generation,1);assert.equal(j.published_hash,null);assert.equal(j.state,'pending');
+ assert.deepEqual(JSON.parse(String(j.vector_ids)),[`m:${id}:1:0`]);
+ await processMemoryIndexJobs(f.env);
+ assert.equal(f.count('memory_index_checkpoints'),0);assert.equal(f.count('memory_vector_garbage'),1);
+ assert.equal(await memoryIndexDueDelay(f.env),0);
+ await collectMemoryVectorGarbage(f.env);
+ assert.deepEqual([...f.vec.store.keys()],[`m:${id}:2:0`]);
+ assert.equal(await memoryIndexDueDelay(f.env),null);
  f.sql.close();
 });

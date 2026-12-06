@@ -100,7 +100,7 @@ test('agents reading history do not see web session actors or withdraw reasons',
 });
 
 /* Staging findings (real Hermes + terra). */
-test('a relevant prohibition is repeated even when already injected; unrelated ones stay deduplicated',async()=>{
+test('global hard prohibitions are repeated even when already injected and ANN scores differ',async()=>{
  const f=memoryFixture();
  const {commitMemoryMutation}=await import('../src/memory/store.js');
  const {contextSearch}=await import('../src/memory/recall.js');
@@ -112,7 +112,7 @@ test('a relevant prohibition is repeated even when already injected; unrelated o
  const store=new Map([[`m:${ban}:1:0`,{v:unit(0),m:{scope:'owner',entry:ban,gen:1}}],[`m:${other}:1:0`,{v:unit(1),m:{scope:'owner',entry:other,gen:1}}]]);
  env.MEMORY_VECTORIZE={query:async()=>({matches:[...store].map(([id,x])=>({id,score:x.v[0],metadata:x.m}))})};
  const r=await contextSearch(f.env,f.owner,{query:'帮我把 Lumen 部署到生产',exclude:[ban+'@1',other+'@1']},{knowledge:false});
- assert.deepEqual(r.items.map(i=>i.id),[ban],'relevant ban repeated, unrelated ban not repeated');
+ assert.deepEqual(new Set(r.items.map(i=>i.id)),new Set([ban,other]),'global hard constraints cannot depend on prior injection or ANN');
  f.sql.close();
 });
 test('project choices appear only for content-free continuation messages',async()=>{

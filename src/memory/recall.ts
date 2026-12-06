@@ -31,7 +31,7 @@ const SELECT_CURRENT=`SELECT e.id,e.type,e.title,e.subject_id,e.normative_force,
  r.content,a.time_json FROM memory_entries e
  JOIN memory_revisions r ON r.scope_id=e.scope_id AND r.entry_id=e.id AND r.semantic_revision=e.semantic_revision
  JOIN memory_assertions a ON a.scope_id=e.scope_id AND a.entry_id=e.id AND a.semantic_revision=e.semantic_revision
- WHERE e.scope_id=? AND e.status='active' AND a.disposition='current'`;
+ WHERE e.scope_id=? AND e.status='active' AND a.disposition='current' AND (a.start_kind<>'known' OR a.valid_from<=strftime('%Y-%m-%dT%H:%M:%fZ','now')) AND (a.end_kind<>'known' OR a.valid_until>strftime('%Y-%m-%dT%H:%M:%fZ','now'))`;
 /** Content-free continuation ("继续", "go on"): only these may need a project choice. */
 const CONTINUATION=/^(继续|接着|接着来|然后呢?|下一步|继续吧|好的?继续|go on|continue|carry on|proceed|next|keep going)[\s。.!！?？…]*$/i;
 const FORCE_ORDER:Record<string,number>={must_not:0,must:1,should:2,prefer:3,none:4};
@@ -54,8 +54,9 @@ export function recallQuery(query:string,previous?:string){
 }
 function withDeadline<T>(promise:Promise<T>,deadline:number):Promise<T|undefined>{
  const ms=deadline-Date.now();
- if(ms<=0)return Promise.resolve(undefined);
- return Promise.race([promise,new Promise<undefined>(resolve=>setTimeout(()=>resolve(undefined),ms))]);
+ if(ms<=0){void promise.catch(()=>{});return Promise.resolve(undefined);}
+ let timer:ReturnType<typeof setTimeout>;
+ return Promise.race([promise,new Promise<undefined>(resolve=>{timer=setTimeout(()=>resolve(undefined),ms);})]).finally(()=>clearTimeout(timer));
 }
 /** Literal fallback terms: whole short query, whitespace/punctuation tokens, CJK bigrams. */
 function literalTerms(query:string){
@@ -71,13 +72,16 @@ function literalTerms(query:string){
 export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{knowledge:boolean;gates?:Partial<RecallGates>}){
  const gates={...RECALL_GATES,...options.gates};
  const input=contextSearchInput.parse(raw),started=Date.now(),deadline=started+input.deadlineMs;
- await requireScope(env,a);
+ const authorized=await withDeadline(requireScope(env,a).then(()=>true),deadline);
+ const empty=()=>({items:[] as RecallItem[],knowledge:[] as {id:string;name:string;folder:string|null;score:number}[],scenes:[] as SceneSummary[],sceneChoices:[] as {id:string;name:string}[],degraded:['deadline_exceeded'],budget:{limitTokens:input.budgetTokens,usedTokens:0},rendered:'',timings:{total:Date.now()-started}});
+ if(!authorized)return empty();
+ const work=async()=>{
  const degraded:string[]=[],excluded=new Set(input.exclude),timings:Record<string,number>={};
  const text=recallQuery(input.query,input.previousMessage);
  const mark=(k:string)=>{timings[k]=Date.now()-started;};
 
- const coreTask=q(env,SELECT_CURRENT+" AND e.core_policy='pinned' ORDER BY e.updated_at DESC LIMIT 20",a.scopeId).all<EntryRow>().then(r=>{mark('core');return r.results;});
- const constraintTask=q(env,SELECT_CURRENT+" AND e.normative_force IN ('must_not','must','should') AND e.applies_scope='global' ORDER BY e.updated_at DESC LIMIT 40",a.scopeId)
+ const coreTask=q(env,SELECT_CURRENT+" AND e.core_policy='pinned' AND e.normative_force NOT IN ('must','must_not') ORDER BY e.updated_at DESC LIMIT 20",a.scopeId).all<EntryRow>().then(r=>{mark('core');return r.results;});
+ const constraintTask=q(env,SELECT_CURRENT+" AND e.normative_force IN ('must_not','must','should') AND e.applies_scope='global' ORDER BY CASE e.normative_force WHEN 'must_not' THEN 0 WHEN 'must' THEN 1 ELSE 2 END,e.updated_at DESC",a.scopeId)
   .all<EntryRow>().then(r=>{mark('constraints');return r.results;});
  const vectorTask=(async()=>{
   if(!env.MEMORY_VECTORIZE&&!options.knowledge)return undefined;
@@ -110,17 +114,28 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
 
  // Memory hits: vector scores (best chunk per entry), else literal fallback.
  const scores=new Map<string,number>();
- for(const m of vectors?.memory?.matches??[]){
+ const hits=(vectors?.memory?.matches??[]).flatMap(m=>{
   const entry=typeof m.metadata?.entry==='string'?m.metadata.entry:null;
-  if(entry&&m.metadata?.scope===a.scopeId)scores.set(entry,Math.max(scores.get(entry)??0,m.score));
- }
+  const gen=m.metadata?.gen;
+  return entry&&m.metadata?.scope===a.scopeId&&typeof gen==='number'?[{id:m.id,entry,gen,score:m.score}]:[];
+ });
  let memoryRows:EntryRow[]=[];
- if(scores.size){
-  memoryRows=(await q(env,SELECT_CURRENT+' AND e.id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify([...scores.keys()])).all<EntryRow>()).results;
- }else if(Date.now()<deadline){
+ if(hits.length){
+  const live=(await q(env,`SELECT x.*,h.value AS hit FROM (${SELECT_CURRENT}) x
+    JOIN memory_index_jobs j ON j.scope_id=? AND j.entry_id=x.id
+    JOIN json_each(?) h ON json_extract(h.value,'$.entry')=x.id
+    WHERE j.state='done' AND j.published_generation=json_extract(h.value,'$.gen')
+    AND EXISTS(SELECT 1 FROM json_each(j.vector_ids) v WHERE v.value=json_extract(h.value,'$.id'))`,
+    a.scopeId,a.scopeId,JSON.stringify(hits)).all<EntryRow&{hit:string}>()).results;
+  const rows=new Map<string,EntryRow>();
+  for(const row of live){const h=JSON.parse(row.hit) as typeof hits[number];scores.set(h.entry,Math.max(scores.get(h.entry)??0,h.score));rows.set(row.id,row);}
+  memoryRows=[...rows.values()];
+  if(live.length!==hits.length)degraded.push('stale_vector_filtered');
+ }
+ const vectorBacked=memoryRows.length>0;
+ if(!memoryRows.length&&Date.now()<deadline){
   const terms=literalTerms(input.query);
   if(terms.length){
-   // Score = number of matched terms; bounded by the active-entry scan of one scope.
    const hits=terms.map(()=>'(instr(lower(x.title),lower(?))>0 OR instr(lower(x.content),lower(?))>0)').join(' + ');
    const rows=(await q(env,`SELECT * FROM (SELECT x.*,(${hits}) AS hits FROM (${SELECT_CURRENT}) x) WHERE hits>0 ORDER BY hits DESC,updated_at DESC LIMIT 20`,
     ...terms.flatMap(t=>[t,t]),a.scopeId).all<EntryRow&{hits:number}>()).results;
@@ -152,41 +167,43 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
  const fill=(rows:EntryRow[],section:RecallItem['section'],share:number)=>{
   let allowance=Math.floor(budget*share)+carry,spent=0;
   for(const r of rows){
-   if(seen.has(r.id))continue;seen.add(r.id);
-   // A prohibition relevant to this turn is repeated even if an earlier turn injected it:
-   // models measurably ignore rules several turns back (staging, docs/16).
-   const resurface=r.normative_force==='must_not'&&(scores.get(r.id)??0)>=gates.constraintFloor;
-   if(excluded.has(r.id+'@'+r.semantic_revision)&&!resurface)continue;
+   if(seen.has(r.id))continue;
+   const hard=r.normative_force==='must'||r.normative_force==='must_not';
+   if(excluded.has(r.id+'@'+r.semantic_revision)&&!hard)continue;
    const cost=estimateTokens(r.title+r.content)+12;
-   // Hard prohibitions are never dropped for budget; the overflow is reported.
-   if(spent+cost>allowance&&!(section==='constraint'&&r.normative_force==='must_not'))continue;
-   items.push(toItem(r,section));spent+=cost;
+   if(spent+cost>allowance&&!hard)continue;
+   seen.add(r.id);items.push(toItem(r,section));spent+=cost;
   }
   used+=spent;carry=Math.max(0,allowance-spent);
  };
- fill(core,'core',SHARES.core);
+
  // Relevance gates (measured on EmbeddingGemma 2, docs/16): relevant hits scored 0.75-0.85,
  // unrelated ones 0.55-0.66. Memories need an absolute floor and closeness to the best hit;
  // a gate only limits injection noise and is never treated as an answer/no-answer signal.
- const vectorBacked=Boolean(vectors?.memory);
+
  const top=Math.max(0,...memoryRows.map(r=>scores.get(r.id)??0));
  if(vectorBacked)memoryRows=memoryRows.filter(r=>{const s=scores.get(r.id)??0;return s>=gates.memoryFloor&&s>=top-gates.memorySpread;});
  // must_not always applies. Other constraints are dropped only when clearly unrelated;
  // without vector evidence every applicable constraint is kept (fail safe).
- const applicable=constraints.filter(r=>r.normative_force==='must_not'||!vectorBacked||(scores.get(r.id)??0)>=gates.constraintFloor);
+ const applicable=constraints.filter(r=>r.normative_force==='must_not'||r.normative_force==='must'||!vectorBacked||(scores.get(r.id)??0)>=gates.constraintFloor);
  // Constraints a resumed scene's checkpoint points at are applicable regardless of similarity.
  fill(sceneData.refRows,'scene',SHARES.scene);
  const sceneBlock=renderScenes(sceneData.scenes);used+=estimateTokens(sceneBlock);carry=Math.max(0,carry-estimateTokens(sceneBlock));
  // Constraints: hard rules first, then those relevant to this turn, then recency.
  fill([...applicable].sort((x,y)=>(FORCE_ORDER[x.normative_force]!-FORCE_ORDER[y.normative_force]!)||((scores.get(y.id)??0)-(scores.get(x.id)??0))),'constraint',SHARES.constraint);
+ fill(core,'core',SHARES.core);
  fill(memoryRows.sort((x,y)=>(scores.get(y.id)??0)-(scores.get(x.id)??0)),'memory',SHARES.memory);
  const knowledgeCost=knowledge.reduce((n,k)=>n+estimateTokens(k.name)+8,0);
  if(used+knowledgeCost>budget)knowledge=knowledge.slice(0,Math.max(0,Math.floor((budget-used)/30)));
  used+=knowledge.reduce((n,k)=>n+estimateTokens(k.name)+8,0);
+ if(used>budget)degraded.push('required_constraints_over_budget');
+ await requireScope(env,a);
  mark('total');
  const sceneChoices=sceneData.choices.map(s=>({id:s.id,name:s.name}));
  return {items,knowledge,scenes:sceneData.scenes,sceneChoices,degraded,budget:{limitTokens:budget,usedTokens:used},
   rendered:renderContext(items,knowledge,sceneBlock,sceneChoices),timings};
+ };
+ return await withDeadline(work(),deadline)??empty();
 }
 
 /** Text block for the host to place in the user turn. Memory is framed as data. */
