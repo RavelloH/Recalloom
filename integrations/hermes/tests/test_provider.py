@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from recalloom import RecalloomMemoryProvider  # noqa: E402
@@ -57,6 +58,10 @@ class FakeServer:
 class ProviderTests(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.TemporaryDirectory()
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('RECALLOOM_PREFETCH_TIMEOUT', None)
         os.environ.update({'RECALLOOM_BASE_URL': 'https://recalloom.test', 'RECALLOOM_CLIENT_ID': 'client', 'RECALLOOM_REFRESH_TOKEN': 'seed'})
         self.server = FakeServer()
         self.replies: list[str] = []
@@ -108,6 +113,37 @@ class ProviderTests(unittest.TestCase):
         third = [b for _, p, b in self.server.calls if p == 'context/search'][2]
         self.assertEqual(third['exclude'], [])
 
+    def test_prefetch_timeout_defaults_to_three_seconds(self):
+        self.init()
+        self.assertEqual(self.provider._prefetch_timeout, 3.0)
+        self.assertIn('<recalloom-memory>', self.turn())
+        self.assertEqual(self.server.calls[0][2]['deadlineMs'], 2700)
+
+    def test_prefetch_timeout_env_overrides_config_and_caps_server_deadline(self):
+        (Path(self.home.name) / 'recalloom.json').write_text(json.dumps({'prefetch_timeout': 2}))
+        with patch.dict(os.environ, {'RECALLOOM_PREFETCH_TIMEOUT': '6.5'}):
+            self.init()
+        self.assertEqual(self.provider._prefetch_timeout, 6.5)
+        self.assertIn('<recalloom-memory>', self.turn())
+        self.assertEqual(self.server.calls[0][2]['deadlineMs'], 5000)
+
+    def test_prefetch_timeout_invalid_values_use_default(self):
+        from recalloom import _prefetch_timeout
+        for value in ('0', '-1', 'nan', 'inf', 'abc', '9', '0.2'):
+            with self.subTest(value=value), self.assertLogs('recalloom.provider', level='WARNING'):
+                self.assertEqual(_prefetch_timeout(value), 3.0)
+        self.assertEqual(_prefetch_timeout('2.5'), 2.5)
+        self.assertEqual(_prefetch_timeout('0.5'), 0.5)
+        self.assertEqual(_prefetch_timeout('8'), 8.0)
+
+    def test_prefetch_timeout_reads_profile_scope(self):
+        with patch('recalloom._hermes_secret', side_effect=lambda name: {
+                'RECALLOOM_PREFETCH_TIMEOUT': '4.2'}.get(name)):
+            self.init()
+        self.assertEqual(self.provider._prefetch_timeout, 4.2)
+        self.assertIn('<recalloom-memory>', self.turn())
+        self.assertEqual(self.server.calls[0][2]['deadlineMs'], 3900)
+
     def test_late_prefetch_cannot_inject_or_block_next_turn(self):
         import threading
         from unittest.mock import patch
@@ -125,7 +161,7 @@ class ProviderTests(unittest.TestCase):
 
         self.server.call = slow
         try:
-            with patch('recalloom.PREFETCH_DEADLINE_S', 0.1):
+            with patch.object(self.provider, '_prefetch_timeout', 0.1):
                 self.provider.on_turn_start(1, 'Atlas')
                 started = time.monotonic()
                 self.assertEqual(self.provider.prefetch('Atlas'), '')

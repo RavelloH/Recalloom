@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -50,7 +51,11 @@ from .store import Outbox
 from .worker import CurationWorker, strip_recall
 
 logger = logging.getLogger('recalloom.provider')
-PREFETCH_DEADLINE_S = 1.5
+PREFETCH_TIMEOUT = 3.0
+PREFETCH_TIMEOUT_MIN = 0.5
+PREFETCH_TIMEOUT_MAX = 8.0
+PREFETCH_TRANSPORT_RESERVE = 0.3
+PREFETCH_SERVER_MAX_MS = 5000
 CONFIG_FILE = 'recalloom.json'
 SYSTEM_BLOCK = (
     'Recalloom long-term memory is active. Relevant memories may appear inside <recalloom-memory> blocks in the user turn. '
@@ -68,10 +73,24 @@ def _load_config(home: Path) -> dict[str, Any]:
     env = {
         'base_url': _secret('RECALLOOM_BASE_URL'), 'client_id': _secret('RECALLOOM_CLIENT_ID'),
         'refresh_token': _secret('RECALLOOM_REFRESH_TOKEN'), 'time_zone': _secret('RECALLOOM_TIME_ZONE'),
+        'prefetch_timeout': _secret('RECALLOOM_PREFETCH_TIMEOUT'),
         'curator_provider': _secret('RECALLOOM_CURATOR_PROVIDER'), 'curator_model': _secret('RECALLOOM_CURATOR_MODEL'),
     }
     config.update({k: v for k, v in env.items() if v})
     return config
+
+
+def _prefetch_timeout(value: Any = None) -> float:
+    if value is None:
+        return PREFETCH_TIMEOUT
+    try:
+        timeout = float(value)
+        if math.isfinite(timeout) and PREFETCH_TIMEOUT_MIN <= timeout <= PREFETCH_TIMEOUT_MAX:
+            return timeout
+    except (TypeError, ValueError, OverflowError):
+        pass
+    logger.warning('Invalid Recalloom prefetch timeout; expected seconds between 0.5 and 8, using default')
+    return PREFETCH_TIMEOUT
 
 
 def _now() -> str:
@@ -84,6 +103,7 @@ class RecalloomMemoryProvider(MemoryProvider):
     def __init__(self, llm=None, client: Optional[RecalloomClient] = None, autostart: bool = True):
         self._llm_override, self._client_override, self._autostart = llm, client, autostart
         self._config: dict[str, Any] = {}
+        self._prefetch_timeout = PREFETCH_TIMEOUT
         self._outbox: Optional[Outbox] = None
         self._client: Optional[RecalloomClient] = None
         self._worker: Optional[CurationWorker] = None
@@ -110,6 +130,7 @@ class RecalloomMemoryProvider(MemoryProvider):
     def initialize(self, session_id: str, **kwargs) -> None:
         home = Path(kwargs['hermes_home'])
         self._config = _load_config(home)
+        self._prefetch_timeout = _prefetch_timeout(self._config.get('prefetch_timeout'))
         context = kwargs.get('agent_context') or 'primary'
         # Only the owner's primary conversations read or write private memory. Cron, flush,
         # subagent and other contexts stay out unless explicitly redesigned.
@@ -147,6 +168,8 @@ class RecalloomMemoryProvider(MemoryProvider):
             return ''
         session = session_id or self._session
         started = time.monotonic()
+        timeout_s = self._prefetch_timeout
+        deadline = started + timeout_s
         turn = self._turn
         client = self._client
         # A timed-out DNS/socket call cannot be interrupted portably. Keep at most
@@ -155,13 +178,13 @@ class RecalloomMemoryProvider(MemoryProvider):
             return ''
         outcome: dict[str, Any] = {}
         body = {'query': query[:4000], 'sessionId': session, 'exclude': self._outbox.injected(session),
-                'deadlineMs': max(200, int((PREFETCH_DEADLINE_S - 0.3) * 1000))}
+                'deadlineMs': min(PREFETCH_SERVER_MAX_MS, max(200, round((timeout_s - PREFETCH_TRANSPORT_RESERVE) * 1000)))}
         if turn.get('previous'):
             body['previousMessage'] = turn['previous'][:4000]
 
         def fetch():
             try:
-                timeout = max(0.001, PREFETCH_DEADLINE_S - (time.monotonic() - started))
+                timeout = max(0.001, deadline - time.monotonic())
                 outcome['result'] = client.call('POST', 'context/search', body, timeout=timeout)
             except Exception as error:
                 outcome['error'] = error
@@ -174,10 +197,10 @@ class RecalloomMemoryProvider(MemoryProvider):
         except Exception:
             self._prefetch_inflight.release()
             return ''
-        thread.join(max(0, PREFETCH_DEADLINE_S - (time.monotonic() - started)))
+        thread.join(max(0, deadline - time.monotonic()))
         self._outbox.bump('recall_ms', (time.monotonic() - started) * 1000)
         self._outbox.bump('recalls')
-        if thread.is_alive() or time.monotonic() - started >= PREFETCH_DEADLINE_S or 'error' in outcome or self._turn is not turn or self._session != session:
+        if thread.is_alive() or time.monotonic() >= deadline or 'error' in outcome or self._turn is not turn or self._session != session:
             self._outbox.bump('recall_failures')
             return ''
         result = outcome.get('result') or {}
