@@ -746,5 +746,31 @@ class TokenPersistenceTests(unittest.TestCase):
             self.assertEqual(gateway.access_token(base, 5, force=True), 'a3', 'stale holder recovers after a 400 by reloading')
 
 
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        env = patch.dict(os.environ, {'RECALLOOM_BASE_URL': 'http://127.0.0.1:9', 'RECALLOOM_CLIENT_ID': 'client',
+                                      'RECALLOOM_REFRESH_TOKEN': 'seed', 'HERMES_HOME': self.home.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(self.home.cleanup)
+
+    def test_curation_has_its_own_connection_sharing_the_token_store(self):
+        provider = RecalloomMemoryProvider(llm=lambda p: '', autostart=False)
+        provider.initialize('s', hermes_home=self.home.name, platform='cli', agent_context='primary')
+        self.assertIsNot(provider._worker.client, provider._client, 'recall never waits behind curation requests')
+        self.assertIs(provider._worker.client.tokens, provider._client.tokens)
+        provider.shutdown()
+
+    def test_shutdown_keeps_the_outbox_while_a_model_call_is_still_running(self):
+        provider = RecalloomMemoryProvider(llm=lambda p: '', autostart=True)
+        provider.initialize('s', hermes_home=self.home.name, platform='cli', agent_context='primary')
+        busy = provider._worker
+        busy.stop = lambda timeout=3.0: False  # still inside a curator call
+        provider.shutdown()
+        provider._outbox.ensure_session('s')  # still usable: the reply can be saved
+        busy._stop.set(); busy._wake.set()
+
+
 if __name__ == '__main__':
     unittest.main()

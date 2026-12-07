@@ -82,7 +82,7 @@ pnpm exec wrangler vectorize create-metadata-index recalloom-memory --property-n
 
 **知识协作（V1.1）**：主 Agent 通过 3 个工具使用知识库，能力与 MCP 对齐而不逐个注册 40 余个工具：`recalloom_knowledge_search`（紧凑搜索）、`recalloom_knowledge`（`{operation, args}`，执行同名 MCP 知识工具）、`recalloom_knowledge_help`（按需返回某操作的参数）。Memory 写入工具不经此入口开放，正式 Memory 仍只由 Curator 归纳。可能产生写入的操作只在新连接上发送一次；无回执时返回 `OUTCOME_UNKNOWN`，要求先回读再决定是否重试。授权时返回的 scope 保存在 `token.json`，下一次初始化据此选择系统提示与工具：有 `notes:write` 时提示 Agent 自主沉淀知识、遵循文件夹说明与 README 的组织规范、可自主创建与重组文件夹并事后告知用户，永久删除仍需预览与用户明确同意；只有 `notes:read` 时只提示搜索与阅读；无 `notes:read` 时不注册知识工具。scope 未知（首次运行、尚未刷新令牌）时按只读处理，服务端始终独立校验。自动召回的知识入口按 `recordId@revision` 记录在本地 outbox，与 Memory 去重账本分开，上下文被替换（压缩、重置、分支）时一并清空。
 
-`token.json` 同时保存访问令牌及其过期时间，新进程（如 CLI 单次会话、重启）无需再刷新；同一 profile 被多个进程使用时（gateway 与 CLI），刷新失败会先重读文件采用对方已轮换的令牌再重试一次。授权后的第一个会话若尚无缓存 scope，初始化时会同步刷新一次（最多 2.5 秒）以选择正确的提示。插件在 gateway 进程内加载后会一直使用内存中的模块：更新插件文件后需重启 gateway 才会生效。不同客户端或 profile 必须各自使用独立授权，共用一个刷新令牌会因轮换互相失效。
+`token.json` 同时保存访问令牌及其过期时间，新进程（如 CLI 单次会话、重启）无需再刷新；同一 profile 被多个进程使用时（gateway 与 CLI），刷新失败会先重读文件采用对方已轮换的令牌再重试一次。授权后的第一个会话若尚无缓存 scope，初始化时会同步刷新一次（最多 2.5 秒）以选择正确的提示。插件在 gateway 进程内加载后会一直使用内存中的模块：更新插件文件后需重启 gateway 才会生效（初始化日志 `Recalloom provider <build> initialized` 可确认加载的版本）。归纳线程使用独立连接，不会占用每轮召回的连接；会话结束时若归纳模型调用尚未返回，本地 outbox 保持打开，回复照常保存，不会重复调用模型。不同客户端或 profile 必须各自使用独立授权，共用一个刷新令牌会因轮换互相失效。
 
 既有授权不会自动获得 `notes:write`；需要 Agent 维护知识时重新运行授权脚本（默认请求全部四项，同意页可取消勾选；`--read-only-knowledge` 只请求知识读取），并更新 profile 的 `RECALLOOM_CLIENT_ID` 与 `RECALLOOM_REFRESH_TOKEN`。
 

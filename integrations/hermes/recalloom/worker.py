@@ -38,10 +38,15 @@ class CurationWorker:
     def wake(self) -> None:
         self._wake.set()
 
-    def stop(self, timeout: float = 3.0) -> None:
+    def stop(self, timeout: float = 3.0) -> bool:
+        """Ask the thread to stop; True once it has exited. A curator model call can outlast
+        the timeout: the caller must then keep the outbox open so its reply is still saved."""
         self._stop.set()
         self._wake.set()
+        if self._thread.ident is None:
+            return True
         self._thread.join(timeout)
+        return not self._thread.is_alive()
 
     def _run(self) -> None:
         while not self._stop.is_set():

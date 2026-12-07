@@ -53,7 +53,7 @@ from .store import Outbox
 from .worker import CurationWorker, strip_recall
 
 logger = logging.getLogger('recalloom.provider')
-PLUGIN_BUILD = "v1.1"
+PLUGIN_BUILD = "v1.1.1"
 PREFETCH_TIMEOUT = 3.0
 PREFETCH_TIMEOUT_MIN = 0.5
 PREFETCH_TIMEOUT_MAX = 8.0
@@ -136,6 +136,7 @@ class RecalloomMemoryProvider(MemoryProvider):
         self._recall_indicator = RECALL_INDICATOR
         self._outbox: Optional[Outbox] = None
         self._client: Optional[RecalloomClient] = None
+        self._worker_client: Optional[RecalloomClient] = None
         self._worker: Optional[CurationWorker] = None
         self._session = ''
         self._read = self._write = False
@@ -188,18 +189,25 @@ class RecalloomMemoryProvider(MemoryProvider):
                 self._scope = getattr(tokens, 'scope', None)
             except Exception:  # offline or revoked: stay on the read-only default
                 logger.info('Recalloom scope unknown at startup; using read-only knowledge guidance')
-        self._worker = CurationWorker(self._outbox, self._client, self._llm_override or self._call_curator, spawn_context_thread)
+        # Curation gets its own connection (same token store): its uploads and candidate
+        # requests must never hold the connection that the per-turn recall is waiting for.
+        self._worker_client = None if self._client_override else RecalloomClient(self._client.base_url, self._client.tokens)
+        self._worker = CurationWorker(self._outbox, self._worker_client or self._client, self._llm_override or self._call_curator, spawn_context_thread)
         if self._autostart:
             self._worker.start()
             self._worker.wake()  # recover anything left from a previous run
 
     def shutdown(self) -> None:
+        stopped = True
         if self._worker and self._autostart:
-            self._worker.stop(timeout=3.0)
-        if self._outbox:
+            stopped = self._worker.stop(timeout=3.0)
+        # A curation thread still inside a model call keeps the outbox and its connection:
+        # closing them would drop the saved reply and force a second (paid) model call.
+        if self._outbox and stopped:
             self._outbox.close()
-        if self._client is not None and hasattr(self._client, 'close'):
-            self._client.close()
+        for client in (self._client, getattr(self, '_worker_client', None) if stopped else None):
+            if client is not None and hasattr(client, 'close'):
+                client.close()
 
     def system_prompt_block(self) -> str:
         # Contexts that may not use Recalloom (cron, subagents, flush) get no instructions
