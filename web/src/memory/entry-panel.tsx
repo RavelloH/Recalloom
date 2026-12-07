@@ -63,8 +63,7 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
      {current.subject_id&&<Badge label={current.subject_id+(current.attribute_key?' / '+current.attribute_key:'')}/>}</div>
     <p className="memory-content">{current.content}</p>
     <p className="muted small">有效期：{validityText(current.time)} · 可信度：{FRESHNESS_LABELS[current.freshness]??current.freshness} · 最近确认：{current.last_verified_at?fmt(current.last_verified_at):'从未确认'} · 版本 {current.semantic_revision}</p>
-    {current.freshness==='unverified'&&<Banner status="info" container="section" title="Agent 报告，未经确认"
-     description="这条记忆来自 Agent 对工作的报告，没有用户或观测证据。召回时会标注为未验证。"/>}
+    {current.freshness==='unverified'&&<p className="muted small">Agent 报告，未经确认：这条记忆来自 Agent 对工作的报告，没有用户或观测证据，召回时会标注为未验证。</p>}
    </>}
    {withdrawn&&<Banner status="info" container="section" title="已撤回" description="不会出现在任何召回中，可以恢复。"/>}
    {error!==null&&<ErrorText error={error}/>}

@@ -52,9 +52,44 @@ def main():
         assert token_file.exists(), 'refresh token persisted per profile'
         assert 'notes:write' in json.loads(token_file.read_text(encoding='utf8')).get('scope', ''), 'granted scope persisted'
         knowledge_flow(home)
+        experience_flow(home)
     print('PASS Hermes provider live E2E: local outbox, upload, server-built prompt, commit, recall, in-context dedupe, '
           'compression reset, search tool, token persistence, knowledge proxy (scope prompt, short IDs, create/read/edit, '
-          'conflict, search, help)')
+          'conflict, search, help), agent-reported experience (unverified label, laundering deferred)')
+
+
+def experience_model(prompt):
+    """V1.2: records the agent's report as an episode, and also tries to launder it into a fact."""
+    payload = json.loads(prompt[1]['content'])
+    user = [m['id'] for m in payload['messages'] if m['role'] == 'user']
+    ops = []
+    for m in payload['messages']:
+        if m['role'] == 'assistant' and m['text'].startswith('已'):
+            ops.append({'op': 'create', 'type': 'episode', 'title': 'Zephyr 索引迁移', 'content': '此前 Agent 报告：' + m['text'],
+                        'reason': '后续继续迁移时需要', 'sourceIds': user + [m['id']]})
+            ops.append({'op': 'create', 'type': 'fact', 'title': '分批迁移', 'content': '分批迁移在所有环境都有效', 'sourceIds': user + [m['id']]})
+    return json.dumps({'ops': ops}, ensure_ascii=False)
+
+
+def experience_flow(home: str) -> None:
+    """A short "continue" plus a detailed report becomes an unverified episode that a later
+    session recalls with its label; the laundered fact is deferred, not stored."""
+    provider = RecalloomMemoryProvider(llm=experience_model, autostart=False)
+    provider.initialize('live-exp', hermes_home=home, platform='cli', agent_context='primary')
+    worker = provider._worker
+    provider.on_turn_start(1, '继续', previous_message='')
+    provider.prefetch('继续', session_id='live-exp')
+    provider.sync_turn('继续', '已把 Zephyr 索引改为每 50 条分批迁移，原来的整表迁移超时失败；分批后 41 个分片全部完成。', session_id='live-exp')
+    provider.on_session_end([])
+    ran = worker.run_once()
+    assert ran == {'uploaded': 2, 'curated': 1}, ran
+    provider.on_session_switch('live-exp-2', parent_session_id='live-exp', reason='new')
+    recalled = provider.prefetch('Zephyr 索引迁移进展怎么样？', session_id='live-exp-2')
+    assert '[Agent-reported; unverified]' in recalled and '41 个分片' in recalled, recalled
+    assert '所有环境都有效' not in recalled, 'a report next to "continue" never becomes a fact'
+    search = json.loads(provider.handle_tool_call('recalloom_memory_search', {'query': '分批迁移 所有环境'}))
+    assert '所有环境都有效' not in search['rendered'], search
+    provider.shutdown()
 
 
 def knowledge_flow(home: str) -> None:

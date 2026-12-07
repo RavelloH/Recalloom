@@ -54,6 +54,17 @@ async function main(){
  const prefHistory=await api('/api/memory/entries/'+pref.data.items[0].id+'/history');
  const prefEvidence='/api/memory/entries/'+pref.data.items[0].id+'/history/1/evidence/'+encodeURIComponent(prefHistory.data.revisions[0].evidence[0].id);
 
+ // Owner trust changes: same body, new semantic revision, CSRF-protected, no-op rejected.
+ const trustPath='/api/memory/entries/'+atlas+'/trust';
+ expect(await api(trustPath,{method:'POST',origin:'https://evil.example',body:{requestId:id(),action:'review',expectedStateRevision:2,note:'x'}}),403,'cross-origin trust change rejected');
+ expect(await api(trustPath,{method:'POST',body:{requestId:id(),action:'confirm',expectedStateRevision:2}}),409,'already confirmed');
+ const reviewed=await api(trustPath,{method:'POST',body:{requestId:id(),action:'review',expectedStateRevision:2,note:'数值存疑'}});expect(reviewed,200,'flag for review');
+ assert.deepEqual([reviewed.data.items[0].semanticRevision,reviewed.data.items[0].bodyRevision],[3,2]);
+ const flagged=await api('/api/memory/entries/'+atlas);expect(flagged,200,'read flagged');assert.equal(flagged.data.freshness,'needs_review');
+ const confirmed=await api(trustPath,{method:'POST',body:{requestId:id(),action:'confirm',expectedStateRevision:reviewed.data.items[0].stateRevision}});expect(confirmed,200,'confirm');
+ const trustHistory=await api('/api/memory/entries/'+atlas+'/history');expect(trustHistory,200,'trust history');
+ assert.deepEqual(trustHistory.data.revisions.slice(0,2).map(r=>[r.snapshot.freshness,r.snapshot.trust,r.content]),[['verified','confirm','Atlas has 16GB RAM'],['needs_review','review','Atlas has 16GB RAM']]);
+
  const backup=await api('/api/memory/snapshot');expect(backup,200,'export');
  assert.equal(backup.data.format,'recalloom-memory-snapshot-v1');assert.equal(backup.data.data.entries.length,2,'export reads all tables in one D1 batch');
  const forgetPreview=await api('/api/memory/entries/'+pref.data.items[0].id+'/forget',{method:'POST',body:{expectedStateRevision:1,confirm:'FORGET'}});
@@ -70,6 +81,6 @@ async function main(){
  expect(await api('/api/memory/entries/'+pref.data.items[0].id),404,'still forgotten after restore');
  const tampered=structuredClone(backup.data);tampered.data.revisions[0].content='forged';
  expect(await api('/api/memory/snapshot/import',{method:'POST',body:{bundle:tampered}}),400,'tampered snapshot rejected');
- console.log('PASS Memory Web API E2E: session/CSRF, create, identity normalization, supersede, force filter, history, snapshot export, forget, import preview without resurrection, tamper detection');
+ console.log('PASS Memory Web API E2E: session/CSRF, create, identity normalization, supersede, owner trust review/confirm, force filter, history, snapshot export, forget, import preview without resurrection, tamper detection');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

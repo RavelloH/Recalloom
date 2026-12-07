@@ -3,6 +3,7 @@
  * preview, scenes view, status counters and backup controls, desktop and mobile. */
 import assert from 'node:assert/strict';
 import {existsSync,mkdirSync} from 'node:fs';
+import {createHash,randomUUID} from 'node:crypto';
 import {chromium} from 'playwright-core';
 import {readLocalAuthVars} from './local-auth-config.mjs';
 
@@ -67,6 +68,42 @@ try{
  await alert.getByRole('button',{name:'永久遗忘'}).click();
  await page.getByRole('dialog',{name:'记忆详情'}).waitFor({state:'detached'});
  await page.waitForFunction(()=>![...document.querySelectorAll('.memory-row strong')].some(e=>e.textContent==='临时记录'));
+ // V1.2: an agent-reported (unverified) experience, restored from a synthetic snapshot because
+ // owner writes are user evidence by definition. Badge, banner, per-revision trust, confirm.
+ {
+  const sha=t=>createHash('sha256').update(t).digest('hex'),now=new Date().toISOString(),eid=randomUUID();
+  const body='此前 Agent 报告：Zephyr 索引改为分批迁移后，41 个分片全部完成。',said='已把 Zephyr 索引改为分批迁移，41 个分片全部完成。';
+  const time={start:{kind:'unknown'},end:{kind:'unknown'},precision:'unknown'};
+  const data={entries:[{id:eid,type:'episode',title:'Zephyr 迁移',subject_id:null,attribute_key:null,qualifier_key:null,identity_key:null,cardinality:'none',origin:'source',
+    status:'active',freshness:'unverified',core_policy:'none',normative_force:'none',applies_scope:'global',body_revision:1,semantic_revision:1,state_revision:1,created_at:now,updated_at:now,last_verified_at:null}],
+   revisions:[{entry_id:eid,semantic_revision:1,body_revision:1,content:body,content_sha256:sha(body),change_kind:'create',
+    snapshot_json:JSON.stringify({type:'episode',title:'Zephyr 迁移',subjectId:null,attributeKey:null,qualifierKey:null,cardinality:'none',normativeForce:'none',status:'active',time,freshness:'unverified',evidence:'report'}),
+    actor_id:'grant:ui-e2e',reason:'后续继续迁移时需要',mutation_id:'cs:ui-e2e',recorded_at:now}],
+   assertions:[{entry_id:eid,semantic_revision:1,disposition:'current',start_kind:'unknown',valid_from:null,end_kind:'unknown',valid_until:null,time_json:JSON.stringify(time)}],
+   sources:[{id:'h:ui-e2e-report',actor_id:'grant:ui-e2e',source_kind:'interaction',basis:'assistant-reported',content:said,content_sha256:sha(said),observed_at:now,recorded_at:now,session_id:null,seq:null,time_zone:'UTC',processed_at:now}],
+   sessions:[],deferred:[],scenes:[],sceneMembers:[],checkpoints:[],evidence:[{entry_id:eid,semantic_revision:1,source_id:'h:ui-e2e-report',recorded_at:now}],
+   aliases:[],tombstones:[],events:[],mutations:[]};
+  await post('/memory/snapshot/import',{bundle:{format:'recalloom-memory-snapshot-v1',exportedAt:now,scopeId:'ui-e2e',watermark:{entries:1,latestUpdate:now},sha256:sha(JSON.stringify(data)),data},dryRun:false});
+  await page.goto(base+'/memory');
+  const row=page.locator('.memory-row',{hasText:'Zephyr 迁移'});
+  await row.getByText('未验证 · Agent 报告',{exact:true}).waitFor();
+  await page.screenshot({path:out+'/unverified-list.png'});
+  await row.click();
+  const drawer=page.getByRole('dialog',{name:'记忆详情'});
+  await drawer.getByText(/^Agent 报告，未经确认：/).waitFor();
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true,'no horizontal overflow');
+  await drawer.locator('.memory-history').getByText('未验证 · Agent 报告',{exact:true}).waitFor();
+  await page.waitForTimeout(600);await page.screenshot({path:out+'/unverified.png'});
+  await drawer.getByRole('button',{name:'确认属实'}).click();
+  const confirmBox=page.getByRole('alertdialog');await confirmBox.waitFor();
+  assert.match(await confirmBox.innerText(),/当前的写法/);
+  await confirmBox.getByRole('button',{name:'确认',exact:true}).click();
+  await drawer.getByText(/可信度：已确认/).waitFor();
+  await drawer.getByText('R2 · 所有者确认').waitFor();
+  assert.equal(await drawer.getByRole('button',{name:'确认属实'}).count(),0);
+  await page.keyboard.press('Escape');await drawer.waitFor({state:'detached'});
+  await page.waitForFunction(()=>![...document.querySelectorAll('.memory-row')].some(e=>e.textContent?.includes('Zephyr 迁移')&&e.textContent.includes('未验证')));
+ }
  // Scenes and status views.
  await page.getByRole('radio',{name:'场景与目标'}).click();
  await page.getByText('没有场景').waitFor();
@@ -94,7 +131,7 @@ try{
  await page.screenshot({path:out+'/mobile-evidence.png',fullPage:true});
  assert.deepEqual(errors,[]);
  void atlas;
- console.log('PASS Memory UI E2E: list, force badge, detail history, supersede, withdraw/restore, forget with preview, scenes, status, backup controls, mobile dark');
+ console.log('PASS Memory UI E2E: list, force badge, unverified badge/banner/confirm, detail history, supersede, withdraw/restore, forget with preview, scenes, status, backup controls, mobile dark');
 }catch(error){
  await page.screenshot({path:out+'/failure.png',fullPage:true}).catch(()=>{});
  console.error('DEBUG combobox:',JSON.stringify(await page.evaluate(()=>[...document.querySelectorAll('[role=combobox]')].map(e=>({name:e.getAttribute('aria-label')??e.textContent,
