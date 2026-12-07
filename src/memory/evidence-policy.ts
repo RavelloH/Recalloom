@@ -92,3 +92,16 @@ export function evaluateOperation(op:MemoryOperation,sources:readonly (PolicySou
  }
  return {ok:true,route:'authoritative',freshness:'verified',novel:novelIds,novelStrong};
 }
+
+/** Deterministic safety net for the Curator: proposals carrying credentials are deferred
+ * (the reason never echoes the secret). The prompt asks the model not to copy them; this
+ * catches common formats when it does anyway. Not a general DLP filter. */
+const CREDENTIAL=new RegExp([
+ String.raw`-----BEGIN [A-Z ]*PRIVATE KEY-----`,
+ String.raw`\b(?:sk|rk|pk)-(?:live-|test-|proj-|ant-)?[A-Za-z0-9_-]{20,}`,
+ String.raw`\bgh[pousr]_[A-Za-z0-9]{30,}`,String.raw`\bgithub_pat_[A-Za-z0-9_]{30,}`,
+ String.raw`\bAKIA[0-9A-Z]{16}\b`,String.raw`\bxox[abposr]-[A-Za-z0-9-]{10,}`,String.raw`\bAIza[0-9A-Za-z_-]{35}\b`,
+ String.raw`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`,
+ String.raw`(?:password|passwd|pwd|secret|token|api[_-]?key|密码|口令|令牌|密钥)\s*[:=：]\s*\S{6,}`
+].join('|'),'i');
+export const containsCredential=(text:string)=>CREDENTIAL.test(text);

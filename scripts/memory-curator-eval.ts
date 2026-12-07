@@ -19,16 +19,9 @@ function inputs(c:Case){
  const sources:CuratorSource[]=c.messages.map(m=>({id:m.id,role:m.role as CuratorSource['role'],text:m.text,at:AT,timeZone:TZ}));
  return {candidates,sources};
 }
-/** Required labels must each be matched once (with "a|b" type alternatives), optional "?"
- * labels may be matched, and nothing else may appear. */
-export function matchesGold(gold:string[],labels:string[]){
- const rest=[...labels];
- const take=(g:string)=>{const [op,arg]=g.split(':');const alts=(arg??'').split('|');
-  const i=rest.findIndex(l=>{const [lo,la]=l.split(':');return lo===op&&alts.includes(la??'');});if(i<0)return false;rest.splice(i,1);return true;};
- for(const g of gold.filter(g=>g!=='noop'&&!g.startsWith('?')))if(!take(g))return false;
- for(const g of gold.filter(g=>g.startsWith('?')))take(g.slice(1));
- return rest.length===0;
-}
+/** Shared gold matcher (label and type alternatives, optional labels). */
+import {matchesGold} from './memory-experience-eval.js';
+export {matchesGold};
 type SceneCase={id:string;note:string;scenes:{handle:string;name:string;kind:'goal'|'persistent';checkpoint:{approval:string|null;verified:string[];next:string[]}|null}[];
  old:Case['old'];messages:Case['messages'];expect:{newScenes?:number;approval?:boolean;next?:string[];nextIncludes?:string;noVerified?:boolean;noVerifiedText?:string;attachOrCheckpoint?:string[]}};
 const sceneCases=(JSON.parse(readFileSync('test/fixtures/memory-eval/curator-scene-cases.json','utf8')) as {cases:SceneCase[]}).cases;

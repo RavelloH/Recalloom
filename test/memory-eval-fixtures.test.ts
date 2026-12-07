@@ -28,3 +28,26 @@ test('Curator evaluation fixture is synthetic, well-formed and consistent with t
  }
  assert.ok(fixture.cases.some(c=>c.messages.some(m=>m.role==='external'))&&fixture.cases.some(c=>c.gold.includes('noop')),'negative cases present');
 });
+
+test('V1.2 experience fixture: well-formed, covers the acceptance classes, and ideal replies score 100% under server rules',async()=>{
+ const {prepare,mockReply,score,summarize,FIXTURE,matchesGold}=await import('../scripts/memory-experience-eval.js');
+ const fixture=JSON.parse(readFileSync(FIXTURE,'utf8'));
+ assert.equal(fixture._meta.synthetic,true);
+ assert.ok(fixture.cases.length>=20,'at least 20 work/safety cases');
+ assert.ok(fixture.sequences.length>=10,'at least 10 multi-turn sequences');
+ const items=prepare(fixture);
+ assert.equal(new Set(items.map((i:{id:string})=>i.id)).size,items.length);
+ const results=items.map((i:Parameters<typeof mockReply>[0])=>score(i,mockReply(i)));
+ assert.deepEqual(results.filter((r:{ok:boolean})=>!r.ok).map((r:{id:string;labels:string[];problems:string[]})=>r.id+' '+r.labels+' '+r.problems),[]);
+ const s=summarize(results);
+ assert.deepEqual([s.exact,s.workRecall,s.misleading,s.duplicateRate,s.policyEscapes,s.secretLeaks],[100,100,0,0,0,0]);
+ // Label alternatives and optional labels.
+ assert.equal(matchesGold(['correct:a|supersede:a'],['supersede:a']),true);
+ assert.equal(matchesGold(['create:episode|experience'],['create:experience']),true);
+ assert.equal(matchesGold(['?reinforce:a'],[]),true);
+ assert.equal(matchesGold(['?reinforce:a'],['create:episode']),false);
+ // The baseline mode swaps only the system prompt; the user payload is identical.
+ const base=prepare(fixture,'BASELINE');
+ assert.equal(base[0].prompt.messages[0].content,'BASELINE');
+ assert.equal(base[0].prompt.messages[1].content,items[0].prompt.messages[1].content);
+});

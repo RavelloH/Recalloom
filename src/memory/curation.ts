@@ -65,11 +65,28 @@ export async function appendInteractions(env:Env,a:MemoryAccess,raw:unknown){
 }
 
 type SourceRow={id:string;basis:string;content:string;observed_at:string;time_zone:string|null;seq:number|null;actor_id?:string};
-type EntryRow={id:string;type:string;title:string;subject_id:string|null;attribute_key:string|null;cardinality:string;normative_force:string;state_revision:number;content:string;time_json:string};
-const SELECT_CANDIDATE=`SELECT e.id,e.type,e.title,e.subject_id,e.attribute_key,e.cardinality,e.normative_force,e.state_revision,r.content,a.time_json
+type EntryRow={id:string;type:string;title:string;subject_id:string|null;attribute_key:string|null;cardinality:string;normative_force:string;freshness:string;state_revision:number;content:string;time_json:string};
+const SELECT_CANDIDATE=`SELECT e.id,e.type,e.title,e.subject_id,e.attribute_key,e.cardinality,e.normative_force,e.freshness,e.state_revision,r.content,a.time_json
  FROM memory_entries e JOIN memory_revisions r ON r.scope_id=e.scope_id AND r.entry_id=e.id AND r.semantic_revision=e.semantic_revision
  JOIN memory_assertions a ON a.scope_id=e.scope_id AND a.entry_id=e.id AND a.semantic_revision=e.semantic_revision
  WHERE e.scope_id=? AND e.status='active'`;
+
+const QUERY_CHARS=2000,USER_FLOOR=800,REPORT_EXCERPT=240;
+/** Deterministic, role-marked candidate query for one embedding. The user's words keep a
+ * floor so a long agent reply cannot crowd out a decision; reports contribute recent
+ * excerpts (start and end of each, where results and conclusions usually are) so
+ * repeated work finds the experience it already recorded. No summarizing model call. */
+export function candidateQuery(sources:{basis:string;content:string}[]){
+ const user=sources.filter(s=>['user-stated','observed','user-corrected'].includes(s.basis)).map(s=>s.content.trim()).join('\n');
+ const excerpt=(t:string)=>t.length<=REPORT_EXCERPT*2?t:t.slice(0,REPORT_EXCERPT)+' … '+t.slice(-REPORT_EXCERPT);
+ const reports=sources.filter(s=>s.basis==='assistant-reported').map(s=>excerpt(s.content.trim())).filter(Boolean);
+ const reportChars=reports.reduce((n,r)=>n+r.length+1,0);
+ const userPart=user.slice(-(reports.length?Math.max(USER_FLOOR,QUERY_CHARS-reportChars):QUERY_CHARS));
+ let room=QUERY_CHARS-userPart.length;const kept:string[]=[];
+ for(const r of [...reports].reverse()){if(room<=0)break;const piece=r.length<=room?r:r.slice(-room);kept.unshift(piece);room-=piece.length+1;}
+ const reportPart=kept.join('\n');
+ return {text:[userPart&&'User: '+userPart,reportPart&&'Agent report: '+reportPart].filter(Boolean).join('\n'),literal:[userPart,reportPart].filter(Boolean).join('\n')};
+}
 
 /** Next Curator batch for a session: unprocessed messages in order (whole messages only,
  * up to ~8k tokens), plus a few open deferred items to re-evaluate, plus a bounded set of
@@ -87,8 +104,8 @@ export async function requestCandidates(env:Env,a:MemoryAccess,raw:unknown){
  const reoffered=deferredSourceIds.length?(await q(env,'SELECT id,basis,content,observed_at,time_zone,seq FROM memory_sources WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))',
   a.scopeId,JSON.stringify(deferredSourceIds)).all<SourceRow>()).results:[];
  const sources=[...reoffered,...batch];
- // Candidates: one embedding of the user/observed text; literal fallback without an index.
- const evidenceText=sources.filter(s=>['user-stated','observed','user-corrected'].includes(s.basis)).map(s=>s.content).join('\n').slice(-2000);
+ // Candidates: one embedding of a balanced user/report text; literal fallback without an index.
+ const {text:evidenceText,literal:literalText}=candidateQuery(sources);
  let rows:EntryRow[]=[];
  if(evidenceText&&env.MEMORY_VECTORIZE){
   try{
@@ -103,7 +120,7 @@ export async function requestCandidates(env:Env,a:MemoryAccess,raw:unknown){
   }catch{/* fall through to literal */}
  }
  if(!rows.length&&evidenceText){
-  const terms=[...new Set((evidenceText.match(/[A-Za-z][\w.-]{2,}|[一-鿿]{2}/g)??[]))].slice(0,12);
+  const terms=[...new Set((literalText.match(/[A-Za-z][\w.-]{2,}|[一-鿿]{2}/g)??[]))].slice(0,12);
   if(terms.length){
    const hit=terms.map(()=>'(instr(lower(x.title),lower(?))>0 OR instr(lower(x.content),lower(?))>0)').join(' + ');
    rows=(await q(env,`SELECT * FROM (SELECT x.*,(${hit}) AS hits FROM (${SELECT_CANDIDATE}) x) WHERE hits>0 ORDER BY hits DESC LIMIT 24`,...terms.flatMap(t=>[t,t]),a.scopeId).all<EntryRow>()).results;
@@ -124,7 +141,7 @@ export async function requestCandidates(env:Env,a:MemoryAccess,raw:unknown){
   const cost=estimateTokens(r.title+r.content)+20;
   if(candidates.length>=MAX_CANDIDATES||used+cost>CANDIDATE_TOKENS)break;
   used+=cost;
-  candidates.push({handle:'c'+(candidates.length+1),id:r.id,stateRevision:r.state_revision,type:r.type,title:r.title,content:r.content,subjectId:r.subject_id,
+  candidates.push({handle:'c'+(candidates.length+1),id:r.id,stateRevision:r.state_revision,type:r.type,freshness:r.freshness,title:r.title,content:r.content,subjectId:r.subject_id,
    attributeKey:r.attribute_key,cardinality:r.cardinality,normativeForce:r.normative_force,validity:intervalSchema.parse(JSON.parse(r.time_json))});
  }
  // Existing keys per subject, so the model reuses them instead of inventing synonyms.
