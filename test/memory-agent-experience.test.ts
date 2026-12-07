@@ -197,3 +197,35 @@ test('curation safety: credentials, injected rules and assistant-only "verified"
  assert.equal(f.count('memory_entries',"normative_force<>'none'"),0);
  f.sql.close();
 });
+
+test('recall: reported work is recalled with a visible trust label; trust changes re-inject once',async()=>{
+ const {contextSearch,trustLabel}=await import('../src/memory/recall.js');
+ const f=memoryFixture(),agentB:MemoryAccess={...f.owner,actorId:'agent-b'};
+ await report(f,'r1','索引迁移完成');await report(f,'r2','备份迁移完成',agentB);
+ const mine=(await commitMemoryMutation(f.env,f.owner,{mutationId:'m1',operations:[{op:'create',type:'episode',title:'索引迁移',content:'此前 Agent 报告：索引迁移改用分批后测试通过。',cardinality:'none',sourceIds:['r1']}]})).items[0]!.id;
+ const theirs=(await commitMemoryMutation(f.env,agentB,{mutationId:'m2',operations:[{op:'create',type:'episode',title:'备份迁移',content:'此前 Agent 报告：备份迁移到 R2 完成。',cardinality:'none',sourceIds:['r2']}]})).items[0]!.id;
+ // Even a pinned report never becomes a core memory.
+ f.sql.prepare("UPDATE memory_entries SET core_policy='pinned' WHERE id=?").run(mine);
+ const search=(query:string,exclude:string[]=[])=>contextSearch(f.env,f.owner,{query,exclude},{knowledge:false});
+ const one=await search('索引迁移');
+ const item=one.items.find(i=>i.id===mine)!;
+ assert.equal(item.section,'memory');
+ assert.deepEqual(item.trust,{freshness:'unverified',reportedBy:'this-client'});
+ assert.match(one.rendered,/- \[Agent-reported; unverified\] 索引迁移: 此前 Agent 报告/);
+ assert.match(one.rendered,/Items marked unverified are what an agent reported/);
+ const two=await search('备份迁移');
+ assert.deepEqual(two.items.find(i=>i.id===theirs)!.trust,{freshness:'unverified',reportedBy:'another-client'});
+ assert.match(two.rendered,/\[Reported by another agent; unverified\]/);
+ assert.doesNotMatch(two.rendered,/agent-b|local-test/,'client identities never leak');
+ // Already in context: skipped. After the owner confirms it (new semantic revision), injected again, unlabelled.
+ assert.equal((await search('索引迁移',[mine+'@1'])).items.some(i=>i.id===mine),false);
+ await changeMemoryTrust(f.env,f.owner,mine,{requestId:'confirm-xyz1',action:'confirm',expectedStateRevision:1});
+ const again=await search('索引迁移',[mine+'@1']);
+ assert.deepEqual(again.items.find(i=>i.id===mine)!.trust,{freshness:'verified'});
+ assert.match(again.rendered,/\n- 索引迁移: 此前 Agent 报告/,'confirmed: no label, and a pinned verified entry may now be core');
+ await changeMemoryTrust(f.env,f.owner,mine,{requestId:'review-xyz1',action:'review',expectedStateRevision:2,note:'结论存疑'});
+ assert.match((await search('索引迁移',[mine+'@2'])).rendered,/- \[Needs review\] 索引迁移/);
+ // Labels are counted: the item cost includes the label text.
+ assert.ok(trustLabel({freshness:'unverified',reportedBy:'this-client'}).length>10);
+ f.sql.close();
+});

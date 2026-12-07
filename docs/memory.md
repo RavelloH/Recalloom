@@ -104,6 +104,7 @@ pnpm exec wrangler vectorize create-metadata-index recalloom-memory --property-n
 | `node scripts/run-editor-e2e.mjs memory-web-api-e2e.mjs memory-provider-e2e.mjs memory-ui-e2e.mjs oauth-flow-e2e.mjs oauth-consent-ui-e2e.mjs` | 隔离 Worker/D1：网页 API、真实 OAuth 下的 Provider、浏览器界面、授权 |
 | `npx tsx scripts/memory-vector-cloud-test.ts` | 真实 Workers AI 与 Vectorize（仅允许 `*-dev` 隔离索引，测试后清理） |
 | `npx tsx scripts/memory-curator-eval.ts prepare/score` + `scripts/memory-curator-call.py` | 用真实模型评测归纳协议（模型调用在 Hermes 内完成，密钥不离开 Hermes） |
+| `npx tsx scripts/memory-experience-eval.ts prepare/mock/score` | V1.2 经历与安全评测（24 个场景、10 组多轮序列；`prepare --baseline origin/main` 生成旧提示对照，`mock` 自检评分） |
 
 ### Index publication and recall deadlines
 
@@ -115,6 +116,20 @@ Memory migration 0036 adds durable per-generation embedding, upload and verifica
 
 模型侧固定提示（自动召回、场景检查点、Curator 及 Hermes Provider）统一使用英文；用户原始消息、记忆正文、标题和项目名称保持原语言。管理界面继续使用中文，不改变协议字段、召回筛选或权限。
 
+
+### Agent 经历与可信度（V1.2）
+
+Memory 也记录用户与 Agent 共同做过的事：Agent 报告的执行结果、失败尝试、阶段进展、排查发现和可复用经验。即使用户只说了“继续”，这些经历也能被后续会话召回；但 Agent 的报告不会被当作已证实的事实。
+
+- **证据分类**（`src/memory/evidence-policy.ts`，Curator 预检与领域存储共用同一纯函数，依据 D1 中真实的来源与条目状态，不采信模型自报标签）：用户陈述/纠正与观测为强证据；`assistant-reported` 为报告；`inferred` 与外部内容只是数据，不能作证据。
+- **报告路径**：仅凭 Agent 报告只能创建 `episode`（发生的事）或 `experience`（可复用经验），且必须是 `unverified`、`lastVerifiedAt=null`、无规范性（文本中的“不要/never”不会进入约束通道）、不占单值 identity。引用了报告的新经历即使同时引用用户消息，仍按报告处理；“继续”“很好”不是确认。
+- **权威记忆**：事实、决定、偏好、约束、意图只能引用用户或观测证据；混入助手报告的提议会被逐条暂缓，不影响同批其他合法操作。
+- **已有条目**：报告只能 reinforce/refine 未验证的经历，不能纠正、取代或失效任何记忆，也不能触碰已确认或待复核的条目。其他客户端的报告可以佐证（reinforce），只有创建该经历的客户端可以改写（refine），避免把不同事件误合并。用户的 reinforce/refine 也不会把报告变成已确认；用户的纠正（correct/supersede）以用户原话写成新版本，因此为已确认。
+- **所有者确认**：`POST /api/memory/entries/:id/trust`（仅所有者）`confirm` 确认条目**当前写法**：对“此前 Agent 报告测试通过”，确认的是这份报告确实发生；要确认结果本身，先把内容细化为事实陈述再确认。`review` 标记为待复核（需原因）。两者都生成正文不变的新语义版本（不重新 embedding），保留原报告证据并追加所有者证据，召回去重因此会重新注入一次。
+- **历史**：新版本的 `snapshot_json` 记录 `freshness` 与证据路由（`authoritative`/`report`/`owner`）；V1.2 之前的版本没有该字段，界面显示“旧格式（未记录可信度）”，不推测补写，也不改写或降级旧数据。无数据库迁移。
+- **召回**：可信度与报告来源在同一 hydration 查询中读出，不增加 round trip。结构化结果的 `trust` 为 `{freshness, reportedBy?: 'this-client'|'another-client'}`；渲染文本在每条非确认记忆前标注 `[Agent-reported; unverified]`、`[Reported by another agent; unverified]` 或 `[Needs review]`，标签计入预算，不暴露客户端标识。未验证条目按正常相关性排序，从不作为核心记忆或约束注入。旧版 Provider 直接注入 `rendered`，无需升级即可看到标签。
+- **Curator v7**：英文提示新增报告路径（报告体正文、保持失败/部分完成原样、标题+1–3 句、详细内容留给知识库、重复进展优先 reinforce/refine）。候选检索文本按角色平衡：用户语义保底，报告取近期首尾摘录，仍只做一次 embedding。含常见凭据格式的提议会被暂缓且原因不回显密钥。未提交的旧版本（如 v6）候选集提交时返回 `STALE_CANDIDATES`，Provider 会重建一次，旧回复不会按新规则解释。
+- **已知限制**：模型对“报告/事实”的语义归因不是密码学证明；服务端规则保证报告不会获得权威，但不能保证每条经历都被提取或措辞完美。原始对话证据仍按既有策略保存（仅所有者可读），凭据检测只作用于记忆正文、标题和原因。稳定的 Agent 身份与可信工具观察留待后续版本。
 
 ### MCP formal memory operations
 

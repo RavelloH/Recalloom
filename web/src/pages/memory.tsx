@@ -15,7 +15,7 @@ import {useConfirmDialog} from '../confirm-dialog';
 import {WorkspaceToolbar,WorkspaceSearch} from '../workspace-toolbar';
 import {PageTitle,ErrorText,LoadingRows,Empty,fmt} from './shared';
 import {MemoryEntryPanel} from '../memory/entry-panel';
-import {memoryList,createMemory,sceneList,updateScene,forgetScene,diagnostics,importSnapshot,TYPE_LABELS,FORCE_LABELS,
+import {memoryList,createMemory,sceneList,updateScene,forgetScene,diagnostics,importSnapshot,TYPE_LABELS,FORCE_LABELS,FRESHNESS_LABELS,
  type MemoryType,type NormativeForce,type MemoryListItem,type Scene} from '../memory/data';
 import '../styles/features/memory.css';
 
@@ -50,6 +50,7 @@ function EntriesView(){
   {list.isPending?<LoadingRows kind="compact"/>:!items.length?<Empty title="还没有记忆" description="开启 Hermes 记忆 Provider 后，对话中的长期信息会自动出现在这里。"/>:
    <div className="memory-list">{items.map(item=><ClickableCard key={item.id} label={item.title} className="memory-row" onClick={()=>setOpen(item)}>
     <div className="memory-row-head"><strong>{item.title}</strong><span className="memory-badges"><Badge label={TYPE_LABELS[item.type]}/>
+     {item.freshness!=='verified'&&<Badge variant={item.freshness==='needs_review'?'error':'info'} label={FRESHNESS_LABELS[item.freshness]??item.freshness}/>}
      {item.normativeForce!=='none'&&<Badge variant="warning" label={FORCE_LABELS[item.normativeForce]}/>}{item.status!=='active'&&<Badge label={{retired:'已结束',withdrawn:'已撤回',disputed:'有争议'}[item.status]??item.status}/>}</span></div>
     <p className="muted small">{item.excerpt}</p><p className="muted small">{fmt(item.updatedAt)}</p>
    </ClickableCard>)}</div>}
