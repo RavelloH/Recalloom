@@ -117,6 +117,32 @@ class ProviderTests(unittest.TestCase):
         third = [b for _, p, b in self.server.calls if p == 'context/search'][2]
         self.assertEqual(third['exclude'], [])
 
+    def test_v12_trust_labels_pass_through_and_a_trust_change_reinjects(self):
+        # A V1.2 server adds `trust` per item and labels unverified reports in `rendered`.
+        # This provider predates both: it must inject the labelled text unchanged and keep
+        # deduplicating by id@semanticRevision, so a trust change (new revision) reinjects.
+        revision = {'n': 3}
+        original = self.server.call
+
+        def call(method, path, body=None, timeout=10.0):
+            if path == 'context/search':
+                self.server.calls.append((method, path, body or {}))
+                return {'items': [{'id': '22222222-2222-4222-8222-222222222222', 'semanticRevision': revision['n'],
+                                   'trust': {'freshness': 'unverified', 'reportedBy': 'another-client'}}],
+                        'rendered': '<recalloom-memory>\n- [Reported by another agent; unverified] 迁移: 此前 Agent 报告：完成。\n</recalloom-memory>'}
+            return original(method, path, body, timeout)
+        self.server.call = call
+        self.init()
+        injected = self.turn()
+        self.assertIn('[Reported by another agent; unverified]', injected)
+        self.turn()
+        second = [b for _, p, b in self.server.calls if p == 'context/search'][1]
+        self.assertEqual(second['exclude'], ['22222222-2222-4222-8222-222222222222@3'])
+        revision['n'] = 4
+        self.turn()
+        third = [b for _, p, b in self.server.calls if p == 'context/search'][2]
+        self.assertEqual(third['exclude'], ['22222222-2222-4222-8222-222222222222@3'], 'the new revision is not excluded')
+
     def test_prefetch_timeout_defaults_to_three_seconds(self):
         self.init()
         self.assertEqual(self.provider._prefetch_timeout, 3.0)
