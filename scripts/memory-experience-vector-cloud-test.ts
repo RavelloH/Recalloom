@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict';
 import {memoryFixture} from '../test/memory-fixture.js';
 import {appendInteractions,requestCandidates,commitCandidates} from '../src/memory/curation.js';
-import {processMemoryIndexJobs} from '../src/memory/indexing.js';
+import {processMemoryIndexJobs,memoryQueryProjection} from '../src/memory/indexing.js';
+import {embed} from '../src/indexing.js';
 import {contextSearch} from '../src/memory/recall.js';
 
 const token=process.env.CLOUDFLARE_API_TOKEN,indexName='recalloom-memory-dev';
@@ -50,6 +51,13 @@ const cases=[
  ['雾岛移动端布局','合成报告：雾岛移动页面键盘弹出导致工具栏遮挡输入，使用 visualViewport 高度修复。','雾岛手机键盘盖住输入区的问题最后怎么改？'],
  ['雪松认证重试','合成报告：雪松接口遇到短期访问令牌过期，只刷新一次再重试原请求，避免多个并发请求轮换冲突。','雪松的 OAuth 并发刷新失败是怎么解决的？'],
 ] as const;
+// Only the test harness's propagation deadline is configurable; production recall gates
+// and the per-query five-second deadline are unchanged.
+function waitBudget(key:string,fallback:number){
+ const value=Number(process.env[key]??fallback);
+ assert.ok(Number.isInteger(value)&&value>=1000&&value<=600_000,key+' must be between 1000 and 600000 ms');
+ return value;
+}
 const entries:string[]=[];
 let failures=0;
 try{
@@ -62,7 +70,7 @@ try{
   assert.equal(receipt.items.length,1);entries.push(receipt.items[0]!.id);
  }
  console.log('synthetic scope',scope,'reports',entries.length);
- const deadline=Date.now()+150_000;
+ const deadline=Date.now()+waitBudget('MEMORY_EVAL_INDEX_WAIT_MS',150_000);
  while(f.count('memory_index_jobs',"state<>'done'")&&Date.now()<deadline){
   await processMemoryIndexJobs(f.env,10,Math.min(deadline,Date.now()+50_000));
   const left=f.count('memory_index_jobs',"state<>'done'");
@@ -72,9 +80,14 @@ try{
  assert.equal(f.count('memory_index_jobs',"state<>'done'"),0,'all synthetic vectors must publish');
  // Require ANN (not fallback) visibility before measuring, without changing relevance gates.
  let ready=false;
- for(let i=0;i<12;i++){
-  const probe=await contextSearch(f.env,a,{query:cases[0]![2],sessionId:'new-probe-'+i,deadlineMs:5000},{knowledge:false});
-  if(probe.items.some(x=>x.id===entries[0]&&typeof x.score==='number')&&!probe.degraded.some(x=>/literal|unavailable|deadline/.test(x))){ready=true;break;}
+ // Readiness is visibility, not whether the first scored query passes relevance.
+ // Otherwise an ordinary retrieval miss would abort the remaining nine cases.
+ const queryDeadline=Date.now()+waitBudget('MEMORY_EVAL_QUERY_WAIT_MS',24_000);
+ while(Date.now()<queryDeadline){
+  const [vector]=await embed(f.env,[memoryQueryProjection(cases[0]![2])]);
+  assert.ok(Array.isArray(vector)&&vector.length===512,'query embedding unavailable');
+  const visible=await env.MEMORY_VECTORIZE.query(vector,{topK:20,filter:{scope},returnMetadata:'all'});
+  if(visible.matches?.some((v:{id:string})=>ids.has(v.id))){ready=true;break;}
   await new Promise(r=>setTimeout(r,2000));
  }
  assert.ok(ready,'ANN visibility check failed');
@@ -92,7 +105,8 @@ try{
  try{
   if(ids.size){
    const all=[...ids];console.log('cleanup exact test IDs',JSON.stringify(all));await vz('delete_by_ids',{ids:all});
-   let remaining=all;for(let i=0;i<15;i++){const found=await vz('get_by_ids',{ids:all}) as {id:string}[];remaining=found.map(v=>v.id);assert.ok(remaining.every(id=>ids.has(id)));if(!remaining.length)break;await new Promise(r=>setTimeout(r,2000));}
+   const cleanupDeadline=Date.now()+waitBudget('MEMORY_EVAL_CLEANUP_WAIT_MS',30_000);
+   let remaining=all;while(Date.now()<cleanupDeadline){const found=await vz('get_by_ids',{ids:all}) as {id:string}[];remaining=found.map(v=>v.id);assert.ok(remaining.every(id=>ids.has(id)));if(!remaining.length)break;await new Promise(r=>setTimeout(r,2000));}
    console.log('cleanup: own vectors',all.length,'remaining',JSON.stringify(remaining));assert.equal(remaining.length,0,'synthetic vectors cleanup incomplete');
   }
  }finally{f.sql.close();}
