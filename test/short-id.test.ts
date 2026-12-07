@@ -58,15 +58,13 @@ test('full UUIDs and ID-free inputs never touch D1',async()=>{
  const schema={type:'object',properties:{id:{type:'string',format:'uuid'}}};
  const raw={id:A};
  assert.equal(await expandShortIds(env,'knowledge',schema,raw),raw);
- assert.deepEqual(await shortIdMap(env,'knowledge',[A]),new Map(),'display falls back to full IDs on failure');
+ assert.equal(shortIdMap([A]).get(A),'ac96d8c5','display needs no D1');
 });
 
-test('display uses the shortest unique prefix of at least 8',async()=>{
- const {sql,env}=memoryFixture();
- folder(sql,A,'One');folder(sql,B,'Two');
- let map=await shortIdMap(env,'knowledge',[A,B]);
+test('display uses 8-character prefixes, longer only within a colliding response',()=>{
+ let map=shortIdMap([A,B]);
  assert.equal(map.get(A),'ac96d8c5');assert.equal(map.get(B),'9472e1f4');
- folder(sql,A2,'Three');
- map=await shortIdMap(env,'knowledge',[A,A2]);
+ map=shortIdMap([A,A2,A]);
  assert.equal(map.get(A),'ac96d8c5-b');assert.equal(map.get(A2),'ac96d8c5-f');
+ assert.equal(shortIdMap(['not-a-uuid']).size,0);
 });

@@ -90,7 +90,7 @@ export async function knowledgeSearch(env:Env,scopes:readonly string[],raw:unkno
  const input=parsed.folderId?await expandShortIds(env,'knowledge',{type:'object',properties:{folderId:{type:'string',format:'uuid'}}},parsed) as typeof parsed:parsed;
  const result=await search(env,{query:input.query,mode:input.mode,limit:input.limit,folderId:input.folderId});
  const ids=result.results.map(r=>r.id);
- const [paths,shorts]=await Promise.all([recordPaths(env,ids),shortIdMap(env,'knowledge',ids)]);
+ const paths=await recordPaths(env,ids),shorts=shortIdMap(ids);
  const items=result.results.map(r=>{
   const hit=r as typeof r&{lineStart?:number;lineEnd?:number;snippet?:string};
   return {id:displayId(shorts,r.id),path:paths.get(r.id)??r.name,revision:r.revision,kind:r.kind,

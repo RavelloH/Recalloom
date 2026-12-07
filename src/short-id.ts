@@ -1,9 +1,9 @@
 import type {Env} from './types.js';
 import {StorageError} from './types.js';
 
-/* Git-style short IDs. Every stable ID is a random v4 UUID, so its first 8 hex digits are
- * 32 random bits. Inputs accept a full UUID or a unique prefix of at least 8 hex digits;
- * model-facing text renders the shortest unique prefix (minimum 8). Durable references
+/* Short IDs. Every stable ID is a random v4 UUID, so its first 8 hex digits are 32 random
+ * bits. Inputs accept a full UUID or a unique prefix of at least 8 hex digits; model-facing
+ * text renders 8-character prefixes (longer only to separate IDs in the same response). Durable references
  * written into documents keep full UUIDs.
  *
  * Lookups are primary-key range scans (id >= p AND id < p||'g'): every UUID character
@@ -58,28 +58,26 @@ export async function resolveShortIds(env:Env,family:IdFamily,prefixes:string[])
  return resolved;
 }
 
-/** Shortest unique prefix (>= 8) for display, for one or more ID families in a single D1
- * round trip. On any failure the full ID is used, so display never depends on it. */
-export async function shortIdMap(env:Env,family:IdFamily|[IdFamily,string[]][],ids:string[]=[]){
+/** Display IDs: an 8-character prefix, lengthened only to separate IDs that collide within
+ * the same response. Computed locally, with no D1 round trip on the recall path. A prefix
+ * that is ambiguous library-wide (about N/2^32 per ID) is caught on input: resolution
+ * returns AMBIGUOUS_ID with the full candidates, and full UUIDs always work. */
+export function shortIdMap(ids:Iterable<string>){
  const out=new Map<string,string>();
- const groups=(typeof family==='string'?[[family,ids]]:family) as [IdFamily,string[]][];
- const work=groups.flatMap(([fam,list])=>[...new Set(list.filter(isFullUuid))].map(id=>({fam,id})));
- if(!work.length)return out;
- try{
-  const results=await env.DB.batch(work.map(({fam,id})=>env.DB.prepare(rangeSql(fam,50)).bind(...rangeArgs(fam,id.slice(0,SHORT_ID_MIN)))));
-  work.forEach(({id},i)=>{
-   const own=id.toLowerCase();
-   const others=((results[i]?.results??[]) as {id:string}[]).map(r=>r.id.toLowerCase()).filter(other=>other!==own);
-   let length=SHORT_ID_MIN;
-   for(const other of others){
-    let shared=0;while(shared<36&&other[shared]===own[shared])shared++;
-    length=Math.max(length,shared+1);
-   }
-   let short=id.slice(0,Math.min(36,length));
-   if(short.endsWith('-'))short=id.slice(0,short.length+1);
-   out.set(id,short);
-  });
- }catch{/* display falls back to full IDs */}
+ const unique=[...new Set([...ids].filter(isFullUuid))];
+ for(const id of unique){
+  const own=id.toLowerCase();
+  let length=SHORT_ID_MIN;
+  for(const other of unique){
+   const lower=other.toLowerCase();
+   if(lower===own)continue;
+   let shared=0;while(shared<36&&lower[shared]===own[shared])shared++;
+   length=Math.max(length,shared+1);
+  }
+  let short=id.slice(0,Math.min(36,length));
+  if(short.endsWith('-'))short=id.slice(0,short.length+1);
+  out.set(id,short);
+ }
  return out;
 }
 export const displayId=(map:Map<string,string>,id:string)=>map.get(id)??id;

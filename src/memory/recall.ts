@@ -240,9 +240,8 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
  fill(core,'core',SHARES.core);
  fill(memoryRows.sort((x,y)=>Number(literalIds.has(y.id))-Number(literalIds.has(x.id))||(scores.get(y.id)??0)-(scores.get(x.id)??0)),'memory',SHARES.memory);
  if(used>budget)degraded.push('required_constraints_over_budget');
- // Display IDs: shortest unique prefix for both families in one round trip within the
- // deadline; any failure or timeout falls back to full IDs.
- const ids=await withDeadline(shortIdMap(env,[['memory',items.map(i=>i.id)],['knowledge',knowledgeCandidates.map(k=>k.id)]]),deadline)??new Map<string,string>();
+ // Display IDs are computed locally: no extra D1 round trip on the recall path.
+ const ids=shortIdMap([...items.map(i=>i.id),...knowledgeCandidates.map(k=>k.id)]);
  const knowledgeBlock=renderKnowledge(knowledgeCandidates,input.knowledgeBudgetTokens,ids);
  mark('total');
  const sceneChoices=sceneData.choices.map(s=>({id:s.id,name:s.name}));
