@@ -6,6 +6,9 @@ import {contextSearch} from './recall.js';
 import {appendInteractions,requestCandidates,commitCandidates,readReceipt} from './curation.js';
 import {readScene} from './scenes.js';
 import {memoryErrorStatus} from './web-routes.js';
+import {StorageError} from '../types.js';
+import {MCP_MAX_REQUEST_BODY_SIZE} from '../mcp-http.js';
+import {knowledgeCall,knowledgeHelp,knowledgeSearch} from '../provider-knowledge.js';
 
 /* Provider REST v1, served under the existing OAuth resource (/mcp/...), so Provider
  * tokens use the same audience and grants as MCP and never fall through to Web cookie
@@ -18,15 +21,15 @@ const headers={'cache-control':'no-store','x-content-type-options':'nosniff','co
 const json=(value:unknown,status=200)=>new Response(JSON.stringify(value),{status,headers});
 const error=(code:string,status:number)=>json({code},status);
 
-async function readJson(request:Request){
+async function readJson(request:Request,max=MAX_BODY){
  if(!(request.headers.get('content-type')??'').toLowerCase().startsWith('application/json'))throw new MemoryError('INVALID_CONTENT_TYPE');
- if(Number(request.headers.get('content-length')??0)>MAX_BODY)throw new MemoryError('PAYLOAD_TOO_LARGE');
+ if(Number(request.headers.get('content-length')??0)>max)throw new MemoryError('PAYLOAD_TOO_LARGE');
  const text=await request.text();
- if(new TextEncoder().encode(text).length>MAX_BODY)throw new MemoryError('PAYLOAD_TOO_LARGE');
+ if(new TextEncoder().encode(text).length>max)throw new MemoryError('PAYLOAD_TOO_LARGE');
  try{return JSON.parse(text) as unknown;}catch{throw new MemoryError('INVALID_JSON');}
 }
 
-export async function handleProviderRequest(request:Request,env:Env,auth:OAuthCaller,actorId:string):Promise<Response>{
+export async function handleProviderRequest(request:Request,env:Env,auth:OAuthCaller,actorId:string,onWrite?:()=>void):Promise<Response>{
  const path=new URL(request.url).pathname.slice(PROVIDER_PREFIX.length);
  const scopes=auth.scope??[];
  try{
@@ -34,9 +37,19 @@ export async function handleProviderRequest(request:Request,env:Env,auth:OAuthCa
    // Capability probe: configuration only, never private data.
    return json({protocol:PROVIDER_PROTOCOL,scopes:scopes.filter(s=>s.startsWith('memory:')||s.startsWith('notes:')),
     memoryIndex:Boolean(env.MEMORY_VECTORIZE),knowledgeIndex:Boolean(env.VECTORIZE),
-    limits:{maxBodyBytes:MAX_BODY,defaultBudgetTokens:2500,defaultDeadlineMs:1500},
-    endpoints:['GET capabilities','POST context/search','POST interactions/append','POST mutations/candidates','POST mutations/commit','GET mutations/:id','GET scenes/:id']});
+    limits:{maxBodyBytes:MAX_BODY,maxKnowledgeBodyBytes:MCP_MAX_REQUEST_BODY_SIZE,defaultBudgetTokens:2500,defaultDeadlineMs:1500},
+    endpoints:['GET capabilities','POST context/search','POST interactions/append','POST mutations/candidates','POST mutations/commit','GET mutations/:id','GET scenes/:id',
+     'POST knowledge/search','POST knowledge/call','POST knowledge/help'],
+    knowledge:{read:scopes.includes('notes:read'),write:scopes.includes('notes:read')&&scopes.includes('notes:write')}});
   }
+  // Knowledge: the same tool definitions, scope checks and errors as MCP. Tool-level
+  // failures are results (HTTP 200) so the agent sees the code and message.
+  if(path==='knowledge/call'&&request.method==='POST'){
+   const outcome=await knowledgeCall(env,scopes,actorId,await readJson(request,MCP_MAX_REQUEST_BODY_SIZE),onWrite);
+   return json(outcome.ok?{result:outcome.value}:{error:outcome.error});
+  }
+  if(path==='knowledge/help'&&request.method==='POST')return json(knowledgeHelp(scopes,await readJson(request)));
+  if(path==='knowledge/search'&&request.method==='POST')return json(await knowledgeSearch(env,scopes,await readJson(request)));
   if(path==='context/search'&&request.method==='POST'){
    const access=await oauthMemoryAccess(env,auth,actorId,false);
    return json(await contextSearch(env,access,await readJson(request),{knowledge:scopes.includes('notes:read')}));
@@ -53,6 +66,7 @@ export async function handleProviderRequest(request:Request,env:Env,auth:OAuthCa
   return error('NOT_FOUND',404);
  }catch(e){
   if(e instanceof MemoryError)return error(e.code,memoryErrorStatus(e.code));
+  if(e instanceof StorageError)return json({code:e.code,message:e.message,...(e.details?{details:e.details}:{})},e.code==='INSUFFICIENT_SCOPE'?403:/NOT_FOUND$/.test(e.code)?404:422);
   if(e instanceof z.ZodError)return json({code:'INVALID_ARGUMENT',issues:e.issues.slice(0,5).map(i=>i.path.join('.')+': '+i.message)},422);
   console.error('Provider request failed',e instanceof Error?e.name:'Unknown');
   return error('TRANSIENT',503);

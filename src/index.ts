@@ -135,7 +135,9 @@ function provider(env:Env,request:Request){
         const scopes=ctx.auth?.scope??[];
         if(pathname.startsWith(PROVIDER_PREFIX)){
           const props=ctx.props&&typeof ctx.props==='object'?ctx.props as {actorId?:string}:{};
-          const response=await handleProviderRequest(mcpRequest,requestEnv,ctx.auth??{},'grant:'+String(props.actorId??'unknown'));
+          // Knowledge writes through the Provider proxy wake the index scheduler like MCP writes.
+          const response=await handleProviderRequest(mcpRequest,requestEnv,ctx.auth??{},'grant:'+String(props.actorId??'unknown'),
+            ()=>ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('Provider knowledge indexing failed',e))));
           // Provider commits register index jobs; wake the shared scheduler like Web writes do.
           if(mcpRequest.method==='POST'&&pathname.endsWith('/mutations/commit')&&response.status<400)
             ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('Memory indexing failed',e)));

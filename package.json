@@ -28,6 +28,7 @@
     "test:sketch:ui": "node scripts/rmd-sketch-e2e.mjs && node scripts/rmd-sketch-layout-e2e.mjs",
     "test": "pnpm help:check && tsx --test --test-concurrency=4 test/*.test.ts test/*.test.tsx",
     "test:migrations": "node scripts/verify-migrations.mjs",
+    "bench:recall": "tsx scripts/memory-recall-bench.ts",
     "test:web": "node scripts/web-api-e2e.mjs",
     "test:oauth": "node scripts/oauth-flow-e2e.mjs",
     "db:local": "wrangler d1 migrations apply recalloom --local",
