@@ -23,17 +23,17 @@ async function capProof(handle){
 const dcr=await call('/oauth/register',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({client_name:'Hermes provider E2E',redirect_uris:[callback],grant_types:['authorization_code','refresh_token'],response_types:['code'],token_endpoint_auth_method:'none'})});
 assert.equal(dcr.status,201);
 const url=new URL('/authorize',base);
-for(const [k,v] of Object.entries({client_id:dcr.data.client_id,redirect_uri:callback,response_type:'code',scope:'notes:read memory:read memory:write',resource:base+'/mcp',
+for(const [k,v] of Object.entries({client_id:dcr.data.client_id,redirect_uri:callback,response_type:'code',scope:'notes:read notes:write memory:read memory:write',resource:base+'/mcp',
  code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256',state:'provider-e2e'}))url.searchParams.set(k,v);
 const consent=await call(url.pathname+url.search);assert.equal(consent.status,200);
 const handle=/name="handle" value="([^"]+)"/.exec(consent.body)[1],signature=/name="consentSignature" value="([^"]+)"/.exec(consent.body)[1];
 const approved=await call(url.pathname+url.search,{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded',cookie:(consent.headers.get('set-cookie')??'').split(';')[0],origin:base},
- body:new URLSearchParams([['handle',handle],['consentSignature',signature],['capToken',await capProof(handle)],['secret',secret],['decision','approve'],['scope','notes:read'],['scope','memory:read'],['scope','memory:write']])});
+ body:new URLSearchParams([['handle',handle],['consentSignature',signature],['capToken',await capProof(handle)],['secret',secret],['decision','approve'],['scope','notes:read'],['scope','notes:write'],['scope','memory:read'],['scope','memory:write']])});
 assert.equal(approved.status,302,approved.body.slice(0,300));
 const code=new URL(approved.headers.get('location')).searchParams.get('code');
 const token=await call('/oauth/token',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},
  body:new URLSearchParams({grant_type:'authorization_code',client_id:dcr.data.client_id,redirect_uri:callback,code,code_verifier:verifier,resource:base+'/mcp'})});
-assert.equal(token.status,200);assert.equal(token.data.scope,'notes:read memory:read memory:write');
+assert.equal(token.status,200);assert.equal(token.data.scope,'notes:read notes:write memory:read memory:write');
 const python=process.env.PYTHON??(process.platform==='win32'?'python':'python3');
 const run=spawnSync(python,['integrations/hermes/tests/provider_live_e2e.py'],{encoding:'utf8',
  env:{...process.env,RECALLOOM_BASE_URL:base,RECALLOOM_CLIENT_ID:dcr.data.client_id,RECALLOOM_REFRESH_TOKEN:token.data.refresh_token,RECALLOOM_TIME_ZONE:'Asia/Shanghai',PYTHONIOENCODING:'utf-8'}});

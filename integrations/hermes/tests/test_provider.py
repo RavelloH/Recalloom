@@ -6,6 +6,8 @@ import json
 import os
 import sys
 import tempfile
+import sqlite3
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -13,7 +15,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from recalloom import RecalloomMemoryProvider  # noqa: E402
-from recalloom.client import RecalloomClient, RecalloomError, TokenStore  # noqa: E402
+from recalloom.client import RecalloomClient, RecalloomError, TokenStore, cached_scope  # noqa: E402
+from recalloom.store import Outbox
 from recalloom.worker import defer_all  # noqa: E402
 
 
@@ -62,6 +65,7 @@ class ProviderTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop('RECALLOOM_PREFETCH_TIMEOUT', None)
+        os.environ.pop('RECALLOOM_RECALL_INDICATOR', None)
         os.environ.update({'RECALLOOM_BASE_URL': 'https://recalloom.test', 'RECALLOOM_CLIENT_ID': 'client', 'RECALLOOM_REFRESH_TOKEN': 'seed'})
         self.server = FakeServer()
         self.replies: list[str] = []
@@ -92,7 +96,7 @@ class ProviderTests(unittest.TestCase):
         worker = self.init()
         injected = self.turn()
         self.assertIn('<recalloom-memory>', injected)
-        self.assertEqual(self.provider.recall_status().count, 1)
+        self.assertIsNone(self.provider.recall_status(), 'recall is silent by default')
         self.assertEqual(self.server.paths(), ['context/search'], 'hooks never upload synchronously')
         self.replies = ['{"ops":[]}']
         for _ in range(4):
@@ -119,13 +123,64 @@ class ProviderTests(unittest.TestCase):
         self.assertIn('<recalloom-memory>', self.turn())
         self.assertEqual(self.server.calls[0][2]['deadlineMs'], 2700)
 
-    def test_prefetch_timeout_env_overrides_config_and_caps_server_deadline(self):
-        (Path(self.home.name) / 'recalloom.json').write_text(json.dumps({'prefetch_timeout': 2}))
+    def test_prefetch_timeout_env_fallback_caps_server_deadline(self):
         with patch.dict(os.environ, {'RECALLOOM_PREFETCH_TIMEOUT': '6.5'}):
             self.init()
         self.assertEqual(self.provider._prefetch_timeout, 6.5)
         self.assertIn('<recalloom-memory>', self.turn())
         self.assertEqual(self.server.calls[0][2]['deadlineMs'], 5000)
+
+    def test_panel_config_overrides_legacy_env_and_preserves_false(self):
+        self.provider.save_config({'prefetch_timeout': '2.5', 'recall_indicator': False}, self.home.name)
+        with patch.dict(os.environ, {'RECALLOOM_PREFETCH_TIMEOUT': '6.5', 'RECALLOOM_RECALL_INDICATOR': 'true'}):
+            self.init()
+        self.assertEqual(self.provider._prefetch_timeout, 2.5)
+        self.assertIn('<recalloom-memory>', self.turn())
+        self.assertIsNone(self.provider.recall_status())
+        self.assertEqual(self.server.calls[0][2]['deadlineMs'], 2200)
+
+    def test_recall_indicator_opt_in_and_no_stale_status(self):
+        self.provider.save_config({'recall_indicator': True}, self.home.name)
+        self.init()
+        self.assertIn('<recalloom-memory>', self.turn())
+        self.assertEqual(self.provider.recall_status().count, 1)
+        self.server.fail['context/search'] = [RecalloomError(0, 'NETWORK')]
+        self.assertEqual(self.turn(), '')
+        self.assertIsNone(self.provider.recall_status())
+
+    def test_indicator_env_fallback_and_boolean_parsing(self):
+        from recalloom import _recall_indicator
+        for value in (False, 'false', '0', 'off', 'no'):
+            self.assertFalse(_recall_indicator(value))
+        for value in (True, 'true', '1', 'on', 'yes'):
+            self.assertTrue(_recall_indicator(value))
+        with self.assertLogs('recalloom.provider', level='WARNING'):
+            self.assertFalse(_recall_indicator('invalid'))
+        with patch.dict(os.environ, {'RECALLOOM_RECALL_INDICATOR': 'true'}):
+            self.init()
+        self.turn()
+        self.assertEqual(self.provider.recall_status().count, 1)
+
+    def test_config_schema_and_partial_save(self):
+        schema = {f['key']: f for f in self.provider.get_config_schema()}
+        self.assertEqual(schema['recall_indicator']['type'], 'boolean')
+        self.assertFalse(schema['recall_indicator']['default'])
+        self.assertEqual(schema['prefetch_timeout']['type'], 'number')
+        self.assertEqual(schema['prefetch_timeout']['minimum'], 0.5)
+        self.assertEqual(schema['prefetch_timeout']['maximum'], 8.0)
+        self.provider.save_config({'prefetch_timeout': 4.0, 'curator_model': 'test-model'}, self.home.name)
+        self.provider.save_config({'recall_indicator': 'false', 'refresh_token': 'fixture-secret'}, self.home.name)
+        config = json.loads((Path(self.home.name) / 'recalloom.json').read_text())
+        self.assertEqual(config, {'prefetch_timeout': 4.0, 'curator_model': 'test-model', 'recall_indicator': False})
+        self.init()
+        self.assertEqual(self.provider._config['refresh_token'], 'seed')
+        self.assertEqual(self.provider._prefetch_timeout, 4.0)
+
+    def test_non_object_config_uses_defaults(self):
+        (Path(self.home.name) / 'recalloom.json').write_text('[]')
+        self.init()
+        self.assertEqual(self.provider._prefetch_timeout, 3.0)
+        self.assertFalse(self.provider._recall_indicator)
 
     def test_prefetch_timeout_invalid_values_use_default(self):
         from recalloom import _prefetch_timeout
@@ -196,8 +251,10 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(worker.run_once(), {'uploaded': 0, 'curated': 0})
         self.assertEqual(self.server.calls, [])
         # Schemas are collected before initialize(), so they are always listed; calls are refused.
-        self.assertEqual(len(self.provider.get_tool_schemas()), 2)
+        # Unknown scope (no token yet) lists memory tools plus the knowledge read surface.
+        self.assertEqual(len(self.provider.get_tool_schemas()), 5)
         self.assertIn('MEMORY_DISABLED_IN_THIS_CONTEXT', self.provider.handle_tool_call('recalloom_memory_search', {'query': 'x'}))
+        self.assertIn('MEMORY_DISABLED_IN_THIS_CONTEXT', self.provider.handle_tool_call('recalloom_knowledge', {'operation': 'read_record', 'args': {}}))
         self.assertIn('MEMORY_DISABLED_IN_THIS_CONTEXT', self.provider.handle_tool_call('recalloom_remember', {}))
 
     def test_bot_author_turns_are_not_captured(self):
@@ -333,6 +390,438 @@ class TokenTests(unittest.TestCase):
             self.assertEqual(TokenStore(path, 'seed', 'other-client')._refresh, 'seed')
         server.shutdown()
         server.server_close()
+
+
+class KnowledgeServer(FakeServer):
+    """Adds the Provider knowledge endpoints and records idempotency per call."""
+
+    def __init__(self):
+        super().__init__()
+        self.idempotent: list[tuple[str, bool]] = []
+        self.knowledge = []
+
+    def call(self, method, path, body=None, timeout=10.0, idempotent=True):
+        self.idempotent.append((path, idempotent))
+        if path == 'context/search':
+            self.calls.append((method, path, body or {}))
+            if self.fail.get(path):
+                raise self.fail[path].pop(0)
+            return {'items': [{'id': '11111111-1111-4111-8111-111111111111', 'semanticRevision': 2}], 'knowledge': self.knowledge,
+                    'rendered': '<recalloom-memory>\n- Atlas: 16GB\n</recalloom-memory>'}
+        if path.startswith('knowledge/'):
+            self.calls.append((method, path, body or {}))
+            if self.fail.get(path):
+                raise self.fail[path].pop(0)
+            if path == 'knowledge/help':
+                return {'operations': [{'name': 'read_record', 'write': False}, {'name': 'create_record', 'write': True}]}
+            if path == 'knowledge/search':
+                return {'items': [{'id': 'ac96d8c5', 'path': '/P/a.md', 'revision': 2}]}
+            return {'result': {'ok': body['operation']}}
+        return super().call(method, path, body, timeout)
+
+
+def write_scope(home: str, scope: str) -> None:
+    path = Path(home) / 'recalloom' / 'token.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({'client_id': 'client', 'refresh_token': 'r', 'scope': scope}), encoding='utf8')
+
+
+class KnowledgeTests(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.update({'RECALLOOM_BASE_URL': 'https://recalloom.test', 'RECALLOOM_CLIENT_ID': 'client', 'RECALLOOM_REFRESH_TOKEN': 'seed',
+                           'HERMES_HOME': self.home.name})
+        self.server = KnowledgeServer()
+        self.provider = RecalloomMemoryProvider(llm=lambda p: '{"ops":[]}', client=self.server, autostart=False)
+
+    def tearDown(self):
+        self.provider.shutdown()
+        self.home.cleanup()
+
+    def init(self, scope=None):
+        if scope is not None:
+            write_scope(self.home.name, scope)
+        self.provider.initialize('session-1', hermes_home=self.home.name, platform='cli', agent_context='primary')
+
+    def test_cached_scope_selects_prompt_and_tools(self):
+        self.init('notes:read notes:write memory:read memory:write')
+        block = self.provider.system_prompt_block()
+        for part in ('MEMORY —', 'KNOWLEDGE —', 'ORGANIZATION —', 'IDS —', 'RECALL —', 'recalloom_remember', 'Permanent deletion'):
+            self.assertIn(part, block)
+        self.assertEqual(len(self.provider.get_tool_schemas()), 5)
+
+    def test_read_only_and_memory_only_scopes_trim_the_prompt(self):
+        self.init('notes:read memory:read')
+        block = self.provider.system_prompt_block()
+        self.assertIn('but not modify it', block)
+        self.assertNotIn('ORGANIZATION', block)
+        self.assertNotIn('recalloom_remember', block, 'no memory:write, no remember instruction')
+        self.provider.shutdown()
+        self.provider = RecalloomMemoryProvider(llm=lambda p: '', client=self.server, autostart=False)
+        self.init('memory:read memory:write')
+        self.assertNotIn('KNOWLEDGE', self.provider.system_prompt_block())
+        self.assertEqual([t['name'] for t in self.provider.get_tool_schemas()], ['recalloom_memory_search', 'recalloom_remember'])
+
+    def test_lost_write_reply_is_outcome_unknown_and_never_resent(self):
+        self.init('notes:read notes:write memory:read memory:write')
+        self.server.fail['knowledge/call'] = [RecalloomError(0, 'NETWORK')]
+        out = json.loads(self.provider.handle_tool_call('recalloom_knowledge', {'operation': 'create_record', 'args': {'name': 'a.md'}}))
+        self.assertEqual(out['error'], 'OUTCOME_UNKNOWN')
+        self.assertEqual([p for p in self.server.paths() if p == 'knowledge/call'], ['knowledge/call'])
+        self.assertIn(('knowledge/call', False), self.server.idempotent, 'writes are sent once on a fresh connection')
+        self.server.fail['knowledge/call'] = [RecalloomError(0, 'NETWORK')]
+        out = json.loads(self.provider.handle_tool_call('recalloom_knowledge', {'operation': 'read_record', 'args': {'id': 'ac96d8c5'}}))
+        self.assertEqual(out['error'], 'NETWORK', 'a failed read is just a failure')
+        self.assertEqual(self.server.idempotent[-1], ('knowledge/call', True))
+        ok = json.loads(self.provider.handle_tool_call('recalloom_knowledge', {'operation': 'read_record', 'args': {'id': 'ac96d8c5'}}))
+        self.assertEqual(ok, {'result': {'ok': 'read_record'}})
+        self.assertEqual(self.server.paths().count('knowledge/help'), 1, 'operation catalogue fetched once')
+
+    def test_unknown_operation_catalogue_treats_calls_as_writes(self):
+        self.init('notes:read notes:write memory:read memory:write')
+        self.server.fail['knowledge/help'] = [RecalloomError(0, 'NETWORK')]
+        self.server.fail['knowledge/call'] = [RecalloomError(408, 'DEADLINE_EXCEEDED')]
+        out = json.loads(self.provider.handle_tool_call('recalloom_knowledge', {'operation': 'read_record', 'args': {}}))
+        self.assertEqual(out['error'], 'OUTCOME_UNKNOWN')
+
+    def test_search_and_help_pass_through(self):
+        self.init('notes:read memory:read')
+        out = json.loads(self.provider.handle_tool_call('recalloom_knowledge_search', {'query': 'x', 'limit': 3}))
+        self.assertEqual(out['items'][0]['id'], 'ac96d8c5')
+        self.assertEqual(self.server.calls[-1][2], {'query': 'x', 'limit': 3})
+        self.assertIn('operations', json.loads(self.provider.handle_tool_call('recalloom_knowledge_help', {})))
+        self.assertIn('INVALID_ARGUMENT', self.provider.handle_tool_call('recalloom_knowledge', {'operation': 'read_record', 'args': 'x'}))
+
+    def test_knowledge_pointers_are_deduplicated_until_the_context_is_replaced(self):
+        self.init('notes:read memory:read memory:write')
+        doc = 'ac96d8c5-b1d5-4e79-9aec-cdccccc27de7'
+        self.server.knowledge = [{'id': doc, 'name': 'a.md', 'path': '/P/a.md', 'revision': 3, 'score': 0.8}]
+        self.provider.on_turn_start(1, 'q', previous_message='')
+        self.provider.prefetch('q', session_id='session-1')
+        self.provider.on_turn_start(2, 'q2', previous_message='q')
+        self.provider.prefetch('q2', session_id='session-1')
+        second = [b for _, p, b in self.server.calls if p == 'context/search'][1]
+        self.assertEqual(second['knowledgeExclude'], [doc + '@3'])
+        self.assertNotIn(doc + '@3', second['exclude'], 'memory and knowledge ledgers stay separate')
+        self.provider.on_session_switch('session-2', parent_session_id='session-1', reset=True)
+        self.provider.on_turn_start(1, 'q3', previous_message='')
+        self.provider.prefetch('q3', session_id='session-2')
+        third = [b for _, p, b in self.server.calls if p == 'context/search'][2]
+        self.assertNotIn('knowledgeExclude', third, 'a replaced context may see the pointer again')
+
+    def test_knowledge_exclusion_window_keeps_latest_300_and_refreshes_reinjected_refs(self):
+        self.init('notes:read memory:read')
+        outbox = self.provider._outbox
+        refs = [f'00000000-0000-4000-8000-{i:012d}@1' for i in range(301)]
+        outbox.add_injected('session-1', refs, knowledge=True)
+        self.assertEqual(outbox.injected('session-1', knowledge=True), refs[:0:-1])
+        outbox.add_injected('session-1', [refs[0]], knowledge=True)
+        newest = outbox.injected('session-1', knowledge=True)
+        self.assertEqual(len(newest), 300)
+        self.assertEqual(newest[0], refs[0])
+        self.assertNotIn(refs[1], newest)
+        self.assertEqual(outbox.injected('session-1'), [])
+        outbox.clear_injected('session-1')
+        self.assertEqual(outbox.injected('session-1', knowledge=True), [])
+
+    def test_old_servers_without_revisions_never_receive_knowledge_exclude(self):
+        self.init('notes:read memory:read')
+        self.server.knowledge = [{'id': 'doc', 'name': 'a.md', 'folder': None, 'score': 0.8}]
+        for n in (1, 2):
+            self.provider.on_turn_start(n, 'q', previous_message='')
+            self.provider.prefetch('q', session_id='session-1')
+        self.assertNotIn('knowledgeExclude', [b for _, p, b in self.server.calls if p == 'context/search'][1])
+
+
+class TransportTests(unittest.TestCase):
+    def test_scope_from_token_response_is_persisted(self):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers['content-length']))
+                data = json.dumps({'access_token': 'a1', 'expires_in': 3600, 'scope': 'notes:read memory:read notes:write'}).encode()
+                self.send_response(200); self.send_header('content-type', 'application/json'); self.end_headers(); self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as home:
+                path = Path(home) / 'token.json'
+                store = TokenStore(path, 'seed', 'client')
+                store.access_token(f'http://127.0.0.1:{server.server_port}', 5)
+                self.assertEqual(cached_scope(path, 'client'), ['memory:read', 'notes:read', 'notes:write'])
+                self.assertEqual(TokenStore(path, 'seed', 'client').scope, ['memory:read', 'notes:read', 'notes:write'])
+                self.assertIsNone(cached_scope(path, 'other-client'))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_dropped_write_is_sent_once_but_reads_retry_a_stale_connection(self):
+        import http.server
+        import threading
+        posts = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers['content-length']))
+                posts.append(self.path)
+                self.close_connection = True  # drop without replying
+
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as home:
+                tokens = TokenStore(Path(home) / 'token.json', 'seed', 'client')
+                tokens._access, tokens._expires = 'access', time.time() + 600
+                client = RecalloomClient(f'http://127.0.0.1:{server.server_port}', tokens)
+                with self.assertRaises(RecalloomError):
+                    client.call('POST', 'knowledge/call', {'operation': 'create_record'}, timeout=3, idempotent=False)
+                self.assertEqual(len(posts), 1, 'a possibly applied write is never re-sent')
+                posts.clear()
+                with self.assertRaises(RecalloomError):
+                    client.call('POST', 'knowledge/search', {'query': 'x'}, timeout=3)
+                self.assertEqual(len(posts), 2, 'idempotent requests keep the single stale-connection retry')
+                client.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class ReviewFixTests(unittest.TestCase):
+    """Regressions from the independent V1.1 review."""
+
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.update({'RECALLOOM_BASE_URL': 'https://recalloom.test', 'RECALLOOM_CLIENT_ID': 'client', 'RECALLOOM_REFRESH_TOKEN': 'seed',
+                           'HERMES_HOME': self.home.name})
+        self.server = KnowledgeServer()
+        self.provider = RecalloomMemoryProvider(llm=lambda p: '{"ops":[]}', client=self.server, autostart=False)
+        write_scope(self.home.name, 'notes:read notes:write memory:read memory:write')
+
+    def tearDown(self):
+        self.provider.shutdown()
+        self.home.cleanup()
+
+    def init(self, context='primary'):
+        self.provider.initialize('session-1', hermes_home=self.home.name, platform='cli', agent_context=context)
+
+    def test_bot_turns_cannot_use_knowledge_tools(self):
+        self.init()
+        self.provider.on_turn_start(1, 'hi', author_is_bot=True)
+        out = json.loads(self.provider.handle_tool_call('recalloom_knowledge', {'operation': 'create_record', 'args': {'name': 'x.md'}}))
+        self.assertEqual(out['error'], 'KNOWLEDGE_DISABLED_FOR_BOT_TURNS')
+        self.assertNotIn('knowledge/call', self.server.paths())
+
+    def test_non_primary_contexts_get_no_system_instructions(self):
+        self.init('cron')
+        self.assertEqual(self.provider.system_prompt_block(), '')
+
+    def test_missing_catalogue_on_old_server_is_not_requested_again(self):
+        self.init()
+        self.server.fail['knowledge/help'] = [RecalloomError(404, 'NOT_FOUND')]
+        self.server.fail['knowledge/call'] = [RecalloomError(404, 'NOT_FOUND'), RecalloomError(404, 'NOT_FOUND')]
+        for _ in range(2):
+            out = json.loads(self.provider.handle_tool_call('recalloom_knowledge', {'operation': 'read_record', 'args': {}}))
+            self.assertEqual(out['error'], 'NOT_FOUND')
+        self.assertEqual(self.server.paths().count('knowledge/help'), 1)
+
+    def test_error_message_and_details_reach_the_model(self):
+        self.init()
+        self.server.fail['knowledge/search'] = [RecalloomError(422, 'AMBIGUOUS_ID', 'ID prefix ac96d8c5 matches several objects', {'candidates': ['a', 'b']})]
+        out = json.loads(self.provider.handle_tool_call('recalloom_knowledge_search', {'query': 'x', 'folderId': 'ac96d8c5'}))
+        self.assertEqual(out, {'error': 'AMBIGUOUS_ID', 'message': 'ID prefix ac96d8c5 matches several objects', 'details': {'candidates': ['a', 'b']}})
+
+    def test_writes_do_not_wait_for_the_shared_recall_connection(self):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers['content-length']))
+                data = b'{"result":{"ok":true}}'
+                self.send_response(200); self.send_header('content-type', 'application/json')
+                self.send_header('content-length', str(len(data))); self.end_headers(); self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            tokens = TokenStore(Path(self.home.name) / 'token.json', 'seed', 'client')
+            tokens._access, tokens._expires = 'access', time.time() + 600
+            client = RecalloomClient(f'http://127.0.0.1:{server.server_port}', tokens)
+            client._conn_lock.acquire()  # a slow recall holds the pooled connection
+            try:
+                self.assertEqual(client.call('POST', 'knowledge/call', {}, timeout=2, idempotent=False), {'result': {'ok': True}})
+            finally:
+                client._conn_lock.release()
+            client.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class FirstSessionScopeTests(unittest.TestCase):
+    def test_first_session_after_authorization_learns_scope_once(self):
+        import http.server
+        import threading
+        hits = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers['content-length']))
+                hits.append(self.path)
+                data = json.dumps({'access_token': 'a1', 'expires_in': 3600, 'refresh_token': 'r2',
+                                   'scope': 'notes:read notes:write memory:read memory:write'}).encode()
+                self.send_response(200); self.send_header('content-type', 'application/json'); self.end_headers(); self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        home = tempfile.TemporaryDirectory()
+        env = patch.dict(os.environ, {'RECALLOOM_BASE_URL': f'http://127.0.0.1:{server.server_port}', 'RECALLOOM_CLIENT_ID': 'client',
+                                      'RECALLOOM_REFRESH_TOKEN': 'seed', 'HERMES_HOME': home.name})
+        env.start()
+        try:
+            provider = RecalloomMemoryProvider(llm=lambda p: '', autostart=False)
+            provider.initialize('s1', hermes_home=home.name, platform='cli', agent_context='primary')
+            self.assertIn('ORGANIZATION —', provider.system_prompt_block(), 'write guidance in the very first session')
+            provider.shutdown()
+            again = RecalloomMemoryProvider(llm=lambda p: '', autostart=False)
+            again.initialize('s2', hermes_home=home.name, platform='cli', agent_context='primary')
+            self.assertIn('ORGANIZATION —', again.system_prompt_block())
+            again.shutdown()
+            self.assertEqual(len(hits), 1, 'later sessions use the cached scope without a startup request')
+            cron = RecalloomMemoryProvider(llm=lambda p: '', autostart=False)
+            cron.initialize('s3', hermes_home=home.name, platform='cli', agent_context='cron')
+            cron.shutdown()
+            self.assertEqual(len(hits), 1)
+        finally:
+            env.stop()
+            server.shutdown()
+            server.server_close()
+            home.cleanup()
+
+
+class TokenPersistenceTests(unittest.TestCase):
+    def _server(self, state):
+        import http.server
+        import threading
+        import urllib.parse
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = urllib.parse.parse_qs(self.rfile.read(int(self.headers['content-length'])).decode())
+                state['requests'] += 1
+                if body['refresh_token'][0] != state['valid']:
+                    self.send_response(400); self.end_headers(); self.wfile.write(b'{"error":"invalid_grant"}'); return
+                state['n'] += 1
+                state['valid'] = f"r{state['n']}"
+                data = json.dumps({'access_token': f"a{state['n']}", 'expires_in': 3600, 'refresh_token': state['valid'], 'scope': 'notes:read'}).encode()
+                self.send_response(200); self.send_header('content-type', 'application/json'); self.end_headers(); self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f'http://127.0.0.1:{server.server_port}'
+
+    def test_new_processes_reuse_the_persisted_access_token(self):
+        state = {'valid': 'seed', 'n': 0, 'requests': 0}
+        base = self._server(state)
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / 'token.json'
+            self.assertEqual(TokenStore(path, 'seed', 'client').access_token(base, 5), 'a1')
+            self.assertEqual(TokenStore(path, 'seed', 'client').access_token(base, 5), 'a1', 'no refresh in a new process')
+            self.assertEqual(state['requests'], 1)
+
+    def test_lost_rotation_race_adopts_the_other_process_token(self):
+        state = {'valid': 'seed', 'n': 0, 'requests': 0}
+        base = self._server(state)
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / 'token.json'
+            gateway, cli = TokenStore(path, 'seed', 'client'), TokenStore(path, 'seed', 'client')
+            self.assertEqual(gateway.access_token(base, 5), 'a1')  # rotates seed -> r1
+            self.assertEqual(cli.access_token(base, 5), 'a1', 'adopts the persisted fresh access token')
+            self.assertEqual(cli.access_token(base, 5, force=True), 'a2', 'forced refresh uses the rotated refresh token')
+            self.assertEqual(gateway.access_token(base, 5, force=True), 'a3', 'stale holder recovers after a 400 by reloading')
+
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        env = patch.dict(os.environ, {'RECALLOOM_BASE_URL': 'http://127.0.0.1:9', 'RECALLOOM_CLIENT_ID': 'client',
+                                      'RECALLOOM_REFRESH_TOKEN': 'seed', 'HERMES_HOME': self.home.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(self.home.cleanup)
+
+    def test_curation_has_its_own_connection_sharing_the_token_store(self):
+        provider = RecalloomMemoryProvider(llm=lambda p: '', autostart=False)
+        provider.initialize('s', hermes_home=self.home.name, platform='cli', agent_context='primary')
+        self.assertIsNot(provider._worker.client, provider._client, 'recall never waits behind curation requests')
+        self.assertIs(provider._worker.client.tokens, provider._client.tokens)
+        provider.shutdown()
+
+    def test_shutdown_keeps_reply_and_releases_resources_after_slow_model_exits(self):
+        entered, release = threading.Event(), threading.Event()
+        server = FakeServer()
+        closed = threading.Event()
+        server.close = closed.set
+        reply = '{"ops":[]}'
+
+        def llm(prompt):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError('fixture timeout')
+            return reply
+
+        provider = RecalloomMemoryProvider(llm=llm, client=server, autostart=True)
+        provider.initialize('s', hermes_home=self.home.name, platform='cli', agent_context='primary')
+        worker, outbox = provider._worker, provider._outbox
+        original_stop = worker.stop
+        worker.stop = lambda timeout=3.0: original_stop(timeout=0.01)
+        try:
+            server.fail['mutations/commit'] = [RecalloomError(0, 'NETWORK')]
+            outbox.append_turn('s', [('user', 'synthetic statement')], '2026-12-07T00:00:00Z', 'UTC')
+            outbox.mark_urgent('s')
+            worker.wake()
+            self.assertTrue(entered.wait(3), 'curator fixture reached the paid call')
+            provider.shutdown()
+            self.assertFalse(closed.is_set())
+            outbox.ensure_session('s')  # still open for the pending reply
+            release.set()
+            worker._thread.join(3)
+            self.assertFalse(worker._thread.is_alive())
+            self.assertTrue(closed.is_set(), 'worker releases its client on actual exit')
+            with self.assertRaises(sqlite3.ProgrammingError):
+                outbox.ensure_session('s')
+            saved = Outbox(Path(self.home.name) / 'recalloom' / 'outbox.sqlite3')
+            try:
+                self.assertEqual(saved.batch('s')['reply'], reply, 'lost commit keeps reply for recovery without a new model call')
+            finally:
+                saved.close()
+            provider.shutdown()  # idempotent
+        finally:
+            release.set()
+            original_stop(timeout=3)
 
 
 if __name__ == '__main__':

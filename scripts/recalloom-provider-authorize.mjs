@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 /* One-time OAuth authorization for the Recalloom Hermes memory provider.
  * Registers a public PKCE client (DCR), opens the consent page on your workstation
- * (preselecting notes:read + memory:read + memory:write), receives the code on a
- * loopback callback, and writes the client ID and refresh token to a 0600 file.
+ * (preselecting notes:read + notes:write + memory:read + memory:write; any of them can be
+ * unchecked there), receives the code on a loopback callback, and writes the client ID
+ * and refresh token to a 0600 file. Pass --read-only-knowledge to request knowledge
+ * reading without writing. Existing tokens never gain scopes: re-run this to change them.
  * Nothing secret is printed. Copy the values into the Hermes profile's .env as
  * RECALLOOM_BASE_URL, RECALLOOM_CLIENT_ID and RECALLOOM_REFRESH_TOKEN.
  *   node scripts/recalloom-provider-authorize.mjs https://your-recalloom.example [out.json]
@@ -12,10 +14,12 @@ import {createHash,randomBytes} from 'node:crypto';
 import {writeFileSync,chmodSync} from 'node:fs';
 import {spawn} from 'node:child_process';
 
-const base=(process.argv[2]??'').replace(/\/$/,'');
-const out=process.argv[3]??'recalloom-provider-credentials.json';
-if(!/^https?:\/\//.test(base)){console.error('usage: node scripts/recalloom-provider-authorize.mjs <recalloom-url> [out.json]');process.exit(2);}
-const scope=process.env.RECALLOOM_PROVIDER_SCOPE??'notes:read memory:read memory:write';
+const readOnlyKnowledge=process.argv.includes('--read-only-knowledge');
+const args=process.argv.slice(2).filter(a=>a!=='--read-only-knowledge');
+const base=(args[0]??'').replace(/\/$/,'');
+const out=args[1]??'recalloom-provider-credentials.json';
+if(!/^https?:\/\//.test(base)){console.error('usage: node scripts/recalloom-provider-authorize.mjs <recalloom-url> [out.json] [--read-only-knowledge]');process.exit(2);}
+const scope=process.env.RECALLOOM_PROVIDER_SCOPE??(readOnlyKnowledge?'notes:read memory:read memory:write':'notes:read notes:write memory:read memory:write');
 const verifier=randomBytes(32).toString('base64url'),challenge=createHash('sha256').update(verifier).digest('base64url'),state=randomBytes(16).toString('hex');
 
 const server=http.createServer();

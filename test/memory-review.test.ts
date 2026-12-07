@@ -5,7 +5,7 @@ import {forgetMemoryEntry,memoryEntryHistory,withdrawMemoryEntry} from '../src/m
 import {exportMemorySnapshot,importMemorySnapshot} from '../src/memory/snapshot.js';
 import {oauthMemoryAccess,revokeMemoryGrant} from '../src/memory/auth.js';
 import {listScenes} from '../src/memory/scenes.js';
-import {renderContext,renderScenes} from '../src/memory/recall.js';
+import {renderContext,renderScenes,renderKnowledge} from '../src/memory/recall.js';
 import {memoryFixture,memoryErr as err} from './memory-fixture.js';
 
 /* Regression tests for the pre-handoff security and correctness review. */
@@ -139,10 +139,10 @@ test('a batch naming a scene always sees that scene\'s rules as candidates',asyn
 
 test('recall framing is English while stored multilingual text remains unchanged',()=>{
  const rendered=renderContext([{id:'fixture',semanticRevision:1,section:'memory',type:'fact',title:'服务器配置',subjectId:null,normativeForce:'none',content:'内存 16GB'}],
- [{id:'doc',name:'部署手册',folder:null}],'',[{id:'scene',name:'项目甲'}]);
+ renderKnowledge([{id:'doc',name:'部署手册',path:'/部署手册',revision:1,score:0.8}],256).lines,'',[{id:'scene',name:'项目甲'}]);
  assert.match(rendered,/## Relevant memories/);
  assert.match(rendered,/## Ambiguous continuation target/);
- assert.match(rendered,/## Potentially relevant knowledge documents/);
+ assert.match(rendered,/## Knowledge pointers \(not content/);
  assert.match(rendered,/服务器配置: 内存 16GB/);
  assert.match(rendered,/部署手册/);
  assert.match(rendered,/项目甲/);

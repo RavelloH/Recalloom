@@ -24,7 +24,8 @@ OAuth 范围：`notes:read`、`notes:write`、`memory:read`、`memory:write`。�
 | --- | --- | --- |
 | 知识库读写（默认） | `notes:read notes:write` | 现有 MCP 客户端，行为不变 |
 | 知识库只读 | `notes:read` | |
-| 记忆 Provider | `notes:read memory:read memory:write` | Hermes 记忆 Provider：可读知识、只写记忆 |
+| 记忆 Provider | `notes:read memory:read memory:write` | Hermes 记忆 Provider（只读知识）：可读知识、记忆只经归纳写入 |
+| 记忆 Provider + 知识维护 | 全部四项 | Hermes 授权脚本的默认请求：主 Agent 可自主维护知识库 |
 | 完整访问 | 全部四项 | |
 
 撤销单个 OAuth 授权只隔离该客户端（包括正在进行的写入），不影响其他客户端。撤回、恢复、永久遗忘、场景删除与备份导入导出只对网页登录的所有者开放。
@@ -43,21 +44,24 @@ pnpm exec wrangler vectorize create-metadata-index recalloom-memory --property-n
 
 ## Provider REST API
 
-位于既有 OAuth 资源之下：`<origin>/mcp/provider/v1/`，与 MCP 使用同一令牌 audience；无令牌请求直接返回 401，不会回落到网页 Cookie 认证。请求体为 JSON，上限 64 KB，响应 `no-store`。
+位于既有 OAuth 资源之下：`<origin>/mcp/provider/v1/`，与 MCP 使用同一令牌 audience；无令牌请求直接返回 401，不会回落到网页 Cookie 认证。请求体为 JSON，上限 64 KB（`knowledge/call` 与 MCP 一致为 4 MB），响应 `no-store`。
 
 | 端点 | 权限 | 说明 |
 | --- | --- | --- |
 | `GET capabilities` | 任意 | 协议版本、索引是否可用、默认预算 |
-| `POST context/search` | `memory:read` | 自动召回：`query`、`previousMessage?`、`sessionId?`、`sceneIds?`、`exclude?`（`entryId@semanticRevision`）、`budgetTokens?`（默认 2500）、`deadlineMs?`（默认 1500）。返回 `items`、`knowledge`（仅入口，需 `notes:read`）、`scenes`、`sceneChoices`、`degraded`、`rendered` |
+| `POST context/search` | `memory:read` | 自动召回：`query`、`previousMessage?`、`sessionId?`、`sceneIds?`、`exclude?`（`entryId@semanticRevision`）、`knowledgeExclude?`（`recordId@revision`）、`budgetTokens?`（默认 2500，仅 Memory）、`knowledgeBudgetTokens?`（默认 256，独立）、`deadlineMs?`（默认 1500）。返回 `items`、`knowledge`（知识入口，需 `notes:read`）、`scenes`、`sceneChoices`、`degraded`、`budget`、`rendered` |
 | `POST interactions/append` | `memory:write` | 上传过滤后的消息：`sessionId`、`messages[]{hostId, seq, role: user\|assistant\|observed\|external, text, at, timeZone}`。按稳定 `hostId` 幂等；同一 ID 内容不同返回 409 |
 | `POST mutations/candidates` | `memory:write` | 为会话的下一批未处理消息返回 `candidateSetId` 与服务端构建的 `prompt`（直接交给辅助模型） |
 | `POST mutations/commit` | `memory:write` | `{candidateSetId, reply}`：提交模型原始回复。同一候选集幂等；`409 STALE_CANDIDATES` 时重新获取候选；`422 CURATOR_OUTPUT_INVALID` 表示回复不可解析 |
 | `GET mutations/:id` | `memory:read` | 提交回执 |
 | `GET scenes/:id` | `memory:read` | 场景、Checkpoint 与成员 |
+| `POST knowledge/search` | `notes:read` | 紧凑知识搜索：`query`、`limit?`（默认 5，最多 10）、`folderId?`、`mode?`。每条返回短 ID、完整路径、revision、行范围与不超过 240 字的摘录 |
+| `POST knowledge/call` | 依操作 | `{operation, args}`：执行同名 MCP 知识工具（全部非 Memory 工具），沿用 MCP 的授权、校验、错误码与 `retryable`。工具层错误以 HTTP 200 `{error}` 返回，成功为 `{result}`。`read_record` 未指定 `maxLines` 时默认 400 行；结果超过 60,000 字符返回 `RESULT_TOO_LARGE` |
+| `POST knowledge/help` | `notes:read` | 无参数时列出可用操作及是否写入、当前授权是否可用；带 `operation` 时返回其参数 JSON Schema 与说明 |
 
 错误码：401 未授权/已撤销，403 权限不足，404 不存在（跨授权域与已遗忘不可区分），409 版本或幂等冲突，422 输入无效，503 临时故障。
 
-召回规则：每个真实用户轮次最多一次 embedding，同时查询记忆与知识两个索引；所有向量命中都回 D1 校验状态与授权，撤回或遗忘的内容不会返回。`must_not` 约束总会注入；会话当前场景的 Checkpoint 与其引用的约束会注入；没有已知场景的短句（如“继续”）只返回候选目标，提示先向用户确认。相似度门槛只用于减少噪声，不作为“有无答案”的依据。
+召回规则：每个真实用户轮次最多一次 embedding，同时查询记忆与知识两个索引；知识只给入口（完整路径 + 短 ID@revision），最多 3 个，使用独立的 256 token 预算（按实际渲染文本计，含标题行），不注入摘要或正文，不占用 Memory 预算；向量来自旧 revision 的文档不会作为入口出现；所有向量命中都回 D1 校验状态与授权，撤回或遗忘的内容不会返回。`must_not` 约束总会注入；会话当前场景的 Checkpoint 与其引用的约束会注入；没有已知场景的短句（如“继续”）只返回候选目标，提示先向用户确认。相似度门槛只用于减少噪声，不作为“有无答案”的依据。
 
 归纳协议：模型只能通过候选短句柄（`c1`）与消息编号引用对象；真实 ID、版本、授权与时间换算由服务端决定。无法安全执行的操作逐条转为“暂缓判断”，不会导致整批失败；暂缓项在后续批次随新证据重新评估，三次或 14 天后自动放弃（证据保留）。已处理且未被任何记忆引用的对话文本 30 天后由定时任务清理；未处理的不会被清理。
 
@@ -69,10 +73,18 @@ pnpm exec wrangler vectorize create-metadata-index recalloom-memory --property-n
    ```bash
    node scripts/recalloom-provider-authorize.mjs https://your-recalloom.example
    ```
-2. 将生成文件中的 `RECALLOOM_BASE_URL`、`RECALLOOM_CLIENT_ID`、`RECALLOOM_REFRESH_TOKEN` 写入目标 Hermes profile 的 `.env`，然后删除该文件。可选：`RECALLOOM_TIME_ZONE`（默认 UTC）、`RECALLOOM_PREFETCH_TIMEOUT`（默认 3 秒，接受 0.5–8 秒的小数；非法值回退默认）、`RECALLOOM_CURATOR_PROVIDER`/`RECALLOOM_CURATOR_MODEL`（默认 `gemini` / `gemini-3.8-flash`，推理强度 low）。
+2. 将生成文件中的 `RECALLOOM_BASE_URL`、`RECALLOOM_CLIENT_ID`、`RECALLOOM_REFRESH_TOKEN` 写入目标 Hermes profile 的 `.env`，然后删除该文件。可选：`RECALLOOM_TIME_ZONE`（默认 UTC）、`RECALLOOM_PREFETCH_TIMEOUT`（默认 3 秒，接受 0.5–8 秒的小数；非法值回退默认）、`RECALLOOM_RECALL_INDICATOR`（默认 false，仅控制聊天通知）、`RECALLOOM_CURATOR_PROVIDER`/`RECALLOOM_CURATOR_MODEL`（默认 `gemini` / `gemini-3.8-flash`，推理强度 low）。
 3. 将 `integrations/hermes/recalloom` 复制到 `$HERMES_HOME/plugins/recalloom`，在该 profile 的配置中设置 `memory.provider: recalloom`，重启 Hermes。
 
+**Provider 设置**：Hermes 的 Memory Provider 配置面板支持 Recall indicator（布尔开关，默认关闭）和 Prefetch timeout（0.5–8 秒，默认 3 秒），以及已有连接、时区和 Curator 设置。非敏感配置保存到当前 profile 的 `$HERMES_HOME/recalloom.json`；对应 JSON 字段优先，环境变量仅作为未配置字段的兼容默认值（显式 false 不被覆盖）。OAuth refresh token 继续由 Hermes profile 密钥机制管理，不经面板写入 JSON。修改后需重新初始化 Provider；运行中 gateway 可能需要重启。关闭通知不会关闭记忆召回、去重或归纳。
+
 行为：每轮对话先写入 profile 内的本地 SQLite（`$HERMES_HOME/recalloom/outbox.sqlite3`），再由插件自己的后台线程上传与归纳，不占用 Hermes 的共享后台队列；满 5 轮、空闲 60 秒、约 8k token、压缩前、会话结束或调用 `recalloom_remember` 时触发一批。模型回复在提交前持久化，网络重试不会重复调用模型。cron、flush、子代理会话与机器人发言不读不写。轮换后的刷新令牌保存在 `$HERMES_HOME/recalloom/token.json`（0600）。
+
+**知识协作（V1.1）**：主 Agent 通过 3 个工具使用知识库，能力与 MCP 对齐而不逐个注册 40 余个工具：`recalloom_knowledge_search`（紧凑搜索）、`recalloom_knowledge`（`{operation, args}`，执行同名 MCP 知识工具）、`recalloom_knowledge_help`（按需返回某操作的参数）。Memory 写入工具不经此入口开放，正式 Memory 仍只由 Curator 归纳。可能产生写入的操作只在新连接上发送一次；无回执时返回 `OUTCOME_UNKNOWN`，要求先回读再决定是否重试。授权时返回的 scope 保存在 `token.json`，下一次初始化据此选择系统提示与工具：有 `notes:write` 时提示 Agent 自主沉淀知识、遵循文件夹说明与 README 的组织规范、可自主创建与重组文件夹并事后告知用户，永久删除仍需预览与用户明确同意；只有 `notes:read` 时只提示搜索与阅读；无 `notes:read` 时不注册知识工具。scope 未知（首次运行、尚未刷新令牌）时按只读处理，服务端始终独立校验。自动召回的知识入口按 `recordId@revision` 记录在本地 outbox，与 Memory 去重账本分开，上下文被替换（压缩、重置、分支）时一并清空。每轮最多发送最近注入的 300 个知识版本引用；更早的入口可能再次被召回，重新注入后移至窗口最新端。该限制避免无限增长的请求，不承诺超长会话完全无重复。
+
+`token.json` 同时保存访问令牌及其过期时间，新进程（如 CLI 单次会话、重启）无需再刷新；同一 profile 被多个进程使用时（gateway 与 CLI），刷新失败会先重读文件采用对方已轮换的令牌再重试一次。授权后的第一个会话若尚无缓存 scope，初始化时会同步刷新一次（最多 2.5 秒）以选择正确的提示。插件在 gateway 进程内加载后会一直使用内存中的模块：更新插件文件后需重启 gateway 才会生效（初始化日志 `Recalloom provider <build> initialized` 可确认加载的版本）。归纳线程使用独立连接，不会占用每轮召回的连接；会话结束时若归纳模型调用尚未返回，本地 outbox 保持打开，回复照常保存，不会重复调用模型；归纳线程实际退出时负责关闭其 SQLite outbox 和连接，正常关闭与延迟关闭使用同一资源归属。不同客户端或 profile 必须各自使用独立授权，共用一个刷新令牌会因轮换互相失效。
+
+既有授权不会自动获得 `notes:write`；需要 Agent 维护知识时重新运行授权脚本（默认请求全部四项，同意页可取消勾选；`--read-only-knowledge` 只请求知识读取），并更新 profile 的 `RECALLOOM_CLIENT_ID` 与 `RECALLOOM_REFRESH_TOKEN`。
 
 停用：把 `memory.provider` 改回原值即可，本地 outbox 保留，重新启用后继续上传。撤销访问：在 Recalloom 设置页撤销对应 OAuth 授权。
 
@@ -95,7 +107,7 @@ pnpm exec wrangler vectorize create-metadata-index recalloom-memory --property-n
 
 ### Index publication and recall deadlines
 
-Memory migration 0036 adds durable per-generation embedding, upload and verification checkpoints. Existing Memory manifests are retained for retirement while a new verified generation is queued; Knowledge indexes are unchanged. An accepted Vectorize mutation is not publication. Reads confirm the new generation before publication and confirm absence before removing garbage responsibility. In-flight orphan uploads have a one-hour grace period. Recall validates vector IDs against the live manifest; published ANN hits are merged with a bounded literal candidate pool of up to 100 recent unpublished entries (at most 20 matches). Explicit named matches or multiple literal matches can be included without inventing an ANN score; the normal context budget still applies. If there is no valid ANN hit, the existing bounded literal fallback reads current text. Final hydration and scope/grant revalidation share a D1 read batch, and OAuth scope and grant lookup use a single query. Known future or expired validity intervals are excluded from ordinary current recall; mandatory global rules and applicable scene references bypass ordinary ANN ranking and soft context budgets. Any resulting budget overflow is reported. The server uses one overall recall deadline and returns a deadline-exceeded degradation without late content. The Hermes provider defaults to a 3 s wall-clock prefetch budget, configurable per profile via RECALLOOM_PREFETCH_TIMEOUT (seconds, 0.5–8; invalid values fall back to 3). It reserves 0.3 s for transport, with the server deadline bounded to 200–5000 ms (default 2700 ms); the Hermes host may impose its own outer timeout. The provider limits outstanding requests and discards late replies. DNS and already-running network operations may finish later; they cannot inject their results into a later turn.
+Memory migration 0036 adds durable per-generation embedding, upload and verification checkpoints. Existing Memory manifests are retained for retirement while a new verified generation is queued; Knowledge indexes are unchanged. An accepted Vectorize mutation is not publication. Reads confirm the new generation before publication and confirm absence before removing garbage responsibility. In-flight orphan uploads have a one-hour grace period. Recall validates vector IDs against the live manifest; published ANN hits are merged with a bounded literal candidate pool of up to 100 recent unpublished entries (at most 20 matches). Explicit named matches or multiple literal matches can be included without inventing an ANN score; the normal context budget still applies. If there is no valid ANN hit, the existing bounded literal fallback reads current text. Final hydration and scope/grant revalidation share a D1 read batch, and OAuth scope and grant lookup use a single query. Known future or expired validity intervals are excluded from ordinary current recall; mandatory global rules and applicable scene references bypass ordinary ANN ranking and soft context budgets. Any resulting budget overflow is reported. The server uses one overall recall deadline and returns a deadline-exceeded degradation without late content. The Hermes provider defaults to a 3 s wall-clock prefetch budget, configurable per profile via prefetch_timeout in recalloom.json or the RECALLOOM_PREFETCH_TIMEOUT environment fallback (seconds, 0.5–8; invalid values fall back to 3). It reserves 0.3 s for transport, with the server deadline bounded to 200–5000 ms (default 2700 ms); the Hermes host may impose its own outer timeout. The provider limits outstanding requests and discards late replies. DNS and already-running network operations may finish later; they cannot inject their results into a later turn.
 
 ### 形成依据与原始证据
 
@@ -109,3 +121,11 @@ Memory migration 0036 adds durable per-generation embedding, upload and verifica
 The regular MCP interface exposes memory_list, memory_read, memory_history, memory_search, memory_scene_list and memory_scene_read under memory:read. memory_create, memory_update, memory_reinforce and memory_invalidate additionally require memory:write. Direct writes require a stable requestId and evidenceText (an actual explicit user statement, attested by the authorized client, not an independently verified transcript); existing entry mutations require expectedStateRevision. A repeated identical request returns the original receipt. Corrections, supersession and retirement preserve audit history. The server derives grant, actor and source ID, and uses the existing mutation and index pipeline. Memory search returns memory only; use the separate knowledge search for documents. Existing grants are not expanded automatically.
 
 Owner-only Web boundaries remain: raw evidence bodies, withdrawal and restoration, permanent forgetting, scene lifecycle changes, memory diagnostics and snapshots. The current MCP direct write path registers evidence before the mutation; if a mutation fails, uncited evidence can remain. Do not submit unnecessary private text.
+
+### Short IDs
+
+Every MCP and Provider ID argument accepts a full UUID or a unique prefix of at least 8 hex characters (git-style). Prefixes are expanded before strict validation, only in fields that the tool schema declares as UUIDs; a full UUID never triggers a lookup. Expansion is one D1 round trip of primary-key range scans (`id >= p AND id < p||'g'`, never LIKE) over records, folders, tasks, feed items and smart collections for knowledge tools, or the owner's Memory entries and scenes for Memory tools. Several matches return `AMBIGUOUS_ID` with the full candidates; none returns `ID_NOT_FOUND`. JSON tool results keep full IDs. Model-facing rendered text (recall blocks, memory_search `rendered`, Provider knowledge search) uses 8-character prefixes, lengthened only to separate IDs that collide within the same response. Display IDs are computed locally with no D1 round trip (a cross-region D1 round trip measured about 200 ms on staging); a prefix that is ambiguous library-wide (about N/2^32 per ID) is caught on input as `AMBIGUOUS_ID` with the full candidates. Durable WikiLinks written into documents must use full UUIDs.
+
+Exceptions and compatibility: `mutate_tasks` `taskId` and `beforeTaskId` accept a full task UUID or a `clientId` from the same batch, not a prefix, because a short hex `clientId` would be indistinguishable from a prefix. Tools whose schema contains UUID fields advertise a prefix pattern instead of `format: uuid` and validate after expansion, so malformed arguments to those tools return a tool result with `isError` and `INVALID_ARGUMENT` details rather than a JSON-RPC `-32602` protocol error. Older knowledge vectors without `revision` metadata cannot be checked for staleness and remain eligible as pointers; current indexing always records the revision.
+
+Memory 短 ID 解析使用已验证的访问作用域，并在同一 D1 batch 中重新检查授权/epoch；已撤回条目不进入候选或歧义详情。已归档但可读取的场景保持可见。完整 UUID 不增加短 ID 查询。
