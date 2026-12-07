@@ -9,6 +9,10 @@ import {embed} from '../src/indexing.js';
 import {contextSearch} from '../src/memory/recall.js';
 
 const token=process.env.CLOUDFLARE_API_TOKEN,indexName='recalloom-memory-dev';
+// Exact mode isolates relevance/ranking from managed ANN's asynchronous publication.
+// It still uses real Workers AI embeddings and the same D1/index/recall code.
+const backend=process.env.MEMORY_EVAL_VECTOR_BACKEND??'cloud';
+assert.ok(backend==='cloud'||backend==='exact','unknown evaluation backend');
 assert.ok(token,'CLOUDFLARE_API_TOKEN required');
 const api=async(path:string,init:RequestInit={})=>{
  const r=await fetch('https://api.cloudflare.com/client/v4'+path,{...init,headers:{authorization:'Bearer '+token,...init.headers},signal:AbortSignal.timeout(20_000)});
@@ -19,9 +23,22 @@ const accounts=await api('/accounts') as {id:string}[];
 const account=process.env.CLOUDFLARE_ACCOUNT_ID??(accounts.length===1?accounts[0]!.id:undefined);
 assert.ok(account,'set CLOUDFLARE_ACCOUNT_ID if there are multiple accounts');
 const base='/accounts/'+account+'/vectorize/v2/indexes/'+indexName;
-const idx=await api(base);
-assert.equal(idx.name,indexName);
-const vz=(op:string,body:unknown,ndjson=false)=>api(base+'/'+op,{method:'POST',headers:{'content-type':ndjson?'application/x-ndjson':'application/json'},body:ndjson?body as string:JSON.stringify(body)});
+if(backend==='cloud'){const idx=await api(base);assert.equal(idx.name,indexName);}
+type TestVector={id:string;values:number[];metadata:{scope:string}};
+const exactVectors=new Map<string,TestVector>();
+function cosine(a:number[],b:number[]){
+ let dot=0,x=0,y=0;for(let i=0;i<a.length;i++){dot+=a[i]!*b[i]!;x+=a[i]!**2;y+=b[i]!**2;}
+ return dot/Math.sqrt(x*y);
+}
+async function vz(op:string,body:unknown,ndjson=false):Promise<any>{
+ if(backend==='cloud')return api(base+'/'+op,{method:'POST',headers:{'content-type':ndjson?'application/x-ndjson':'application/json'},body:ndjson?body as string:JSON.stringify(body)});
+ if(op==='upsert'){for(const line of (body as string).split('\n')){const v=JSON.parse(line) as TestVector;exactVectors.set(v.id,v);}return {};}
+ if(op==='get_by_ids')return (body as {ids:string[]}).ids.flatMap(id=>exactVectors.has(id)?[exactVectors.get(id)!]:[]);
+ if(op==='delete_by_ids'){for(const id of (body as {ids:string[]}).ids)exactVectors.delete(id);return {};}
+ assert.equal(op,'query');const q=body as {vector:number[];topK:number;filter:{scope:string}};
+ const matches=[...exactVectors.values()].filter(v=>v.metadata.scope===q.filter.scope).map(v=>({...v,score:cosine(q.vector,v.values)})).sort((a,b)=>b.score-a.score).slice(0,q.topK);
+ return {matches,count:matches.length};
+}
 const f=memoryFixture(),scope='eval-v12-'+crypto.randomUUID(),a={scopeId:scope,scopeEpoch:1,actorId:'synthetic-evaluator'};
 f.sql.prepare('INSERT INTO memory_scopes(id,owner_id,created_at) VALUES(?,?,?)').run(scope,scope,new Date().toISOString());
 const ids=new Set<string>();let calls=0;
@@ -69,7 +86,7 @@ try{
   const receipt=await commitCandidates(f.env,a,{candidateSetId:set.candidateSetId!,reply:JSON.stringify({ops:[{op:'create',type:'episode',title,content:body,sourceIds:['m2']}]})});
   assert.equal(receipt.items.length,1);entries.push(receipt.items[0]!.id);
  }
- console.log('synthetic scope',scope,'reports',entries.length);
+ console.log('backend',backend,'synthetic scope',scope,'reports',entries.length);
  const deadline=Date.now()+waitBudget('MEMORY_EVAL_INDEX_WAIT_MS',150_000);
  while(f.count('memory_index_jobs',"state<>'done'")&&Date.now()<deadline){
   await processMemoryIndexJobs(f.env,10,Math.min(deadline,Date.now()+50_000));
@@ -100,7 +117,7 @@ try{
   if(!ok)failures++;
   console.log(ok?'PASS':'MISS',i+1,'score',hit?.score,'degraded',r.degraded.join(','),'returned',r.items.map(x=>x.title).join('; '),'ms',Math.round(lat.at(-1)!));
  }
- lat.sort((x,y)=>x-y);console.log(JSON.stringify({hits:cases.length-failures,total:cases.length,embeddingCalls:calls,p50:Math.round(lat[Math.floor(lat.length/2)]!),max:Math.round(lat.at(-1)!)}));
+ lat.sort((x,y)=>x-y);console.log(JSON.stringify({backend,hits:cases.length-failures,total:cases.length,embeddingCalls:calls,p50:Math.round(lat[Math.floor(lat.length/2)]!),max:Math.round(lat.at(-1)!)}));
 }finally{
  try{
   if(ids.size){
@@ -111,4 +128,4 @@ try{
   }
  }finally{f.sql.close();}
 }
-assert.ok(failures<=1,'at least 90% independent report ANN recall required');
+assert.ok(failures<=1,'at least 90% independent report vector recall required');
