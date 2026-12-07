@@ -10,6 +10,7 @@ import {loadScenes,insertScene,attachMembers,patchCheckpoint} from './scenes.js'
 import type {ReceiptItem} from './store.js';
 import {estimateTokens} from './recall.js';
 import {intervalSchema} from './time.js';
+import {evaluateOperation,type PolicyTarget} from './evidence-policy.js';
 
 /* Provider-driven curation: append filtered interactions -> request candidates (server
  * builds the prompt) -> the Provider's auxiliary model replies -> commit. The candidate
@@ -17,7 +18,7 @@ import {intervalSchema} from './time.js';
  * memory changes, deferred items, processed marks, session watermark and receipt. */
 
 const ROLE_BASIS={user:['interaction','user-stated'],assistant:['interaction','assistant-reported'],observed:['observation','observed'],external:['interaction','external-reported']} as const;
-const BASIS_ROLE:Record<string,CuratorSource['role']>={'user-stated':'user','user-corrected':'user',observed:'observed','assistant-reported':'assistant','external-reported':'external',inferred:'assistant'};
+const BASIS_ROLE:Record<string,CuratorSource['role']>={'user-stated':'user','user-corrected':'user',observed:'observed','assistant-reported':'assistant','external-reported':'external',inferred:'inferred'};
 const RECALL_BLOCK=/<recalloom-memory>[\s\S]*?<\/recalloom-memory>/g;
 const BATCH_TOKENS=8000,CANDIDATE_TOKENS=1200,MAX_CANDIDATES=12,CANDIDATE_TTL_MS=3600_000,DEFER_OFFERS=3,DEFER_MAX_AGE_MS=14*86400_000;
 
@@ -63,7 +64,7 @@ export async function appendInteractions(env:Env,a:MemoryAccess,raw:unknown){
  return {sessionId:input.sessionId,accepted:fresh.length,duplicates:usable.length-fresh.length,skippedEmpty:rows.length-usable.length,capturedSeq:maxSeq};
 }
 
-type SourceRow={id:string;basis:string;content:string;observed_at:string;time_zone:string|null;seq:number|null};
+type SourceRow={id:string;basis:string;content:string;observed_at:string;time_zone:string|null;seq:number|null;actor_id?:string};
 type EntryRow={id:string;type:string;title:string;subject_id:string|null;attribute_key:string|null;cardinality:string;normative_force:string;state_revision:number;content:string;time_json:string};
 const SELECT_CANDIDATE=`SELECT e.id,e.type,e.title,e.subject_id,e.attribute_key,e.cardinality,e.normative_force,e.state_revision,r.content,a.time_json
  FROM memory_entries e JOIN memory_revisions r ON r.scope_id=e.scope_id AND r.entry_id=e.id AND r.semantic_revision=e.semantic_revision
@@ -158,7 +159,7 @@ const commitInput=z.object({candidateSetId:z.string().uuid(),reply:z.string().ma
 export async function commitCandidates(env:Env,a:MemoryAccess,raw:unknown){
  const input=commitInput.parse(raw);await requireScope(env,a);
  const set=await q(env,'SELECT * FROM memory_candidate_sets WHERE scope_id=? AND id=?',a.scopeId,input.candidateSetId)
-  .first<{actor_id:string;grant_id:string|null;session_id:string;source_ids:string;handles:string;expires_at:string;committed_mutation:string|null}>();
+  .first<{actor_id:string;grant_id:string|null;session_id:string;source_ids:string;handles:string;prompt_version:string;expires_at:string;committed_mutation:string|null}>();
  // Another client's set is indistinguishable from a missing one.
  if(!set||set.grant_id!==(a.grantId??null))throw new MemoryError('CANDIDATES_NOT_FOUND');
  const mutationId='cs:'+input.candidateSetId;
@@ -167,6 +168,9 @@ export async function commitCandidates(env:Env,a:MemoryAccess,raw:unknown){
   if(saved)return {...JSON.parse(saved.receipt_json) as Receipt,replayed:true};
  }
  if(set.expires_at<now())throw new MemoryError('STALE_CANDIDATES');
+ // A reply written under another protocol version is never read under this one's
+ // rules: the client rebuilds the batch (once) with the current prompt.
+ if(set.prompt_version!==CURATOR_PROMPT_VERSION)throw new MemoryError('STALE_CANDIDATES');
  const meta=JSON.parse(set.source_ids) as {batch:string[];deferred:string[];messages:Record<string,string>};
  const {scenes:sceneMeta={},...handles}=JSON.parse(set.handles) as Record<string,{id:string;stateRevision:number}>&{scenes?:Record<string,{id:string;name:string;kind:'persistent'|'goal';checkpointRevision:number|null}>};
  const offered:CuratorScene[]=Object.entries(sceneMeta).map(([handle,s])=>({handle,...s,goalStatus:null,checkpoint:null}));
@@ -175,13 +179,23 @@ export async function commitCandidates(env:Env,a:MemoryAccess,raw:unknown){
  const live=await loadScenes(env,a.scopeId,"AND s.status<>'archived' LIMIT 500");
  const sceneHandles:CuratorScene[]=[...offered,...live.filter(s=>!offered.some(o=>o.id===s.id)).map((s,i)=>({handle:'~'+i,id:s.id,name:s.name,kind:s.kind,
   goalStatus:s.goalStatus,checkpointRevision:s.checkpoint?.stateRevision??null,checkpoint:null}))];
- const realSourceIds=Object.values(meta.messages);
- const sourceRows=(await q(env,'SELECT id,basis,content,observed_at,time_zone,seq FROM memory_sources WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))',
-  a.scopeId,JSON.stringify(realSourceIds)).all<SourceRow>()).results;
+ const realSourceIds=Object.values(meta.messages),entryIds=Object.values(handles).map(h=>h.id);
+ // One round trip: cited sources, and the real state of every offered memory. The model's
+ // view of a candidate is never trusted to decide what evidence may change it.
+ const [sourceResult,entryResult,evidenceResult]=await env.DB.batch([
+  q(env,'SELECT id,basis,content,observed_at,time_zone,seq,actor_id FROM memory_sources WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify(realSourceIds)),
+  q(env,'SELECT id,type,freshness FROM memory_entries WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify(entryIds)),
+  q(env,`SELECT v.entry_id,v.source_id,s.basis,s.actor_id,
+   (SELECT r.actor_id FROM memory_revisions r WHERE r.scope_id=v.scope_id AND r.entry_id=v.entry_id AND r.semantic_revision=1) AS creator FROM memory_evidence v JOIN memory_sources s ON s.scope_id=v.scope_id AND s.id=v.source_id
+   WHERE v.scope_id=? AND v.entry_id IN (SELECT value FROM json_each(?))`,a.scopeId,JSON.stringify(entryIds))]);
+ const sourceRows=sourceResult!.results as SourceRow[];
+ const entryMeta=new Map((entryResult!.results as {id:string;type:string;freshness:string}[]).map(r=>[r.id,r]));
+ const evidenceRows=evidenceResult!.results as {entry_id:string;source_id:string;basis:string;actor_id:string;creator:string|null}[];
  const byReal=new Map(sourceRows.map(s=>[s.id,s]));
  const sources:CuratorSource[]=Object.entries(meta.messages).filter(([,real])=>byReal.has(real))
   .map(([handle,real])=>{const s=byReal.get(real)!;return {id:handle,role:BASIS_ROLE[s.basis]??'assistant',text:s.content,at:s.observed_at,timeZone:s.time_zone??'UTC'};});
- const candidates:CuratorCandidate[]=Object.entries(handles).map(([handle,h])=>({handle,id:h.id,stateRevision:h.stateRevision,type:'',title:'',content:'',subjectId:null,attributeKey:null,
+ const candidates:CuratorCandidate[]=Object.entries(handles).map(([handle,h])=>({handle,id:h.id,stateRevision:h.stateRevision,type:entryMeta.get(h.id)?.type??'',
+  freshness:entryMeta.get(h.id)?.freshness??'verified',title:'',content:'',subjectId:null,attributeKey:null,
   cardinality:'none',normativeForce:'none',validity:{start:{kind:'unknown'},end:{kind:'unknown'},precision:'unknown'}}));
  const emptyCommit=async(bind:(ts:string,items?:ReceiptItem[])=>D1PreparedStatement[])=>{
   const ts=now(),receipt:Receipt={mutationId,items:[]};
@@ -202,9 +216,12 @@ export async function commitCandidates(env:Env,a:MemoryAccess,raw:unknown){
  const scenePlan=curatorScenePlan(parsed.scenes,parsed.checkpoints,sceneHandles,candidates,sources,plan.indexMap);
  const real=(ids:string[])=>ids.map(id=>meta.messages[id]!).filter(Boolean);
  for(const op of plan.operations)op.sourceIds=real(op.sourceIds);
+ // The domain policy on real rows: anything the store would reject is deferred here,
+ // per operation, so one disallowed proposal never fails the whole batch.
+ const allowed=enforcePolicy(plan.operations,byReal,entryMeta,evidenceRows);
  // A create that would collide with an existing current value cannot be applied blindly.
- const pre=await deferIdentityCollisions(env,a,plan.operations);
- const operations=pre.keep,deferred=[...plan.deferred,...scenePlan.deferred].map(d=>({sourceIds:real(d.sourceIds),reason:d.reason})).concat(pre.deferred);
+ const pre=await deferIdentityCollisions(env,a,allowed.keep);
+ const operations=pre.keep,deferred=[...plan.deferred,...scenePlan.deferred].map(d=>({sourceIds:real(d.sourceIds),reason:d.reason})).concat(allowed.deferred,pre.deferred);
  // Plan indexes shift when identity collisions are deferred; keep "#k" refs pointing at survivors.
  const survivors=new Map(plan.operations.map((o,i)=>[i,operations.indexOf(o)]));
  const handled=new Set(operations.flatMap(o=>o.sourceIds));
@@ -239,6 +256,26 @@ export async function commitCandidates(env:Env,a:MemoryAccess,raw:unknown){
   if(/UNIQUE constraint failed: memory_scenes|FOREIGN KEY constraint failed/i.test(String(error instanceof Error?error.message:error)))throw new MemoryError('STALE_CANDIDATES');
   throw error;
  }
+}
+
+function enforcePolicy(operations:ReturnType<typeof curatorPlan>['operations'],sources:Map<string,SourceRow>,entries:Map<string,{type:string;freshness:string}>,
+ evidence:{entry_id:string;source_id:string;basis:string;actor_id:string;creator:string|null}[]){
+ const keep:typeof operations=[],deferred:{sourceIds:string[];reason:string}[]=[];
+ for(const op of operations){
+  const cited=op.sourceIds.map(id=>{const s=sources.get(id);return s&&{id:s.id,basis:s.basis,actorId:s.actor_id??''};});
+  let target:PolicyTarget|undefined;
+  if('targetId'in op){
+   const meta=entries.get(op.targetId);
+   // A vanished target is the store's concern (not found / stale), never a policy pass.
+   if(!meta){keep.push(op);continue;}
+   const prior=evidence.filter(e=>e.entry_id===op.targetId);
+   target={type:meta.type,freshness:meta.freshness,evidence:new Set(prior.map(e=>e.source_id)),
+    creator:prior[0]?.creator??null};
+  }
+  const decision=evaluateOperation(op,cited,target);
+  if(decision.ok)keep.push(op);else deferred.push({sourceIds:op.sourceIds,reason:decision.reason});
+ }
+ return {keep,deferred};
 }
 
 async function deferIdentityCollisions(env:Env,a:MemoryAccess,operations:ReturnType<typeof curatorPlan>['operations']){

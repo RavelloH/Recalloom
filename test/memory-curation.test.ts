@@ -43,7 +43,7 @@ test('plan conversion defers what the server cannot apply safely, per operation'
  assert.deepEqual(plan.operations.map(o=>o.op+(o.op==='create'?':'+o.type:'')),['create:fact','reinforce','create:constraint']);
  assert.equal((plan.operations[0] as {reason:string}).reason,'Useful for later configuration');
  assert.equal((plan.operations[1] as {expectedStateRevision:number}).expectedStateRevision,3,'revision comes from the candidate set, never the model');
- assert.deepEqual(plan.deferred.map(d=>d.reason),['no user or observed evidence','no user or observed evidence','unknown memory handle','second operation on the same memory','cites a message outside this batch']);
+ assert.deepEqual(plan.deferred.map(d=>d.reason),['no user or observed evidence','external or inferred content is data, not evidence','unknown memory handle','second operation on the same memory','cites a message outside this batch']);
 });
 test('append is idempotent by host ID, rejects changed text, strips recalled memory blocks',async()=>{
  const f=memoryFixture();

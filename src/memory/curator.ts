@@ -1,6 +1,7 @@
 import {z} from 'zod';
 import {memoryTypes,normativeForces,memoryKeySchema,type MemoryOperation} from './model.js';
 import {normalizeDayRange,unknownInterval,intervalSchema,type Interval} from './time.js';
+import {REPORT_TYPES,isReportEntry} from './evidence-policy.js';
 
 /* Curator protocol (server-owned, versioned). The Provider forwards `prompt` to its
  * auxiliary model and posts the raw output back. The model only proposes: it refers to
@@ -10,11 +11,13 @@ import {normalizeDayRange,unknownInterval,intervalSchema,type Interval} from './
 
 export const CURATOR_PROMPT_VERSION='curator-v6';
 
-export type CuratorSource={id:string;role:'user'|'assistant'|'observed'|'external';text:string;at:string;timeZone:string};
+export type CuratorSource={id:string;role:'user'|'assistant'|'observed'|'external'|'inferred';text:string;at:string;timeZone:string};
 export type CuratorScene={handle:string;id:string;name:string;kind:'persistent'|'goal';goalStatus:string|null;checkpointRevision:number|null;
  checkpoint:{approval:string|null;verified:string[];next:string[]}|null};
 export type CuratorCandidate={handle:string;id:string;stateRevision:number;type:string;title:string;content:string;
- subjectId:string|null;attributeKey:string|null;cardinality:string;normativeForce:string;validity:Interval};
+ subjectId:string|null;attributeKey:string|null;cardinality:string;normativeForce:string;validity:Interval;
+ /** Server-side trust state; never taken from the model. Absent means verified. */
+ freshness?:string};
 
 const SYSTEM=`You maintain a user's long-term memory from new conversation messages. Output JSON only.
 Each memory is one self-contained statement (subject, attribute and value in the text), in the language of the messages.
@@ -100,7 +103,6 @@ export function parseCuratorReplyFull(reply:string){
 export const parseCuratorReply=(reply:string)=>parseCuratorReplyFull(reply).ops;
 
 export type Rejected={index:number;sourceIds:string[];reason:string};
-const STRONG=new Set(['user','observed']);
 /** Convert model operations into a domain plan. Each op is validated independently;
  * an invalid op becomes a deferred item so one bad proposal never blocks the others. */
 export function curatorPlan(rawOps:unknown[],candidates:CuratorCandidate[],sources:CuratorSource[]){
@@ -120,24 +122,35 @@ export function curatorPlan(rawOps:unknown[],candidates:CuratorCandidate[],sourc
   const op=parsed.data;
   if(op.sourceIds.some(id=>!bySource.has(id)))return reject('cites a message outside this batch');
   if(op.op==='defer')return reject(op.reason??'model deferred');
-  // Assistant or external text alone never changes memory.
-  if(!op.sourceIds.some(id=>STRONG.has(bySource.get(id)!.role)))return reject('no user or observed evidence');
+  // Roles decide what an operation may do; the domain store enforces the same policy on
+  // real source rows. External or inferred text is data. An assistant report may only
+  // record an unverified episode/experience; it never becomes a fact, rule or decision,
+  // even when a user message ("continue", "great") is cited next to it.
+  const roles=op.sourceIds.map(id=>bySource.get(id)!.role);
+  if(roles.some(r=>r==='external'||r==='inferred'))return reject('external or inferred content is data, not evidence');
+  const reported=roles.includes('assistant'),strong=roles.some(r=>r==='user'||r==='observed');
   const latest=op.sourceIds.map(id=>bySource.get(id)!).sort((a,b)=>a.at<b.at?1:-1)[0]!;
   let interval:Interval|undefined;
   try{interval='time' in op&&op.time?toInterval(op.time,latest.timeZone):undefined;}catch{return reject('unresolvable time');}
   if(op.op==='create'){
+   if(reported&&!REPORT_TYPES.has(op.type))return reject(strong?'an assistant report cannot support an authoritative memory':'no user or observed evidence');
    const keys={subjectId:key(op.subject),attributeKey:key(op.attribute),qualifierKey:key(op.qualifier)};
-   const cardinality=op.cardinality??(keys.subjectId&&keys.attributeKey?'single':'none');
+   // A reported experience keeps its project subject but never claims a single-valued identity or a rule.
+   const cardinality=reported?(op.cardinality==='multi'?'multi':'none'):op.cardinality??(keys.subjectId&&keys.attributeKey?'single':'none');
    const historical=Boolean(op.historical||(interval&&interval.end.kind==='known'&&interval.end.at<=latest.at));
    operations.push({op:'create',type:op.type,title:(op.title??op.content).slice(0,200),content:op.content,
     ...(keys.subjectId?{subjectId:keys.subjectId}:{}),...(keys.attributeKey?{attributeKey:keys.attributeKey}:{}),...(keys.qualifierKey?{qualifierKey:keys.qualifierKey}:{}),
     cardinality:cardinality==='single'&&!(keys.subjectId&&keys.attributeKey)?'none':cardinality,
-    normativeForce:op.normativeForce??'none',...(op.reason?{reason:op.reason}:{}),sourceIds:op.sourceIds,...(interval?{time:interval}:{}),historical});
+    normativeForce:reported?'none':op.normativeForce??'none',...(op.reason?{reason:op.reason}:{}),sourceIds:op.sourceIds,...(interval?{time:interval}:{}),historical});
    return;
   }
   const target=byHandle.get(op.target);
   if(!target)return reject('unknown memory handle');
   if(targeted.has(target.id))return reject('second operation on the same memory');
+  if(reported){
+   if(!isReportEntry({type:target.type,freshness:target.freshness??'verified'}))return reject('an assistant report cannot change an authoritative memory');
+   if(op.op!=='reinforce'&&op.op!=='refine')return reject('an assistant report cannot '+op.op+' a memory');
+  }
   targeted.add(target.id);
   const base={targetId:target.id,expectedStateRevision:target.stateRevision,sourceIds:op.sourceIds};
   if(op.op==='reinforce'){operations.push({op:'reinforce',...base});return;}
@@ -145,7 +158,8 @@ export function curatorPlan(rawOps:unknown[],candidates:CuratorCandidate[],sourc
    const until=interval?.end.kind==='known'?interval.end.at:undefined;
    operations.push({op:'invalidate',...base,reason:op.reason??'no longer applies',...(until?{validUntil:until}:{})});return;
   }
-  const change={...base,content:op.content,...(op.title?{title:op.title}:{}),reason:op.reason??op.op,...(op.normativeForce?{normativeForce:op.normativeForce}:{})};
+  const force=reported||isReportEntry({type:target.type,freshness:target.freshness??'verified'})?undefined:op.normativeForce;
+  const change={...base,content:op.content,...(op.title?{title:op.title}:{}),reason:op.reason??op.op,...(force?{normativeForce:force}:{})};
   if(op.op==='refine')operations.push({op:'refine',...change});
   else if(op.op==='supersede'){
    // The new state's start closes the old one; without a known start both stay unknown.
