@@ -127,12 +127,16 @@ class Outbox:
         self._q('DELETE FROM batches WHERE session=?', session)
 
     # --- injected-context ledger (dedupe only what is still in the model context) ---
-    def injected(self, session: str) -> list[str]:
-        return [r[0] for r in self._q('SELECT ref FROM injected WHERE session=? LIMIT 300', session)]
+    # Memory refs are stored as-is; knowledge pointers carry a 'k:' prefix in the same
+    # ledger, so both are cleared together when the context is replaced.
+    def injected(self, session: str, knowledge: bool = False) -> list[str]:
+        if knowledge:
+            return [r[0][2:] for r in self._q("SELECT ref FROM injected WHERE session=? AND ref LIKE 'k:%' LIMIT 300", session)]
+        return [r[0] for r in self._q("SELECT ref FROM injected WHERE session=? AND ref NOT LIKE 'k:%' LIMIT 300", session)]
 
-    def add_injected(self, session: str, refs: list[str]) -> None:
+    def add_injected(self, session: str, refs: list[str], knowledge: bool = False) -> None:
         for ref in refs:
-            self._q('INSERT OR IGNORE INTO injected(session, ref) VALUES(?,?)', session, ref)
+            self._q('INSERT OR IGNORE INTO injected(session, ref) VALUES(?,?)', session, ('k:' + ref) if knowledge else ref)
 
     def clear_injected(self, session: str) -> None:
         self._q('DELETE FROM injected WHERE session=?', session)

@@ -4,6 +4,7 @@ Real provider code and real Provider REST; only the curator model is scripted.""
 from __future__ import annotations
 
 import json
+import uuid
 import sys
 import tempfile
 from pathlib import Path
@@ -49,8 +50,50 @@ def main():
         provider.shutdown()
         token_file = Path(home) / 'recalloom' / 'token.json'
         assert token_file.exists(), 'refresh token persisted per profile'
+        assert 'notes:write' in json.loads(token_file.read_text(encoding='utf8')).get('scope', ''), 'granted scope persisted'
+        knowledge_flow(home)
     print('PASS Hermes provider live E2E: local outbox, upload, server-built prompt, commit, recall, in-context dedupe, '
-          'compression reset, search tool, token persistence')
+          'compression reset, search tool, token persistence, knowledge proxy (scope prompt, short IDs, create/read/edit, '
+          'conflict, search, help)')
+
+
+def knowledge_flow(home: str) -> None:
+    """A new session in the same profile: the cached scope selects the write prompt and the
+    knowledge proxy runs the real MCP tool definitions. Synthetic data in a unique folder."""
+    provider = RecalloomMemoryProvider(llm=scripted_model, autostart=False)
+    provider.initialize('knowledge-session', hermes_home=home, platform='cli', agent_context='primary')
+    block = provider.system_prompt_block()
+    assert 'ORGANIZATION —' in block and 'KNOWLEDGE —' in block, block
+    assert {'recalloom_knowledge', 'recalloom_knowledge_search', 'recalloom_knowledge_help'} <= {t['name'] for t in provider.get_tool_schemas()}
+
+    def tool(name, **args):
+        return json.loads(provider.handle_tool_call(name, args))
+
+    ops = {o['name']: o for o in tool('recalloom_knowledge_help')['operations']}
+    assert ops['create_record']['available'] and 'memory_create' not in ops, ops
+    id_schema = tool('recalloom_knowledge_help', operation='edit_record')['arguments']['properties']['id']
+    assert 'format' not in id_schema and '{8}' in id_schema['pattern'], id_schema
+    name = 'E2E-' + uuid.uuid4().hex[:8]
+    folder = tool('recalloom_knowledge', operation='create_folder', args={'name': name, 'description': 'Synthetic E2E data'})['result']
+    body = '# Zephyr cache\n\n' + '\n'.join(f'- shard note {i}' for i in range(450)) + '\n\nZephyr warmup uses 37 shards.'
+    created = tool('recalloom_knowledge', operation='create_record', args={'name': 'zephyr.md', 'folderId': folder['id'][:8], 'content': body})['result']
+    short = created['id'][:8]
+    read = tool('recalloom_knowledge', operation='read_record', args={'id': short})['result']
+    assert read['id'] == created['id'] and read['path'] == f'/{name}/zephyr.md' and read['returnedLines'] == 400, {k: read[k] for k in ('path', 'returnedLines')}
+    edited = tool('recalloom_knowledge', operation='edit_record', args={'id': short, 'expectedRevision': 1, 'mode': 'replace',
+                                                                        'oldText': '37 shards', 'newText': '41 shards'})['result']
+    assert edited['revision'] == 2, edited
+    stale = tool('recalloom_knowledge', operation='edit_record', args={'id': short, 'expectedRevision': 1, 'mode': 'append', 'content': 'x'})
+    assert stale['error']['code'] == 'VERSION_CONFLICT' and stale['error']['retryable'], stale
+    duplicate = tool('recalloom_knowledge', operation='create_record', args={'name': 'zephyr.md', 'folderId': folder['id']})
+    assert duplicate['error']['code'] == 'PATH_CONFLICT', duplicate
+    found = tool('recalloom_knowledge_search', query='Zephyr warmup', mode='literal')
+    assert any(i['path'] == f'/{name}/zephyr.md' and i['revision'] == 2 and len(i['id']) < 36 for i in found['items']), found
+    tail = tool('recalloom_knowledge', operation='read_record', args={'id': short, 'lineStart': 440, 'maxLines': 20})['result']
+    assert '41 shards' in tail['content'], tail
+    missing = tool('recalloom_knowledge', operation='read_record', args={'id': '0000ffff'})
+    assert missing['error']['code'] == 'ID_NOT_FOUND', missing
+    provider.shutdown()
 
 
 if __name__ == '__main__':

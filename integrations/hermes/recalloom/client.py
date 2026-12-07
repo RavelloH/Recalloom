@@ -24,10 +24,12 @@ USER_AGENT = 'recalloom-hermes-provider/1'
 
 
 class RecalloomError(Exception):
-    def __init__(self, status: int, code: str):
+    def __init__(self, status: int, code: str, message: str = '', details: Any = None):
         super().__init__(f'{status} {code}')
         self.status = status
         self.code = code
+        self.message = message
+        self.details = details
 
     @property
     def transient(self) -> bool:
@@ -41,6 +43,25 @@ def remaining(deadline: float) -> float:
     return seconds
 
 
+def _scope_list(value: Any) -> Optional[list[str]]:
+    if isinstance(value, str):
+        return sorted(set(value.split()))
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return sorted(set(value))
+    return None
+
+
+def cached_scope(path: Path, client_id: str = '') -> Optional[list[str]]:
+    """Scope persisted from the last token response, or None when unknown. No network."""
+    try:
+        saved = json.loads(path.read_text(encoding='utf8'))
+    except (OSError, ValueError):
+        return None
+    if client_id and saved.get('client_id') != client_id:
+        return None
+    return _scope_list(saved.get('scope'))
+
+
 class TokenStore:
     """Refresh token persisted per profile; the environment value is only the seed."""
 
@@ -51,17 +72,22 @@ class TokenStore:
         self._access: Optional[str] = None
         self._expires = 0.0
         self._refresh = seed_refresh
+        self.scope: Optional[list[str]] = None
         try:
             saved = json.loads(path.read_text(encoding='utf8'))
             if saved.get('client_id') == client_id and saved.get('refresh_token'):
                 self._refresh = saved['refresh_token']
+                self.scope = _scope_list(saved.get('scope'))
         except (OSError, ValueError):
             pass
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix('.tmp')
-        tmp.write_text(json.dumps({'client_id': self.client_id, 'refresh_token': self._refresh}), encoding='utf8')
+        state = {'client_id': self.client_id, 'refresh_token': self._refresh}
+        if self.scope is not None:
+            state['scope'] = ' '.join(self.scope)
+        tmp.write_text(json.dumps(state), encoding='utf8')
         try:
             os.chmod(tmp, 0o600)
         except OSError:
@@ -90,10 +116,14 @@ class TokenStore:
                 raise RecalloomError(0, 'NETWORK') from None
             self._access = data['access_token']
             self._expires = time.time() + float(data.get('expires_in', 3600))
+            scope = _scope_list(data.get('scope'))
+            scope_changed = scope is not None and scope != self.scope
+            if scope is not None:
+                self.scope = scope  # the granted scope, persisted so tools and prompt match it next session
             if data.get('refresh_token') and data['refresh_token'] != self._refresh:
                 self._refresh = data['refresh_token']
                 self._save()
-            elif not self.path.exists():
+            elif scope_changed or not self.path.exists():
                 self._save()
             return self._access
         finally:
@@ -113,7 +143,26 @@ class RecalloomClient:
         self._conn: Optional[http.client.HTTPConnection] = None
         self._conn_lock = threading.Lock()
 
-    def _send(self, method: str, path: str, data: Optional[bytes], headers: dict, deadline: float) -> tuple[int, bytes]:
+    def _send_once(self, method: str, path: str, data: Optional[bytes], headers: dict, deadline: float) -> tuple[int, bytes]:
+        """A request that may change state: sent exactly once on its own connection. A dropped
+        pooled connection cannot tell whether the server applied it, and a private connection
+        never waits behind (or blocks) recall on the shared one."""
+        cls = http.client.HTTPSConnection if self._https else http.client.HTTPConnection
+        conn = cls(self._host, self._port, timeout=remaining(deadline))
+        try:
+            conn.request(method, path, body=data, headers=headers)
+            if conn.sock is not None:
+                conn.sock.settimeout(remaining(deadline))
+            response = conn.getresponse()
+            payload = response.read()
+            return response.status, payload
+        finally:
+            conn.close()
+
+    def _send(self, method: str, path: str, data: Optional[bytes], headers: dict, deadline: float,
+              idempotent: bool = True) -> tuple[int, bytes]:
+        if not idempotent:
+            return self._send_once(method, path, data, headers, deadline)
         if not self._conn_lock.acquire(timeout=remaining(deadline)):
             raise RecalloomError(408, 'DEADLINE_EXCEEDED')
         try:
@@ -139,6 +188,8 @@ class RecalloomClient:
                     return response.status, payload
                 except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError, http.client.CannotSendRequest):
                     if fresh:  # a stale pooled connection is retried once on a new one
+                        self._conn.close()
+                        self._conn = None
                         raise
                     continue
                 except Exception:
@@ -155,8 +206,9 @@ class RecalloomClient:
                 self._conn.close()
                 self._conn = None
 
-    def call(self, method: str, path: str, body: Any = None, timeout: float = 10.0) -> Any:
-        """One request with a single transparent token refresh on 401."""
+    def call(self, method: str, path: str, body: Any = None, timeout: float = 10.0, idempotent: bool = True) -> Any:
+        """One request with a single transparent token refresh on 401 (rejected before any
+        processing, so safe even for writes). Non-idempotent requests are never re-sent."""
         deadline = time.monotonic() + timeout
         for attempt in (0, 1):
             token = self.tokens.access_token(self.base_url, remaining(deadline), force=attempt == 1)
@@ -164,17 +216,24 @@ class RecalloomClient:
             headers = {'authorization': 'Bearer ' + token, 'content-type': 'application/json',
                        'accept': 'application/json', 'user-agent': USER_AGENT}
             try:
-                status, payload = self._send(method, PROVIDER_PATH + path, data, headers, deadline)
+                if idempotent:
+                    status, payload = self._send(method, PROVIDER_PATH + path, data, headers, deadline)
+                else:
+                    status, payload = self._send(method, PROVIDER_PATH + path, data, headers, deadline, idempotent=False)
             except (OSError, http.client.HTTPException, TimeoutError):
                 raise RecalloomError(0, 'NETWORK') from None
             if status < 400:
                 return json.loads(payload.decode() or 'null')
-            code = 'HTTP_' + str(status)
+            code, message, details = 'HTTP_' + str(status), '', None
             try:
-                code = json.loads(payload.decode()).get('code', code)
+                parsed = json.loads(payload.decode())
+                if isinstance(parsed, dict):
+                    code = parsed.get('code', code)
+                    message = str(parsed.get('message') or '')[:500]
+                    details = parsed.get('details')
             except ValueError:
                 pass
             if status == 401 and attempt == 0:
                 continue
-            raise RecalloomError(status, code)
+            raise RecalloomError(status, code, message, details)
         raise RecalloomError(401, 'UNAUTHORIZED')
