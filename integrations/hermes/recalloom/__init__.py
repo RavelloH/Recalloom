@@ -146,6 +146,7 @@ class RecalloomMemoryProvider(MemoryProvider):
         self._last_recall: Optional[RecallStatus] = None
         self._lock = threading.Lock()
         self._prefetch_inflight = threading.Lock()
+        self._shutdown = False
 
     @property
     def name(self) -> str:
@@ -162,6 +163,7 @@ class RecalloomMemoryProvider(MemoryProvider):
 
     def initialize(self, session_id: str, **kwargs) -> None:
         home = Path(kwargs['hermes_home'])
+        self._shutdown = False
         self._config = _load_config(home)
         self._prefetch_timeout = _prefetch_timeout(self._config.get('prefetch_timeout'))
         self._recall_indicator = _recall_indicator(self._config.get('recall_indicator'))
@@ -192,20 +194,35 @@ class RecalloomMemoryProvider(MemoryProvider):
         # Curation gets its own connection (same token store): its uploads and candidate
         # requests must never hold the connection that the per-turn recall is waiting for.
         self._worker_client = None if self._client_override else RecalloomClient(self._client.base_url, self._client.tokens)
-        self._worker = CurationWorker(self._outbox, self._worker_client or self._client, self._llm_override or self._call_curator, spawn_context_thread)
+        outbox, worker_client = self._outbox, self._worker_client or self._client
+
+        def release_worker_resources():
+            try:
+                outbox.close()
+            finally:
+                if hasattr(worker_client, 'close'):
+                    worker_client.close()
+
+        self._worker = CurationWorker(outbox, worker_client, self._llm_override or self._call_curator,
+                                      spawn_context_thread, on_exit=release_worker_resources if self._autostart else None)
         if self._autostart:
             self._worker.start()
             self._worker.wake()  # recover anything left from a previous run
 
     def shutdown(self) -> None:
-        stopped = True
+        if self._shutdown:
+            return
+        self._shutdown = True
         if self._worker and self._autostart:
-            stopped = self._worker.stop(timeout=3.0)
-        # A curation thread still inside a model call keeps the outbox and its connection:
-        # closing them would drop the saved reply and force a second (paid) model call.
-        if self._outbox and stopped:
+            # The worker closes its own outbox and client after the current batch ends,
+            # even if this bounded join times out. A separate recall client is ours.
+            self._worker.stop(timeout=3.0)
+            if self._worker_client is not None and self._client is not None:
+                self._client.close()
+            return
+        if self._outbox is not None:
             self._outbox.close()
-        for client in (self._client, getattr(self, '_worker_client', None) if stopped else None):
+        for client in (self._client, self._worker_client):
             if client is not None and hasattr(client, 'close'):
                 client.close()
 

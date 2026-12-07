@@ -6,6 +6,8 @@ import json
 import os
 import sys
 import tempfile
+import sqlite3
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -14,6 +16,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from recalloom import RecalloomMemoryProvider  # noqa: E402
 from recalloom.client import RecalloomClient, RecalloomError, TokenStore, cached_scope  # noqa: E402
+from recalloom.store import Outbox
 from recalloom.worker import defer_all  # noqa: E402
 
 
@@ -509,6 +512,21 @@ class KnowledgeTests(unittest.TestCase):
         third = [b for _, p, b in self.server.calls if p == 'context/search'][2]
         self.assertNotIn('knowledgeExclude', third, 'a replaced context may see the pointer again')
 
+    def test_knowledge_exclusion_window_keeps_latest_300_and_refreshes_reinjected_refs(self):
+        self.init('notes:read memory:read')
+        outbox = self.provider._outbox
+        refs = [f'00000000-0000-4000-8000-{i:012d}@1' for i in range(301)]
+        outbox.add_injected('session-1', refs, knowledge=True)
+        self.assertEqual(outbox.injected('session-1', knowledge=True), refs[:0:-1])
+        outbox.add_injected('session-1', [refs[0]], knowledge=True)
+        newest = outbox.injected('session-1', knowledge=True)
+        self.assertEqual(len(newest), 300)
+        self.assertEqual(newest[0], refs[0])
+        self.assertNotIn(refs[1], newest)
+        self.assertEqual(outbox.injected('session-1'), [])
+        outbox.clear_injected('session-1')
+        self.assertEqual(outbox.injected('session-1', knowledge=True), [])
+
     def test_old_servers_without_revisions_never_receive_knowledge_exclude(self):
         self.init('notes:read memory:read')
         self.server.knowledge = [{'id': 'doc', 'name': 'a.md', 'folder': None, 'score': 0.8}]
@@ -762,14 +780,48 @@ class LifecycleTests(unittest.TestCase):
         self.assertIs(provider._worker.client.tokens, provider._client.tokens)
         provider.shutdown()
 
-    def test_shutdown_keeps_the_outbox_while_a_model_call_is_still_running(self):
-        provider = RecalloomMemoryProvider(llm=lambda p: '', autostart=True)
+    def test_shutdown_keeps_reply_and_releases_resources_after_slow_model_exits(self):
+        entered, release = threading.Event(), threading.Event()
+        server = FakeServer()
+        closed = threading.Event()
+        server.close = closed.set
+        reply = '{"ops":[]}'
+
+        def llm(prompt):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError('fixture timeout')
+            return reply
+
+        provider = RecalloomMemoryProvider(llm=llm, client=server, autostart=True)
         provider.initialize('s', hermes_home=self.home.name, platform='cli', agent_context='primary')
-        busy = provider._worker
-        busy.stop = lambda timeout=3.0: False  # still inside a curator call
-        provider.shutdown()
-        provider._outbox.ensure_session('s')  # still usable: the reply can be saved
-        busy._stop.set(); busy._wake.set()
+        worker, outbox = provider._worker, provider._outbox
+        original_stop = worker.stop
+        worker.stop = lambda timeout=3.0: original_stop(timeout=0.01)
+        try:
+            server.fail['mutations/commit'] = [RecalloomError(0, 'NETWORK')]
+            outbox.append_turn('s', [('user', 'synthetic statement')], '2026-12-07T00:00:00Z', 'UTC')
+            outbox.mark_urgent('s')
+            worker.wake()
+            self.assertTrue(entered.wait(3), 'curator fixture reached the paid call')
+            provider.shutdown()
+            self.assertFalse(closed.is_set())
+            outbox.ensure_session('s')  # still open for the pending reply
+            release.set()
+            worker._thread.join(3)
+            self.assertFalse(worker._thread.is_alive())
+            self.assertTrue(closed.is_set(), 'worker releases its client on actual exit')
+            with self.assertRaises(sqlite3.ProgrammingError):
+                outbox.ensure_session('s')
+            saved = Outbox(Path(self.home.name) / 'recalloom' / 'outbox.sqlite3')
+            try:
+                self.assertEqual(saved.batch('s')['reply'], reply, 'lost commit keeps reply for recovery without a new model call')
+            finally:
+                saved.close()
+            provider.shutdown()  # idempotent
+        finally:
+            release.set()
+            original_stop(timeout=3)
 
 
 if __name__ == '__main__':

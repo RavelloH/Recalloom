@@ -342,9 +342,13 @@ export async function runTool(env:Env,scopes:readonly string[],actor:string,name
         ? `This operation requires ${area}:read and ${area}:write. Reconnect Recalloom and approve write access on the OAuth consent page.`
         : `This operation requires ${area}:read`);
     const strict=strictJson.get(definition.schema)!;
-    const expanded=schemaHasIds(strict)?await expandShortIds(env,area==='memory'?'memory':'knowledge',strict,raw):raw;
+    // Authenticate Memory before any short-ID lookup; reuse that access for the action.
+    // Full UUIDs retain the original path (no extra lookup).
+    let access:Awaited<ReturnType<ToolContext['memory']>>|undefined;
+    const memory=async(w:boolean)=>access??=await ctx.memory(w);
+    const expanded=schemaHasIds(strict)?await expandShortIds(env,area==='memory'?'memory':'knowledge',strict,raw,()=>memory(write)):raw;
     const data=definition.schema.parse(expanded);
-    const value=await definition.action(env,actor,data,ctx);
+    const value=await definition.action(env,actor,data,{...ctx,memory});
     if(write)ctx.onWrite?.();
     return {ok:true,value};
   }catch(error) {

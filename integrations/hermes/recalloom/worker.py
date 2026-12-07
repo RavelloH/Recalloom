@@ -25,12 +25,14 @@ BACKOFF = (5, 30, 120, 600, 1800)
 
 
 class CurationWorker:
-    def __init__(self, outbox: Outbox, client: RecalloomClient, llm: LLM, spawn: Callable[..., threading.Thread]):
+    def __init__(self, outbox: Outbox, client: RecalloomClient, llm: LLM, spawn: Callable[..., threading.Thread],
+                 on_exit: Optional[Callable[[], None]] = None):
         self.outbox, self.client, self.llm = outbox, client, llm
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread = spawn(self._run, name='recalloom-curation')
         self._failures = 0
+        self._on_exit = on_exit
 
     def start(self) -> None:
         self._thread.start()
@@ -49,20 +51,28 @@ class CurationWorker:
         return not self._thread.is_alive()
 
     def _run(self) -> None:
-        while not self._stop.is_set():
-            self._wake.wait(timeout=30)
-            self._wake.clear()
-            try:
-                self.run_once()
-                self._failures = 0
-            except RecalloomError as error:
-                self._failures += 1
-                logger.info('Recalloom unavailable (%s); retrying later', error.code)
-                self._stop.wait(BACKOFF[min(self._failures, len(BACKOFF)) - 1])
-            except Exception:  # never let the thread die
-                self._failures += 1
-                logger.exception('Recalloom curation step failed')
-                self._stop.wait(BACKOFF[min(self._failures, len(BACKOFF)) - 1])
+        try:
+            while not self._stop.is_set():
+                self._wake.wait(timeout=30)
+                self._wake.clear()
+                if self._stop.is_set():
+                    break
+                try:
+                    self.run_once()
+                    self._failures = 0
+                except RecalloomError as error:
+                    self._failures += 1
+                    logger.info('Recalloom unavailable (%s); retrying later', error.code)
+                    self._stop.wait(BACKOFF[min(self._failures, len(BACKOFF)) - 1])
+                except Exception:  # never let the thread die
+                    self._failures += 1
+                    logger.exception('Recalloom curation step failed')
+                    self._stop.wait(BACKOFF[min(self._failures, len(BACKOFF)) - 1])
+        finally:
+            # The provider may have returned from a bounded shutdown while a paid model
+            # call is still running. The worker owns cleanup at its actual exit.
+            if self._on_exit is not None:
+                self._on_exit()
 
     # --- one pass (also called directly by tests) --------------------------
     def run_once(self) -> dict:
@@ -76,7 +86,7 @@ class CurationWorker:
 
     def upload(self) -> int:
         total = 0
-        while True:
+        while not self._stop.is_set():
             rows = self.outbox.pending_uploads(50)
             if not rows:
                 return total
@@ -88,11 +98,14 @@ class CurationWorker:
                              for _, seq, role, text, at, tz in batch]})
             self.outbox.mark_uploaded(session, [r[1] for r in batch])
             total += len(batch)
+        return total
 
     def curate(self, session: str) -> int:
         """Process at most a few batches for one session; returns batches committed."""
         done = 0
         for _ in range(4):
+            if self._stop.is_set():
+                break
             batch = self.outbox.batch(session)
             if batch and batch['next_at'] > time.time():
                 return done

@@ -4,6 +4,9 @@ import {memoryFixture} from './memory-fixture.js';
 import {isShortIdRef,expandShortIds,shortIdMap,widenIdSchema,schemaHasIds,resolveShortIds,ID_REF_PATTERN} from '../src/short-id.js';
 import {StorageError} from '../src/types.js';
 import type {Env} from '../src/types.js';
+import {MemoryError} from '../src/memory/access.js';
+import {withdrawMemoryEntry} from '../src/memory/manage.js';
+import {runTool} from '../src/mcp.js';
 
 const A='ac96d8c5-b1d5-4e79-9aec-cdccccc27de7',A2='ac96d8c5-ffff-4e79-9aec-cdccccc27de7',B='9472e1f4-cdde-4f08-bc27-2a1090cc0d98';
 const folder=(sql:ReturnType<typeof memoryFixture>['sql'],id:string,name:string)=>
@@ -50,7 +53,7 @@ test('expansion resolves unique prefixes, reports ambiguity and missing IDs',asy
  assert.equal((await resolveShortIds(env,'knowledge',['ac96d8c5-b'])).get('ac96d8c5-b'),A);
  await assert.rejects(expandShortIds(env,'knowledge',schema,{id:'12345678'}),code('ID_NOT_FOUND'));
  // Knowledge lookups never see Memory IDs.
- await assert.rejects(resolveShortIds(env,'memory',['9472e1f4']),code('ID_NOT_FOUND'));
+ await assert.rejects(resolveShortIds(env,'memory',['9472e1f4'],{scopeId:'owner',scopeEpoch:1,actorId:'test'}),code('ID_NOT_FOUND'));
 });
 
 test('full UUIDs and ID-free inputs never touch D1',async()=>{
@@ -67,4 +70,30 @@ test('display uses 8-character prefixes, longer only within a colliding response
  map=shortIdMap([A,A2,A]);
  assert.equal(map.get(A),'ac96d8c5-b');assert.equal(map.get(A2),'ac96d8c5-f');
  assert.equal(shortIdMap(['not-a-uuid']).size,0);
+});
+
+
+test('Memory short IDs preserve visibility and the grant fence before returning lookup details',async()=>{
+ const f=memoryFixture();
+ try{
+  await f.source('fixture-source','Synthetic acceptance statement');
+  const created=await f.create('fixture-mutation','fixture-source');
+  const id=created.items[0]!.id,prefix=id.slice(0,8);
+  assert.equal((await resolveShortIds(f.env,'memory',[prefix],f.owner)).get(prefix),id);
+  await assert.rejects(resolveShortIds(f.env,'memory',[prefix]),(e:unknown)=>e instanceof MemoryError&&e.code==='INSUFFICIENT_SCOPE');
+  assert.equal((await runTool(f.env,['memory:read'],'fixture','memory_read',{id:prefix},{memory:async()=>f.owner})).ok,true);
+  await withdrawMemoryEntry(f.env,f.owner,id,{expectedStateRevision:1,reason:'Synthetic acceptance'});
+  await assert.rejects(resolveShortIds(f.env,'memory',[prefix],f.owner),code('ID_NOT_FOUND'));
+  const hidden=await runTool(f.env,['memory:read'],'fixture','memory_read',{id:prefix},{memory:async()=>f.owner});
+  assert.equal(hidden.ok,false);assert.ok(!JSON.stringify(hidden).includes(id));
+  // A visible scene sharing the prefix must not become ambiguous due to the withdrawn entry.
+  const sceneId=prefix+'-ffff-4aaa-8aaa-aaaaaaaaaaaa';
+  f.sql.prepare("INSERT INTO memory_scenes(scope_id,id,kind,name,description,status,created_at,updated_at) VALUES('owner',?,'persistent','Fixture','','active','t','t')").run(sceneId);
+  assert.equal((await resolveShortIds(f.env,'memory',[prefix],f.owner)).get(prefix),sceneId);
+  await assert.rejects(resolveShortIds(f.env,'memory',[prefix],f.other),code('ID_NOT_FOUND'));
+  const rejected=await runTool(f.env,['memory:read'],'fixture','memory_read',{id:prefix},{memory:async()=>{throw new MemoryError('MEMORY_ACCESS_REVOKED');}});
+  assert.equal(rejected.ok,false);if(!rejected.ok)assert.equal(rejected.error.code,'MEMORY_ACCESS_REVOKED');
+  f.onBatch(()=>f.sql.prepare("UPDATE memory_scopes SET epoch=epoch+1 WHERE id='owner'").run());
+  await assert.rejects(resolveShortIds(f.env,'memory',[prefix],f.owner),(e:unknown)=>e instanceof MemoryError&&e.code==='MEMORY_ACCESS_REVOKED');
+ }finally{f.sql.close();}
 });
