@@ -31,6 +31,7 @@ import {collectionResults,deleteCollection,getCollection,listCollections,resolve
 import {feedStateInput} from './feed-model.js';
 import {updateFeedState} from './feed.js';
 import {listMemoryInput,listMemoryEntries,memoryEntryHistory} from './memory/manage.js';
+import {expandShortIds,schemaHasIds,widenIdSchema} from './short-id.js';
 
 const uuid=z.string().uuid().describe('Stable record/folder UUID returned by browse, search, or resolve_path.');
 const limit=z.number().int().min(1).max(200).describe('Maximum items per page (1–200).').optional();
@@ -210,9 +211,16 @@ const toolSchemas={
 
 // The SDK creates a fresh server per HTTP request. Reuse discovery projections
 // as well as validators, instead of converting every schema again per server.
-const inputSchemas=new Map<z.ZodTypeAny,unknown>([...Object.values(toolSchemas),editSchema].map(schema=>{
-  const json=z.toJSONSchema(schema,{io:'input',target:'draft-2020-12'});
-  return [schema,{'~standard':{...schema['~standard'],jsonSchema:{...schema['~standard'].jsonSchema,input:()=>json}}}];
+// Schemas with UUID fields advertise a widened pattern that also admits short ID prefixes
+// and skip SDK-side validation; the handler expands prefixes and then applies the strict
+// schema itself, so validation is never weakened.
+const strictJson=new Map<z.ZodTypeAny,Record<string,any>>([...Object.values(toolSchemas),editSchema].map(schema=>
+  [schema,z.toJSONSchema(schema,{io:'input',target:'draft-2020-12'}) as Record<string,any>]));
+const advertisedJson=new Map<z.ZodTypeAny,Record<string,any>>([...strictJson].map(([schema,json])=>[schema,schemaHasIds(json)?widenIdSchema(json):json]));
+const inputSchemas=new Map<z.ZodTypeAny,unknown>([...strictJson.keys()].map(schema=>{
+  const json=advertisedJson.get(schema)!,std=schema['~standard'];
+  const validate=schemaHasIds(strictJson.get(schema)!)?(value:unknown)=>({value}):std.validate;
+  return [schema,{'~standard':{...std,validate,jsonSchema:{...std.jsonSchema,input:()=>json}}}];
 }));
 
 /** `area` selects the OAuth scope family: notes (knowledge), memory, or any (help). */
@@ -312,6 +320,42 @@ const canRead=(scopes:readonly string[],area:ToolArea)=>area==='any'?scopes.incl
 const canUse=(scopes:readonly string[],area:ToolArea,write:boolean)=>canRead(scopes,area)&&(!write||area==='any'||scopes.includes(area+':write'));
 const noMemory=()=>Promise.reject(new MemoryError('INSUFFICIENT_SCOPE'));
 
+export type ToolErrorBody={code:string;message:string;retryable:boolean;details?:unknown};
+export type ToolOutcome={ok:true;value:unknown}|{ok:false;error:ToolErrorBody};
+const toolArea=(name:RecalloomToolName):ToolArea=>toolDefinitions[name].area??'notes';
+
+/** Tool catalogue facts shared with the Provider proxy, so both surfaces stay identical. */
+export function toolInfo(name:RecalloomToolName){
+  const definition=toolDefinitions[name];
+  return {name,area:toolArea(name),write:definition.write,title:TOOL_GUIDANCE[name].title,description:TOOL_GUIDANCE[name].description,
+    destructive:definition.write&&TOOL_GUIDANCE[name].destructive,inputSchema:advertisedJson.get(definition.schema)!};
+}
+export const TOOL_NAMES=Object.keys(toolDefinitions) as RecalloomToolName[];
+
+/** One authorized tool call: scope check, short-ID expansion, strict validation, action and
+ * error mapping. Used by every MCP tool and by the Provider knowledge proxy. */
+export async function runTool(env:Env,scopes:readonly string[],actor:string,name:RecalloomToolName,raw:unknown,ctx:ToolContext&{onWrite?:()=>void}):Promise<ToolOutcome>{
+  const definition=toolDefinitions[name],area=toolArea(name),write=definition.write;
+  try {
+    if(!canUse(scopes,area,write))
+      throw new StorageError('INSUFFICIENT_SCOPE',write
+        ? `This operation requires ${area}:read and ${area}:write. Reconnect Recalloom and approve write access on the OAuth consent page.`
+        : `This operation requires ${area}:read`);
+    const strict=strictJson.get(definition.schema)!;
+    const expanded=schemaHasIds(strict)?await expandShortIds(env,area==='memory'?'memory':'knowledge',strict,raw):raw;
+    const data=definition.schema.parse(expanded);
+    const value=await definition.action(env,actor,data,ctx);
+    if(write)ctx.onWrite?.();
+    return {ok:true,value};
+  }catch(error) {
+    const message=error instanceof Error?error.message:String(error);
+    const code=error instanceof StorageError||error instanceof MemoryError?error.code:error instanceof z.ZodError?'INVALID_ARGUMENT':/PATH_CONFLICT|UNIQUE constraint failed: (?:records|folders)\./.test(message)?'PATH_CONFLICT':/FOREIGN KEY constraint failed/.test(message)?'REFERENTIAL_CONFLICT':'OPERATION_FAILED';
+    const retryable=['VERSION_CONFLICT','METADATA_CONFLICT','TASK_ORDER_CONFLICT','ORDER_VERSION_CONFLICT','SNAPSHOT_CHANGED','STALE_REVISION'].includes(code);
+    const details=error instanceof z.ZodError?error.issues.map(issue=>({path:issue.path.join('.'),message:issue.message})):error instanceof StorageError?error.details:undefined;
+    return {ok:false,error:{code,message,retryable,...(details?{details}:{})}};
+  }
+}
+
 /** `memory` builds a trusted MemoryAccess from the verified OAuth token; it is absent
  * for callers that cannot hold Memory scopes. Tools outside the caller's read scopes are
  * neither listed nor callable. */
@@ -328,39 +372,21 @@ export function createRecalloomServer(env:Env,scopes:string[],actor='oauth-clien
       return {contents:[{uri:uri.href,mimeType:'text/markdown',text:doc.content}]};
     });
   }
-  const register=(name:RecalloomToolName,schema:z.ZodTypeAny,write:boolean,area:ToolArea,action:(input:any)=>Promise<unknown>)=>{
-    if(requestedTool&&requestedTool!==name)return;
-    if(!canRead(scopes,area))return;
+  for(const name of requestedTool?[requestedTool]:TOOL_NAMES){
+    const definition=toolDefinitions[name],area=toolArea(name),write=definition.write;
+    if(!canRead(scopes,area))continue;
     const guidance=TOOL_GUIDANCE[name];
     mcp.registerTool(name,{
       title:guidance.title,
       description:guidance.description,
-      inputSchema:inputSchemas.get(schema) as any,
+      inputSchema:inputSchemas.get(definition.schema) as any,
       // Tool annotations are advisory. Auth scope checks and revision controls remain authoritative.
       annotations:{readOnlyHint:!write,destructiveHint:write&&guidance.destructive,idempotentHint:!write||name==='mutate_tasks'}
     },async (raw:any)=>{
-      try {
-        if(!canUse(scopes,area,write))
-          throw new StorageError('INSUFFICIENT_SCOPE',write
-            ? `This operation requires ${area}:read and ${area}:write. Reconnect Recalloom and approve write access on the OAuth consent page.`
-            : `This operation requires ${area}:read`);
-        const data=schema.parse(raw);
-        const value=await action(data);
-        if(write)onWrite?.();
-        return {content:[{type:'text' as const,text:JSON.stringify(value)}],structuredContent:{result:value} as any};
-      }catch(error) {
-        const message=error instanceof Error?error.message:String(error);
-        const code=error instanceof StorageError||error instanceof MemoryError?error.code:error instanceof z.ZodError?'INVALID_ARGUMENT':/PATH_CONFLICT|UNIQUE constraint failed: (?:records|folders)\./.test(message)?'PATH_CONFLICT':/FOREIGN KEY constraint failed/.test(message)?'REFERENTIAL_CONFLICT':'OPERATION_FAILED';
-        const retryable=['VERSION_CONFLICT','METADATA_CONFLICT','TASK_ORDER_CONFLICT','ORDER_VERSION_CONFLICT','SNAPSHOT_CHANGED','STALE_REVISION'].includes(code);
-        const details=error instanceof z.ZodError?error.issues.map(issue=>({path:issue.path.join('.'),message:issue.message})):error instanceof StorageError?error.details:undefined;
-        const body={code,message,retryable,...(details?{details}:{})};
-        return {content:[{type:'text' as const,text:JSON.stringify(body)}],structuredContent:body,isError:true};
-      }
+      const outcome=await runTool(env,scopes,actor,name,raw,{memory,onWrite});
+      if(outcome.ok)return {content:[{type:'text' as const,text:JSON.stringify(outcome.value)}],structuredContent:{result:outcome.value} as any};
+      return {content:[{type:'text' as const,text:JSON.stringify(outcome.error)}],structuredContent:outcome.error as any,isError:true};
     });
-  };
-  for(const name of requestedTool?[requestedTool]:Object.keys(toolDefinitions) as RecalloomToolName[]){
-    const definition=toolDefinitions[name];
-    register(name,definition.schema,definition.write,definition.area??'notes',input=>definition.action(env,actor,input,{memory}));
   }
   return mcp;
 }

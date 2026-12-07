@@ -19,9 +19,9 @@ const parser=unified().use(remarkParse).use(remarkGfm).use(remarkMath);
 const flattened=(root:JSONContent):JSONContent[]=>[root,...(root.content??[]).flatMap(flattened)];
 
 test('MCP help has compact English guides and an opt-in reference',()=>{
- assert.deepEqual(HELP_TOPICS,['overview','markdown','math','wiki','editing','versions','search','tasks','tags','lifecycle','backup','rmd_reference']);
+ assert.deepEqual(HELP_TOPICS,['overview','markdown','math','wiki','editing','versions','search','tasks','tags','lifecycle','backup','organization','rmd_reference']);
  const resources=listHelpResources();
- assert.equal(resources.length,13);
+ assert.equal(resources.length,14);
  assert.equal(resources[0].topic,'index');
  assert.match(resources[0].content,/math.*KaTeX/);
  assert.ok(resources[0].content.length<650);
