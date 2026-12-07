@@ -1,4 +1,4 @@
-import type {MemoryOperation} from './model.js';
+import {effectiveNormativeForce,type MemoryOperation,type NormativeForce} from './model.js';
 
 /* Evidence policy (Memory V1.2). One pure decision shared by the Curator pre-check and
  * the domain store, so a model reply can never get further than a direct domain call.
@@ -22,7 +22,7 @@ export function evidenceClass(basis:string):EvidenceClass{
 export const REPORT_TYPES:ReadonlySet<string>=new Set(['episode','experience']);
 
 export type PolicySource={id:string;basis:string;actorId:string};
-export type PolicyTarget={type:string;freshness:string;
+export type PolicyTarget={type:string;freshness:string;title?:string;normativeForce?:NormativeForce;
  /** Source IDs already cited by any revision of the target. */
  evidence:ReadonlySet<string>;
  /** Client that created the entry (its first revision). Only it may reword a report;
@@ -38,6 +38,15 @@ export type PolicyDecision=
 /** A memory that only reports carry: an unverified episode or experience. */
 export const isReportEntry=(t:{type:string;freshness:string})=>t.freshness==='unverified'&&REPORT_TYPES.has(t.type);
 
+/** Persist a report attribution even if a model omits it. The body stays readable
+ * on older clients/Workers without structured trust labels. */
+export function attributedReport(content:string){
+ const text=content.trim();
+ if(/^(?:此前 Agent 报告[：:]|The agent reported(?: that\b|[：:]))\s*/iu.test(text))return text;
+ return (/\p{Script=Han}/u.test(text)?'此前 Agent 报告：':'The agent reported: ')+text;
+}
+const USER_AUTHORITY=new Set(['decision','preference','constraint','intention']);
+const userBasis=(basis:string)=>basis==='user-stated'||basis==='user-corrected';
 const deny=(code:Extract<PolicyDecision,{ok:false}>['code'],reason:string):PolicyDecision=>({ok:false,code,reason});
 
 export function evaluateOperation(op:MemoryOperation,sources:readonly (PolicySource|undefined)[],target?:PolicyTarget):PolicyDecision{
@@ -47,10 +56,14 @@ export function evaluateOperation(op:MemoryOperation,sources:readonly (PolicySou
  if(classes.includes('unusable'))return deny('INVALID_EVIDENCE','inferred or external content is data, not evidence');
  const reported=classes.includes('report'),strong=classes.includes('strong');
  if(op.op==='create'){
-  if(!reported)return {ok:true,route:'authoritative',freshness:'verified',novel:[],novelStrong:[]};
+  if(!reported){
+   if((USER_AUTHORITY.has(op.type)||effectiveNormativeForce(op.type,op.normativeForce,op.title,op.content)!=='none')&&!all.every(s=>userBasis(s.basis)))return deny('INVALID_EVIDENCE','user authority requires the user\'s words');
+   return {ok:true,route:'authoritative',freshness:'verified',novel:[],novelStrong:[]};
+  }
   if(!REPORT_TYPES.has(op.type))return deny('INVALID_EVIDENCE',strong?'an assistant report cannot support an authoritative memory, even next to a user message':'no user or observed evidence');
   if(op.cardinality==='single')return deny('INVALID_EVIDENCE','a reported experience cannot claim a single-valued identity');
   if(op.normativeForce!=='none')return deny('INVALID_EVIDENCE','a reported experience cannot be a rule');
+  if(new TextEncoder().encode(attributedReport(op.content)).length>16384)return deny('INVALID_EVIDENCE','reported body too large');
   return {ok:true,route:'report',freshness:'unverified',novel:[],novelStrong:[]};
  }
  if(!target)return deny('INVALID_EVIDENCE','unknown target');
@@ -62,6 +75,7 @@ export function evaluateOperation(op:MemoryOperation,sources:readonly (PolicySou
   if(op.op!=='reinforce'&&op.op!=='refine')return deny('INVALID_EVIDENCE','an assistant report cannot '+op.op+' a memory');
   if(op.op==='refine'){
    if(op.normativeForce&&op.normativeForce!=='none')return deny('INVALID_EVIDENCE','a reported experience cannot be a rule');
+   if(new TextEncoder().encode(attributedReport(op.content)).length>16384)return deny('INVALID_EVIDENCE','reported body too large');
    // Rewording a report needs new evidence; another client's report of a similar
    // event may be a different event and must not overwrite this one.
    if(!novel.length)return deny('NO_NEW_EVIDENCE','no new evidence');
@@ -70,7 +84,9 @@ export function evaluateOperation(op:MemoryOperation,sources:readonly (PolicySou
   }
   return {ok:true,route:'report',freshness:'unverified',novel:novelIds,novelStrong};
  }
- // Only strong evidence below.
+ // Only strong evidence below. An observation can establish an outcome, never a user rule.
+ const inferredForce='content'in op&&!(weakTarget&&op.op==='refine')?effectiveNormativeForce(target.type as Extract<MemoryOperation,{op:'create'}>['type'],op.normativeForce??target.normativeForce??'none',op.title??target.title??'',op.content):'none';
+ if((USER_AUTHORITY.has(target.type)||(target.normativeForce??'none')!=='none'||inferredForce!=='none')&&!all.every(s=>userBasis(s.basis)))return deny('INVALID_EVIDENCE','user authority requires the user\'s words');
  if(op.op==='correct'&&!all.some(s=>s.basis==='user-stated'||s.basis==='user-corrected'||s.basis==='observed'))
   return deny('CORRECTION_REQUIRES_EVIDENCE','correction needs the user\'s words');
  if(op.op==='reinforce'){
@@ -85,6 +101,7 @@ export function evaluateOperation(op:MemoryOperation,sources:readonly (PolicySou
  if(weakTarget){
   if(op.op==='refine'){
    if(op.normativeForce&&op.normativeForce!=='none')return deny('INVALID_EVIDENCE','a reported experience cannot be a rule');
+   if(new TextEncoder().encode(attributedReport(op.content)).length>16384)return deny('INVALID_EVIDENCE','reported body too large');
    return {ok:true,route:'report',freshness:'keep',novel:novelIds,novelStrong};
   }
   // The user states what actually happened (correct/supersede): the new text is theirs.

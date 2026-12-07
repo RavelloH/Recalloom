@@ -28,7 +28,7 @@ export const contextSearchInput=z.object({
 export type ContextSearchInput=z.input<typeof contextSearchInput>;
 
 type EntryRow={id:string;type:string;title:string;subject_id:string|null;normative_force:string;core_policy:string;semantic_revision:number;
- state_revision:number;freshness:string;reporters:string|null;last_verified_at:string|null;updated_at:string;content:string;time_json:string};
+ state_revision:number;freshness:string;report_creator:string|null;last_verified_at:string|null;updated_at:string;content:string;time_json:string};
 /** A knowledge entry point: never content, only where to look. */
 export type KnowledgePointer={id:string;name:string;path:string;revision:number;score:number};
 export const KNOWLEDGE_POINTER_LIMIT=3;
@@ -40,8 +40,9 @@ export type RecallItem={id:string;semanticRevision:number;section:'core'|'constr
  normativeForce:string;content:string;score?:number;validity?:unknown;trust?:RecallTrust};
 // Trust travels with the row in the same hydration query: no extra round trip per entry.
 const SELECT_CURRENT=`SELECT e.id,e.type,e.title,e.subject_id,e.normative_force,e.core_policy,e.semantic_revision,e.state_revision,e.freshness,e.last_verified_at,e.updated_at,
- CASE WHEN e.freshness='verified' THEN NULL ELSE (SELECT json_group_array(DISTINCT s.actor_id) FROM memory_evidence v JOIN memory_sources s ON s.scope_id=v.scope_id AND s.id=v.source_id
-  WHERE v.scope_id=e.scope_id AND v.entry_id=e.id AND v.semantic_revision=e.semantic_revision AND s.basis='assistant-reported') END AS reporters,
+ CASE WHEN e.freshness<>'verified' AND EXISTS(SELECT 1 FROM memory_evidence v JOIN memory_sources s ON s.scope_id=v.scope_id AND s.id=v.source_id
+  WHERE v.scope_id=e.scope_id AND v.entry_id=e.id AND v.semantic_revision=e.semantic_revision AND s.basis='assistant-reported')
+  THEN (SELECT r0.actor_id FROM memory_revisions r0 WHERE r0.scope_id=e.scope_id AND r0.entry_id=e.id AND r0.semantic_revision=1) ELSE NULL END AS report_creator,
  r.content,a.time_json FROM memory_entries e
  JOIN memory_revisions r ON r.scope_id=e.scope_id AND r.entry_id=e.id AND r.semantic_revision=e.semantic_revision
  JOIN memory_assertions a ON a.scope_id=e.scope_id AND a.entry_id=e.id AND a.semantic_revision=e.semantic_revision
@@ -95,8 +96,8 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
  const text=recallQuery(input.query,input.previousMessage);
  const mark=(k:string)=>{timings[k]=Date.now()-started;};
 
- const coreQuery=q(env,SELECT_CURRENT+" AND e.core_policy='pinned' AND e.freshness<>'unverified' AND e.normative_force NOT IN ('must','must_not') ORDER BY e.updated_at DESC LIMIT 20",a.scopeId);
- const constraintQuery=q(env,SELECT_CURRENT+" AND e.normative_force IN ('must_not','must','should') AND e.applies_scope='global' ORDER BY CASE e.normative_force WHEN 'must_not' THEN 0 WHEN 'must' THEN 1 ELSE 2 END,e.updated_at DESC",a.scopeId);
+ const coreQuery=q(env,SELECT_CURRENT+" AND e.core_policy='pinned' AND e.freshness='verified' AND e.normative_force NOT IN ('must','must_not') ORDER BY e.updated_at DESC LIMIT 20",a.scopeId);
+ const constraintQuery=q(env,SELECT_CURRENT+" AND e.freshness<>'unverified' AND e.normative_force IN ('must_not','must','should') AND e.applies_scope='global' ORDER BY CASE e.normative_force WHEN 'must_not' THEN 0 WHEN 'must' THEN 1 ELSE 2 END,e.updated_at DESC",a.scopeId);
  const vectorTask=(async()=>{
   if(!env.MEMORY_VECTORIZE&&!options.knowledge)return undefined;
   const vector=(await embed(env,[memoryQueryProjection(text)]))[0]!;mark('embedding');
@@ -118,7 +119,7 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
   // A short message with no known scene: offer choices, do not resume one blindly.
   const choices=!scenes.length&&CONTINUATION.test(input.query.trim())?(await loadScenes(env,a.scopeId,"AND s.status='active' AND s.kind='goal' ORDER BY s.updated_at DESC LIMIT 3")):[];
   const refs=[...new Set(scenes.flatMap(s=>s.checkpoint?.constraintRefs??[]))];
-  const refRows=refs.length?(await q(env,SELECT_CURRENT+' AND e.id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify(refs)).all<EntryRow>()).results:[];
+  const refRows=refs.length?(await q(env,SELECT_CURRENT+" AND e.freshness<>'unverified' AND e.normative_force<>'none' AND e.id IN (SELECT value FROM json_each(?))",a.scopeId,JSON.stringify(refs)).all<EntryRow>()).results:[];
   mark('scenes');return {scenes,choices,refRows};
  })();
  const [vectors,sceneData]=await Promise.all([withDeadline(vectorTask,deadline),sceneTask]);
@@ -259,12 +260,11 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
  return await withDeadline(work(),deadline)??empty();
 }
 
-function trustOf(r:{freshness:string;reporters:string|null},actorId:string):RecallTrust{
+function trustOf(r:{freshness:string;report_creator:string|null},actorId:string):RecallTrust{
  if(r.freshness==='verified')return {freshness:'verified'};
  const freshness=r.freshness==='needs_review'?'needs_review':'unverified';
- let reporters:string[]=[];try{reporters=r.reporters?JSON.parse(r.reporters) as string[]:[];}catch{reporters=[];}
- if(!reporters.length)return {freshness};
- return {freshness,reportedBy:reporters.includes(actorId)?'this-client':'another-client'};
+ if(!r.report_creator)return {freshness};
+ return {freshness,reportedBy:r.report_creator===actorId?'this-client':'another-client'};
 }
 /** Rendered next to every non-verified item, so the model never reads a report as fact. */
 export function trustLabel(t:RecallTrust){

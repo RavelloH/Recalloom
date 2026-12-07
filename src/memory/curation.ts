@@ -201,12 +201,12 @@ export async function commitCandidates(env:Env,a:MemoryAccess,raw:unknown){
  // view of a candidate is never trusted to decide what evidence may change it.
  const [sourceResult,entryResult,evidenceResult]=await env.DB.batch([
   q(env,'SELECT id,basis,content,observed_at,time_zone,seq,actor_id FROM memory_sources WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify(realSourceIds)),
-  q(env,'SELECT id,type,freshness FROM memory_entries WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify(entryIds)),
+  q(env,'SELECT id,type,freshness,title,normative_force FROM memory_entries WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify(entryIds)),
   q(env,`SELECT v.entry_id,v.source_id,s.basis,s.actor_id,
    (SELECT r.actor_id FROM memory_revisions r WHERE r.scope_id=v.scope_id AND r.entry_id=v.entry_id AND r.semantic_revision=1) AS creator FROM memory_evidence v JOIN memory_sources s ON s.scope_id=v.scope_id AND s.id=v.source_id
    WHERE v.scope_id=? AND v.entry_id IN (SELECT value FROM json_each(?))`,a.scopeId,JSON.stringify(entryIds))]);
  const sourceRows=sourceResult!.results as SourceRow[];
- const entryMeta=new Map((entryResult!.results as {id:string;type:string;freshness:string}[]).map(r=>[r.id,r]));
+ const entryMeta=new Map((entryResult!.results as {id:string;type:string;freshness:string;title:string;normative_force:PolicyTarget['normativeForce']}[]).map(r=>[r.id,r]));
  const evidenceRows=evidenceResult!.results as {entry_id:string;source_id:string;basis:string;actor_id:string;creator:string|null}[];
  const byReal=new Map(sourceRows.map(s=>[s.id,s]));
  const sources:CuratorSource[]=Object.entries(meta.messages).filter(([,real])=>byReal.has(real))
@@ -275,7 +275,7 @@ export async function commitCandidates(env:Env,a:MemoryAccess,raw:unknown){
  }
 }
 
-function enforcePolicy(operations:ReturnType<typeof curatorPlan>['operations'],sources:Map<string,SourceRow>,entries:Map<string,{type:string;freshness:string}>,
+function enforcePolicy(operations:ReturnType<typeof curatorPlan>['operations'],sources:Map<string,SourceRow>,entries:Map<string,{type:string;freshness:string;title:string;normative_force:PolicyTarget['normativeForce']}>,
  evidence:{entry_id:string;source_id:string;basis:string;actor_id:string;creator:string|null}[]){
  const keep:typeof operations=[],deferred:{sourceIds:string[];reason:string}[]=[];
  for(const op of operations){
@@ -286,7 +286,7 @@ function enforcePolicy(operations:ReturnType<typeof curatorPlan>['operations'],s
    // A vanished target is the store's concern (not found / stale), never a policy pass.
    if(!meta){keep.push(op);continue;}
    const prior=evidence.filter(e=>e.entry_id===op.targetId);
-   target={type:meta.type,freshness:meta.freshness,evidence:new Set(prior.map(e=>e.source_id)),
+   target={type:meta.type,freshness:meta.freshness,title:meta.title,normativeForce:meta.normative_force,evidence:new Set(prior.map(e=>e.source_id)),
     creator:prior[0]?.creator??null};
   }
   const decision=evaluateOperation(op,cited,target);

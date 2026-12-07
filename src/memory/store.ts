@@ -5,7 +5,7 @@ import {memoryIdSchema,memoryPlanSchema,effectiveNormativeForce,type MemoryOpera
 import {instantSchema,intervalSchema,unknownInterval,type Interval} from './time.js';
 import {MemoryError,now,q,guard,requireScope,scopeGuard,type MemoryAccess} from './access.js';
 import {enqueueMemoryIndex} from './indexing.js';
-import {evaluateOperation,type PolicyTarget} from './evidence-policy.js';
+import {attributedReport,evaluateOperation,type PolicyTarget} from './evidence-policy.js';
 export {MemoryError,type MemoryAccess} from './access.js';
 
 type Row={
@@ -152,12 +152,13 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown,
    const identity=op.cardinality==='single'&&subjectId&&attributeKey?
     await sha256(JSON.stringify([subjectId,attributeKey,qualifierKey])):null;
    const force=effectiveNormativeForce(op.type,op.normativeForce,op.title,op.content,reported);
-   const hash=await sha256(op.content),freshness=reported?'unverified':'verified';
+   const content=reported?attributedReport(op.content):op.content;
+   const hash=await sha256(content),freshness=reported?'unverified':'verified';
    const snapshot={type:op.type,title:op.title,subjectId,attributeKey,qualifierKey,cardinality:op.cardinality,normativeForce:force,status,time,freshness,evidence:decision.route};
    statements.push(...historyGuard(env,a.scopeId,identity,time),
     q(env,`INSERT INTO memory_entries(scope_id,id,type,title,subject_id,attribute_key,qualifier_key,identity_key,cardinality,normative_force,status,freshness,body_revision,semantic_revision,state_revision,created_at,updated_at,last_verified_at)
      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,1,1,?,?,?)`,a.scopeId,id,op.type,op.title,subjectId,attributeKey,qualifierKey,identity,op.cardinality,force,status,freshness,ts,ts,reported?null:verifiedAt),
-    revision(env,a,id,1,1,op.content,hash,'create',snapshot,op.reason??'',plan.mutationId,ts),
+    revision(env,a,id,1,1,content,hash,'create',snapshot,op.reason??'',plan.mutationId,ts),
     assertion(env,a.scopeId,id,1,op.historical?'valid_history':'current',time),
     evidence(env,a,id,1,op.sourceIds,ts),
     enqueueMemoryIndex(env,a.scopeId,id,ts));
@@ -166,7 +167,7 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown,
   }
   const row=assertCurrent(byId.get(op.targetId),op),id=row.id;
   const prior=existingEvidence.filter(e=>e.entry_id===id);
-  const target:PolicyTarget={type:row.type,freshness:row.freshness,evidence:new Set(prior.map(e=>e.source_id)),
+  const target:PolicyTarget={type:row.type,freshness:row.freshness,title:row.title,normativeForce:row.normative_force,evidence:new Set(prior.map(e=>e.source_id)),
    creator:prior[0]?.creator??null};
   const decision=evaluateOperation(op,policySources,target);
   if(!decision.ok)throw new MemoryError(decision.code);
@@ -185,7 +186,7 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown,
   }
   const oldTime=intervalSchema.parse(JSON.parse(row.time_json));
   const sem=row.semantic_revision+1,state=row.state_revision+1;
-  const nextContent=op.op==='invalidate'?row.content:op.content;
+  const nextContent=op.op==='invalidate'?row.content:reported?attributedReport(op.content):op.content;
   const nextTitle=op.op==='invalidate'?row.title:op.title??row.title;
   const contentChanged=nextContent!==row.content,bodyRev=row.body_revision+Number(contentChanged);
   const nextForce=op.op==='invalidate'?row.normative_force:
