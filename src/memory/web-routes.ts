@@ -3,7 +3,7 @@ import {z} from 'zod';
 import type {Env} from '../types.js';
 import type {WebSession} from '../web-auth.js';
 import {ownerWebAccess} from './auth.js';
-import {commitMemoryMutation,readMemoryEntry,registerMemorySource} from './store.js';
+import {commitMemoryMutation,readMemoryEntry,registerMemorySource,changeMemoryTrust} from './store.js';
 import {listMemoryEntries,memoryEntryHistory,memoryEntryEvidence,withdrawMemoryEntry,restoreMemoryEntry,forgetMemoryEntry,registerKeyAlias} from './manage.js';
 import {memoryTypes,normativeForces,memoryKeySchema,memoryIdSchema} from './model.js';
 import {intervalSchema} from './time.js';
@@ -73,6 +73,8 @@ memoryWebApi.post('/entries/:id/withdraw',async c=>json(await withdrawMemoryEntr
 memoryWebApi.post('/entries/:id/restore',async c=>json(await restoreMemoryEntry(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,stateInput))));
 memoryWebApi.post('/entries/:id/forget',async c=>json(await forgetMemoryEntry(c.env,await access(c),entryId(c.req.param('id')),
  await body(c.req.raw,z.object({expectedStateRevision:z.number().int().min(1),confirm:z.string(),dryRun:z.boolean().optional()}).strict()))));
+/** Owner confirms an entry as written, or flags it for review. Never reachable from agents. */
+memoryWebApi.post('/entries/:id/trust',async c=>json(await changeMemoryTrust(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,z.unknown()))));
 memoryWebApi.post('/aliases',async c=>json(await registerKeyAlias(c.env,await access(c),await body(c.req.raw,z.unknown()))));
 
 /** HTTP status for domain errors. Cross-scope and forgotten IDs are indistinguishable (404). */
@@ -82,7 +84,7 @@ export function memoryErrorStatus(code:string):400|401|403|404|409|413|422{
  if(code==='OWNER_REQUIRED'||code==='INSUFFICIENT_SCOPE')return 403;
  if(code==='PAYLOAD_TOO_LARGE')return 413;
  if(['STALE_REVISION','IDEMPOTENCY_CONFLICT','IDENTITY_CONFLICT','HISTORY_CONFLICT','SOURCE_ID_CONFLICT','SOURCE_FORGOTTEN',
-  'MEMORY_ALREADY_WITHDRAWN','MEMORY_NOT_WITHDRAWN','MEMORY_NOT_ACTIVE','ALIAS_CYCLE','SNAPSHOT_CONFLICT','SNAPSHOT_CHANGED','STALE_CANDIDATES'].includes(code))return 409;
+  'MEMORY_ALREADY_WITHDRAWN','MEMORY_NOT_WITHDRAWN','MEMORY_NOT_ACTIVE','MEMORY_TRUST_UNCHANGED','ALIAS_CYCLE','SNAPSHOT_CONFLICT','SNAPSHOT_CHANGED','STALE_CANDIDATES'].includes(code))return 409;
  if(code==='CANDIDATES_NOT_FOUND'||code==='MUTATION_NOT_FOUND'||code==='SCENE_NOT_FOUND')return 404;
  if(code==='CURATOR_OUTPUT_INVALID')return 422;
  if(code==='SNAPSHOT_TOO_LARGE')return 413;

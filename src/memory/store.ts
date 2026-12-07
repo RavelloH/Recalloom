@@ -5,6 +5,7 @@ import {memoryIdSchema,memoryPlanSchema,effectiveNormativeForce,type MemoryOpera
 import {instantSchema,intervalSchema,unknownInterval,type Interval} from './time.js';
 import {MemoryError,now,q,guard,requireScope,scopeGuard,type MemoryAccess} from './access.js';
 import {enqueueMemoryIndex} from './indexing.js';
+import {attributedReport,evaluateOperation,type PolicyTarget} from './evidence-policy.js';
 export {MemoryError,type MemoryAccess} from './access.js';
 
 type Row={
@@ -62,9 +63,6 @@ export async function registerMemorySource(env:Env,a:MemoryAccess,input:unknown)
  return {id:s.id,changed:true};
 }
 const strong=(source:SourceRow)=>['user-stated','user-corrected','observed'].includes(source.basis);
-// A correction must come from the user (or a trusted observation), never from the assistant
-// or external content. In conversations the user's own words arrive as user-stated.
-const correction=(source:SourceRow)=>['user-stated','user-corrected','observed'].includes(source.basis);
 function assertion(env:Env,scope:string,id:string,rev:number,disposition:string,time:Interval){
  return q(env,`INSERT INTO memory_assertions(scope_id,entry_id,semantic_revision,disposition,start_kind,valid_from,end_kind,valid_until,time_json)
   VALUES(?,?,?,?,?,?,?,?,?)`,scope,id,rev,disposition,time.start.kind,time.start.kind==='known'?time.start.at:null,
@@ -124,9 +122,11 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown,
  const bySource=new Map(sourceRows.map(r=>[r.id,r]));
  const rows=ids.length?(await q(env,SELECT_ENTRY+' WHERE e.scope_id=? AND e.id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify(ids)).all<Row>()).results:[];
  const byId=new Map(rows.map(r=>[r.id,r]));
- const existingEvidence=ids.length?(await q(env,`SELECT v.entry_id,v.semantic_revision,v.source_id FROM memory_evidence v
+ const existingEvidence=ids.length?(await q(env,`SELECT v.entry_id,v.semantic_revision,v.source_id,s.basis,s.actor_id,
+  (SELECT r.actor_id FROM memory_revisions r WHERE r.scope_id=v.scope_id AND r.entry_id=v.entry_id AND r.semantic_revision=1) AS creator FROM memory_evidence v
+ JOIN memory_sources s ON s.scope_id=v.scope_id AND s.id=v.source_id
  WHERE v.scope_id=? AND v.entry_id IN (SELECT value FROM json_each(?))`,a.scopeId,JSON.stringify(ids))
- .all<{entry_id:string;semantic_revision:number;source_id:string}>()).results:[];
+ .all<{entry_id:string;semantic_revision:number;source_id:string;basis:string;actor_id:string;creator:string|null}>()).results:[];
  const keys=plan.operations.flatMap(o=>o.op==='create'?([['subject',o.subjectId],['attribute',o.attributeKey],['qualifier',o.qualifierKey]] as const)
   .filter((k):k is readonly [typeof k[0],string]=>Boolean(k[1])):[]);
  const aliases=keys.length?(await q(env,`SELECT kind,alias,canonical FROM memory_key_aliases WHERE scope_id=?
@@ -137,24 +137,28 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown,
  const ts=now(),statements:D1PreparedStatement[]=[scopeGuard(env,a)],items:ReceiptItem[]=[];
  for(const op of plan.operations){
   const sources=op.sourceIds.map(id=>bySource.get(id));
-  if(sources.some(s=>!s)||!sources.some(s=>s&&strong(s)))throw new MemoryError('INVALID_EVIDENCE');
-  if(op.op==='correct'&&!sources.some(s=>s&&correction(s)))throw new MemoryError('CORRECTION_REQUIRES_EVIDENCE');
+  if(sources.some(s=>!s))throw new MemoryError('INVALID_EVIDENCE');
+  const policySources=sources.map(s=>s&&{id:s.id,basis:s.basis,actorId:s.actor_id});
   const verifiedAt=sources.filter((s):s is SourceRow=>Boolean(s&&strong(s)))
     .map(s=>s.observed_at??s.recorded_at).sort().at(-1)??ts;
   if(op.op==='create'){
+   const decision=evaluateOperation(op,policySources);
+   if(!decision.ok)throw new MemoryError(decision.code);
+   const reported=decision.route==='report';
    const id=crypto.randomUUID(),time=op.time??unknownInterval(),status=op.historical?'retired':'active';
    if(op.historical&&time.end.kind!=='known')throw new MemoryError('HISTORY_REQUIRES_END');
    const subjectId=canonical('subject',op.subjectId),attributeKey=canonical('attribute',op.attributeKey),qualifierKey=canonical('qualifier',op.qualifierKey);
    // The identity hash is computed only from server-normalized, alias-resolved keys.
    const identity=op.cardinality==='single'&&subjectId&&attributeKey?
     await sha256(JSON.stringify([subjectId,attributeKey,qualifierKey])):null;
-   const force=effectiveNormativeForce(op.type,op.normativeForce,op.title,op.content);
-   const hash=await sha256(op.content);
-   const snapshot={type:op.type,title:op.title,subjectId,attributeKey,qualifierKey,cardinality:op.cardinality,normativeForce:force,status,time};
+   const force=effectiveNormativeForce(op.type,op.normativeForce,op.title,op.content,reported);
+   const content=reported?attributedReport(op.content):op.content;
+   const hash=await sha256(content),freshness=reported?'unverified':'verified';
+   const snapshot={type:op.type,title:op.title,subjectId,attributeKey,qualifierKey,cardinality:op.cardinality,normativeForce:force,status,time,freshness,evidence:decision.route};
    statements.push(...historyGuard(env,a.scopeId,identity,time),
     q(env,`INSERT INTO memory_entries(scope_id,id,type,title,subject_id,attribute_key,qualifier_key,identity_key,cardinality,normative_force,status,freshness,body_revision,semantic_revision,state_revision,created_at,updated_at,last_verified_at)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,'verified',1,1,1,?,?,?)`,a.scopeId,id,op.type,op.title,subjectId,attributeKey,qualifierKey,identity,op.cardinality,force,status,ts,ts,verifiedAt),
-    revision(env,a,id,1,1,op.content,hash,'create',snapshot,op.reason??'',plan.mutationId,ts),
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,1,1,?,?,?)`,a.scopeId,id,op.type,op.title,subjectId,attributeKey,qualifierKey,identity,op.cardinality,force,status,freshness,ts,ts,reported?null:verifiedAt),
+    revision(env,a,id,1,1,content,hash,'create',snapshot,op.reason??'',plan.mutationId,ts),
     assertion(env,a.scopeId,id,1,op.historical?'valid_history':'current',time),
     evidence(env,a,id,1,op.sourceIds,ts),
     enqueueMemoryIndex(env,a.scopeId,id,ts));
@@ -162,29 +166,32 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown,
    continue;
   }
   const row=assertCurrent(byId.get(op.targetId),op),id=row.id;
-  const novel=op.sourceIds.filter(sourceId=>!existingEvidence.some(e=>e.entry_id===id&&e.source_id===sourceId));
-  const novelStrong=sources.filter((s):s is SourceRow=>Boolean(s&&strong(s)&&novel.includes(s.id)));
-  const novelVerifiedAt=novelStrong.map(s=>s.observed_at??s.recorded_at).sort().at(-1)??ts;
+  const prior=existingEvidence.filter(e=>e.entry_id===id);
+  const target:PolicyTarget={type:row.type,freshness:row.freshness,title:row.title,normativeForce:row.normative_force,evidence:new Set(prior.map(e=>e.source_id)),
+   creator:prior[0]?.creator??null};
+  const decision=evaluateOperation(op,policySources,target);
+  if(!decision.ok)throw new MemoryError(decision.code);
+  const novel=decision.novel,reported=decision.route==='report';
+  const novelVerifiedAt=decision.novelStrong.map(s=>bySource.get(s)!).map(s=>s.observed_at??s.recorded_at).sort().at(-1)??ts;
   statements.push(guard(env,"EXISTS(SELECT 1 FROM memory_entries WHERE scope_id=? AND id=? AND state_revision=? AND status='active')",a.scopeId,id,op.expectedStateRevision));
   if(op.op==='reinforce'){
-   if(novel.length&&!novelStrong.length)throw new MemoryError('NO_NEW_AUTHORITATIVE_EVIDENCE');
    if(novel.length){
+    // Repeated reports add evidence but never a verification time.
     statements.push(evidence(env,a,id,row.semantic_revision,novel,ts),
      q(env,`UPDATE memory_entries SET state_revision=state_revision+1,updated_at=?,
-      last_verified_at=MAX(COALESCE(last_verified_at,''),?) WHERE scope_id=? AND id=?`,ts,novelVerifiedAt,a.scopeId,id));
+      last_verified_at=CASE WHEN ? THEN last_verified_at ELSE MAX(COALESCE(last_verified_at,''),?) END WHERE scope_id=? AND id=?`,ts,reported?1:0,novelVerifiedAt,a.scopeId,id));
    }
    items.push({id,op:op.op,stateRevision:row.state_revision+Number(novel.length>0),semanticRevision:row.semantic_revision,bodyRevision:row.body_revision,changed:novel.length>0});
    continue;
   }
-  if(!novelStrong.length)throw new MemoryError('NO_NEW_EVIDENCE');
-  if(op.op==='correct'&&!novelStrong.some(correction))throw new MemoryError('CORRECTION_REQUIRES_EVIDENCE');
   const oldTime=intervalSchema.parse(JSON.parse(row.time_json));
   const sem=row.semantic_revision+1,state=row.state_revision+1;
-  const nextContent=op.op==='invalidate'?row.content:op.content;
+  const nextContent=op.op==='invalidate'?row.content:reported?attributedReport(op.content):op.content;
   const nextTitle=op.op==='invalidate'?row.title:op.title??row.title;
   const contentChanged=nextContent!==row.content,bodyRev=row.body_revision+Number(contentChanged);
   const nextForce=op.op==='invalidate'?row.normative_force:
-   effectiveNormativeForce(row.type as Parameters<typeof effectiveNormativeForce>[0],op.normativeForce??row.normative_force,nextTitle,nextContent);
+   effectiveNormativeForce(row.type as Parameters<typeof effectiveNormativeForce>[0],op.normativeForce??row.normative_force,nextTitle,nextContent,reported);
+  const nextFreshness=decision.freshness==='keep'?row.freshness:decision.freshness;
   let oldDisposition:string,newDisposition='current',status='active',oldInterval=oldTime,nextInterval=oldTime;
   switch(op.op){
    case 'correct':
@@ -204,12 +211,12 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown,
   }
   const nextHash=contentChanged?await sha256(nextContent):row.content_sha256;
   const snapshot={type:row.type,title:nextTitle,subjectId:row.subject_id,attributeKey:row.attribute_key,
-   qualifierKey:row.qualifier_key,cardinality:row.cardinality,normativeForce:nextForce,status,time:nextInterval};
+   qualifierKey:row.qualifier_key,cardinality:row.cardinality,normativeForce:nextForce,status,time:nextInterval,freshness:nextFreshness,evidence:decision.route};
   statements.push(updateAssertion(env,a.scopeId,id,row.semantic_revision,oldDisposition,oldInterval),
    ...(newDisposition==='current'?historyGuard(env,a.scopeId,row.identity_key,nextInterval):[]),
-   q(env,`UPDATE memory_entries SET title=?,status=?,normative_force=?,body_revision=?,semantic_revision=?,state_revision=?,freshness='verified',
-     updated_at=?,last_verified_at=MAX(COALESCE(last_verified_at,''),?) WHERE scope_id=? AND id=?`,
-     nextTitle,status,nextForce,bodyRev,sem,state,ts,novelVerifiedAt,a.scopeId,id),
+   q(env,`UPDATE memory_entries SET title=?,status=?,normative_force=?,body_revision=?,semantic_revision=?,state_revision=?,freshness=?,
+     updated_at=?,last_verified_at=CASE WHEN ? THEN MAX(COALESCE(last_verified_at,''),?) ELSE last_verified_at END WHERE scope_id=? AND id=?`,
+     nextTitle,status,nextForce,bodyRev,sem,state,nextFreshness,ts,decision.freshness==='verified'?1:0,novelVerifiedAt,a.scopeId,id),
    revision(env,a,id,sem,bodyRev,nextContent,nextHash,op.op,snapshot,op.reason,plan.mutationId,ts),
    assertion(env,a.scopeId,id,sem,newDisposition,nextInterval),
    evidence(env,a,id,sem,op.sourceIds,ts));
@@ -277,4 +284,56 @@ export async function findMemoryAt(env:Env,a:MemoryAccess,subjectId:string,attri
  AND (s.end_kind='unbounded' OR (s.end_kind='known' AND s.valid_until>?))
  ORDER BY s.valid_from DESC,s.entry_id,s.semantic_revision LIMIT 20`,a.scopeId,subjectId,attributeKey,a.scopeEpoch,instant,instant).all<RevisionRow>()).results;
  return Promise.all(rows.map(hydrateRevision));
+}
+
+const trustInput=z.object({
+ requestId:z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),
+ action:z.enum(['confirm','review']).describe('confirm: the owner attests the statement as written; review: the owner flags it as doubtful.'),
+ expectedStateRevision:z.number().int().min(1),
+ note:z.string().trim().min(1).max(500).optional()
+}).strict().refine(x=>x.action==='confirm'||Boolean(x.note),'A review flag needs a reason');
+/** Owner-only trust change. Confirming attests the statement exactly as written: for
+ * "an agent reported the tests passed" it confirms that report, not that the tests pass;
+ * to confirm the outcome itself the owner first rewrites the statement. The change is a
+ * new semantic revision with the same body (no re-embedding) so recall sees it once,
+ * and the confirmation is kept as evidence next to the original reports. */
+export async function changeMemoryTrust(env:Env,a:MemoryAccess,id:string,raw:unknown){
+ if(a.grantId)throw new MemoryError('OWNER_REQUIRED');
+ const input=trustInput.parse(raw);await requireScope(env,a);
+ const mutationId='trust:'+input.requestId,digest=await sha256(JSON.stringify([id,input]));
+ const previous=await receipt(env,a,{mutationId,operations:[]} as unknown as MemoryPlan,digest);if(previous)return previous;
+ const row=await q(env,SELECT_ENTRY+' WHERE e.scope_id=? AND e.id=?',a.scopeId,id).first<Row>();
+ if(!row||row.status==='withdrawn')throw new MemoryError('MEMORY_NOT_FOUND');
+ if(row.state_revision!==input.expectedStateRevision)throw new MemoryError('STALE_REVISION');
+ if(row.status!=='active')throw new MemoryError('MEMORY_NOT_ACTIVE');
+ const next=input.action==='confirm'?'verified':'needs_review';
+ if(row.freshness===next)throw new MemoryError('MEMORY_TRUST_UNCHANGED');
+ const sourceId='web:'+mutationId;
+ await registerMemorySource(env,a,{id:sourceId,sourceKind:'manual',basis:'user-stated',content:input.action==='confirm'?
+  `Owner confirmed this memory as written:\n${row.title}\n\n${row.content}${input.note?'\n\n'+input.note:''}`:`Owner flagged this memory for review: ${input.note}`});
+ const ts=now(),sem=row.semantic_revision+1,state=row.state_revision+1,time=intervalSchema.parse(JSON.parse(row.time_json));
+ const snapshot={type:row.type,title:row.title,subjectId:row.subject_id,attributeKey:row.attribute_key,qualifierKey:row.qualifier_key,
+  cardinality:row.cardinality,normativeForce:row.normative_force,status:row.status,time,freshness:next,evidence:'owner',trust:input.action};
+ const result:Receipt={mutationId,items:[{id,op:'refine',stateRevision:state,semanticRevision:sem,bodyRevision:row.body_revision,changed:true}]};
+ const reason=input.note??(input.action==='confirm'?'Owner confirmed':'Owner flagged for review');
+ try{
+  await env.DB.batch([scopeGuard(env,a),
+   guard(env,"EXISTS(SELECT 1 FROM memory_entries WHERE scope_id=? AND id=? AND state_revision=? AND status='active')",a.scopeId,id,input.expectedStateRevision),
+   updateAssertion(env,a.scopeId,id,row.semantic_revision,'refined',time),
+   revision(env,a,id,sem,row.body_revision,row.content,row.content_sha256,'refine',snapshot,reason,mutationId,ts),
+   assertion(env,a.scopeId,id,sem,'current',time),
+   q(env,`INSERT OR IGNORE INTO memory_evidence(scope_id,entry_id,semantic_revision,source_id,recorded_at)
+    SELECT scope_id,entry_id,?,source_id,recorded_at FROM memory_evidence WHERE scope_id=? AND entry_id=? AND semantic_revision=?`,sem,a.scopeId,id,row.semantic_revision),
+   evidence(env,a,id,sem,[sourceId],ts),
+   q(env,`UPDATE memory_entries SET semantic_revision=?,state_revision=?,freshness=?,updated_at=?,
+    last_verified_at=CASE WHEN ? THEN ? ELSE last_verified_at END WHERE scope_id=? AND id=?`,sem,state,next,ts,next==='verified'?1:0,ts,a.scopeId,id),
+   q(env,'INSERT INTO memory_mutations(scope_id,mutation_id,actor_id,payload_hash,receipt_json,committed_at) VALUES(?,?,?,?,?,?)',
+    a.scopeId,mutationId,a.actorId,digest,JSON.stringify(result),ts)]);
+ }catch(error){
+  await requireScope(env,a);
+  const saved=await receipt(env,a,{mutationId,operations:[]} as unknown as MemoryPlan,digest);if(saved)return saved;
+  if(/memory_write_conflict|memory_write_guard/i.test(String(error instanceof Error?error.message:error)))throw new MemoryError('STALE_REVISION');
+  throw error;
+ }
+ return result;
 }

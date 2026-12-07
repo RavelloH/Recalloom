@@ -9,12 +9,15 @@ import {TextInput} from '@astryxdesign/core/TextInput';
 import {SegmentedControl,SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {ErrorText,fmt} from '../pages/shared';
 import {useConfirmDialog} from '../confirm-dialog';
-import {memoryEntry,memoryHistory,memoryEvidence,changeMemory,setWithdrawn,forgetMemory,validityText,TYPE_LABELS,FORCE_LABELS,DISPOSITION_LABELS,BASIS_LABELS,type MemoryRevision} from './data';
+import {memoryEntry,memoryHistory,memoryEvidence,changeMemory,changeTrust,setWithdrawn,forgetMemory,validityText,TYPE_LABELS,FORCE_LABELS,DISPOSITION_LABELS,BASIS_LABELS,FRESHNESS_LABELS,type MemoryRevision} from './data';
 
 type ChangeKind='correct'|'supersede'|'refine';
 const CHANGE_HELP:Record<ChangeKind,string>={correct:'原内容一直是错的；旧版本保留为审计，不再作为历史事实。',supersede:'现实发生了变化；旧内容保留为曾经有效的历史。',refine:'说法更准确，现实没有变化。'};
 
 const CHANGE_LABELS:Record<string,string>={create:'首次创建',correct:'纠错',supersede:'现实变化',refine:'认知细化',invalidate:'失效'};
+const changeLabel=(r:MemoryRevision)=>r.snapshot?.trust==='confirm'?'所有者确认':r.snapshot?.trust==='review'?'标记复核':CHANGE_LABELS[r.changeKind]??r.changeKind;
+// Revisions written before trust was recorded have no freshness: say so instead of guessing.
+const revisionTrust=(r:MemoryRevision)=>r.snapshot?.freshness?FRESHNESS_LABELS[r.snapshot.freshness]??r.snapshot.freshness:'旧格式（未记录可信度）';
 function EvidenceText({id,revision,sourceId}:{id:string;revision:number;sourceId:string}){
  const source=useQuery({queryKey:['memory-evidence',id,revision,sourceId],queryFn:({signal})=>memoryEvidence(id,revision,sourceId,signal),
   gcTime:0,staleTime:0,retry:false});
@@ -41,7 +44,7 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
  const entry=useQuery({queryKey:['memory-entry',id],queryFn:()=>memoryEntry(id),enabled:!withdrawn,retry:false});
  const history=useQuery({queryKey:['memory-history',id],queryFn:()=>memoryHistory(id),retry:false});
  const [editing,setEditing]=useState<ChangeKind|null>(null),[content,setContent]=useState(''),[reason,setReason]=useState('');
- const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>(null);
+ const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>(null),[reviewNote,setReviewNote]=useState<string|null>(null);
  const refresh=async()=>{await Promise.all([client.invalidateQueries({queryKey:['memory-entry',id]}),client.invalidateQueries({queryKey:['memory-history',id]}),
   client.invalidateQueries({queryKey:['memory-list']}),client.invalidateQueries({queryKey:['memory-diagnostics']})]);};
  const run=async(work:()=>Promise<unknown>,close=false)=>{setBusy(true);setError(null);try{await work();await refresh();if(close)onClose();}catch(e){setError(e);}finally{setBusy(false);}};
@@ -55,16 +58,31 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
   <div className="memory-panel">
    {current&&<>
     <h2>{current.title}</h2>
-    <div className="memory-badges"><Badge label={TYPE_LABELS[current.type]}/>{current.normative_force!=='none'&&<Badge variant="warning" label={FORCE_LABELS[current.normative_force]}/>}
+    <div className="memory-badges"><Badge label={TYPE_LABELS[current.type]}/>
+     {current.freshness!=='verified'&&<Badge variant={current.freshness==='needs_review'?'error':'info'} label={FRESHNESS_LABELS[current.freshness]??current.freshness}/>}{current.normative_force!=='none'&&<Badge variant="warning" label={FORCE_LABELS[current.normative_force]}/>}
      {current.subject_id&&<Badge label={current.subject_id+(current.attribute_key?' / '+current.attribute_key:'')}/>}</div>
     <p className="memory-content">{current.content}</p>
-    <p className="muted small">有效期：{validityText(current.time)} · 最近确认：{fmt(current.last_verified_at??undefined)} · 版本 {current.semantic_revision}</p>
+    <p className="muted small">有效期：{validityText(current.time)} · 可信度：{FRESHNESS_LABELS[current.freshness]??current.freshness} · 最近确认：{current.last_verified_at?fmt(current.last_verified_at):'从未确认'} · 版本 {current.semantic_revision}</p>
+    {current.freshness==='unverified'&&<p className="muted small">Agent 报告，未经确认：这条记忆来自 Agent 对工作的报告，没有用户或观测证据，召回时会标注为未验证。</p>}
    </>}
    {withdrawn&&<Banner status="info" container="section" title="已撤回" description="不会出现在任何召回中，可以恢复。"/>}
    {error!==null&&<ErrorText error={error}/>}
-   {current&&!editing&&<div className="memory-actions">
+   {current&&!editing&&reviewNote===null&&<div className="memory-actions">
     {(['correct','supersede','refine'] as ChangeKind[]).map(kind=><Button key={kind} size="sm" variant="secondary" isDisabled={busy}
      label={{correct:'纠正',supersede:'已变化',refine:'细化'}[kind]} onClick={()=>{setEditing(kind);setContent(current.content);setReason('');}}/>)}
+    {current.status==='active'&&current.freshness!=='verified'&&<Button size="sm" variant="secondary" isDisabled={busy} label="确认属实" onClick={()=>void run(async()=>{
+     const ok=await confirm({title:'确认这条记忆？',actionLabel:'确认',
+      description:'确认的是这条记忆当前的写法。如果内容是“Agent 报告……”，确认的是这份报告确实发生过；若要确认结果本身属实，请先用“细化”改写成事实陈述，再确认。'});
+     if(ok)await changeTrust(id,{action:'confirm',expectedStateRevision:current.state_revision});
+    })}/>}
+    {current.status==='active'&&current.freshness!=='needs_review'&&<Button size="sm" variant="secondary" isDisabled={busy} label="标记复核" onClick={()=>setReviewNote('')}/>}
+   </div>}
+   {reviewNote!==null&&current&&<div className="memory-edit">
+    <p className="muted small">标记后召回时会显示“待复核”，直到你再次确认或修改。</p>
+    <TextInput label="复核原因" value={reviewNote} onChange={setReviewNote} width="100%"/>
+    <div className="memory-actions"><Button label="标记" variant="primary" size="sm" isDisabled={busy||!reviewNote.trim()}
+     onClick={()=>void run(async()=>{await changeTrust(id,{action:'review',expectedStateRevision:current.state_revision,note:reviewNote.trim()});setReviewNote(null);})}/>
+     <Button label="取消" size="sm" isDisabled={busy} onClick={()=>setReviewNote(null)}/></div>
    </div>}
    {editing&&current&&<div className="memory-edit">
     <SegmentedControl label="修改方式" size="sm" value={editing} onChange={value=>setEditing(value as ChangeKind)}>
@@ -89,7 +107,8 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
    <h3>版本与证据</h3>
    {history.isError&&<ErrorText error={history.error}/>}
    <ol className="memory-history">{history.data?.revisions.map(r=><li key={r.semanticRevision}>
-    <div className="memory-revision-head"><strong>R{r.semanticRevision} · {CHANGE_LABELS[r.changeKind]??r.changeKind}</strong><Badge label={DISPOSITION_LABELS[r.disposition]??r.disposition}/></div>
+    <div className="memory-revision-head"><strong>R{r.semanticRevision} · {changeLabel(r)}</strong><span className="memory-badges">
+     <Badge label={DISPOSITION_LABELS[r.disposition]??r.disposition}/><Badge variant={r.snapshot?.freshness==='verified'?'neutral':'info'} label={revisionTrust(r)}/></span></div>
     <span className="muted small">{fmt(r.recordedAt)} · {validityText(r.time)}</span>
     <p className="memory-content">{r.content}</p>
     {r.reason&&<p className="muted small">原因：{r.reason}</p>}
