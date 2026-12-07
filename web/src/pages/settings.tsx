@@ -19,14 +19,14 @@ const destinations:Array<{to:string;name:string;icon:IconName}>=[
  {to:'/settings',name:'偏好',icon:'settings'},
  {to:'/settings/oauth',name:'Agent 授权',icon:'shield'},
  {to:'/settings/sessions',name:'登录会话',icon:'lock'},
- {to:'/settings/indexing',name:'索引',icon:'database'},
+ {to:'/settings/indexing',name:'索引',icon:'search'},
  {to:'/settings/storage',name:'存储',icon:'database'},
  {to:'/settings/backup',name:'备份',icon:'backup'}
 ];
 
 export function SettingsPage(){
  const {confirm,confirmation}=useConfirmDialog();
- const {density,setDensity}=useAppearance();
+ const {density,setDensity,mode,setMode}=useAppearance();
  // Read committed matches so outgoing native view-transition snapshots retain
  // their original section while the next destination is being prepared.
  const pathname=useRouterState({select:state=>state.matches.at(-1)?.pathname??state.location.pathname});
@@ -70,7 +70,8 @@ export function SettingsPage(){
   </TabList>
   <AutoResizer><AutoTransition transitionKey={error?'error':'none'}>{Boolean(error)&&<ErrorText error={error}/>}</AutoTransition></AutoResizer>
   {pathname==='/settings'&&<Card className="settings-panel" padding={5}>
-   <h2>显示偏好</h2><p className="muted small">主题可在侧边栏底部切换：跟随系统、浅色、深色。</p>
+   <h2>显示偏好</h2>
+   <div className="settings-field"><Selector label="主题" width="100%" value={mode} onChange={value=>setMode(value as typeof mode)} options={[{value:'system',label:'跟随系统'},{value:'light',label:'浅色'},{value:'dark',label:'深色'}]}/></div>
    <div className="settings-field"><Selector label="界面密度" width="100%" value={density} onChange={value=>setDensity(value as typeof density)} options={[{value:'comfortable',label:'标准'},{value:'compact',label:'紧凑'}]}/></div>
   </Card>}
   {oauth&&<AccessSection title="已授权的 Agent" description="查看客户端及其访问权限。撤销授权后，相关访问和刷新令牌会失效。"

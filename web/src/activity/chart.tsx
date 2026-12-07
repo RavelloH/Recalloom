@@ -33,6 +33,9 @@ function DaySelection({onSelect}:Pick<Selection,'onSelect'>){
 
 export const ActivityChart=memo(function ActivityChart({days,agents,selectedDay,onSelect}:Selection&{days:ActivityDay[];agents:ActivityAgent[]}){
  const scroll=useRef<HTMLDivElement>(null);
+ // About 9px per day keeps a 30-day range readable on a 320px phone without a
+ // scroll region that would hide the y-axis and the oldest days; longer
+ // ranges still scroll, opened at the most recent day.
  const colors=useChartColors();
  useEffect(()=>{const element=scroll.current;if(element)element.scrollLeft=element.scrollWidth;},[days.length,days[0]?.day]);
  const total=days.reduce((sum,day)=>sum+day.total,0);
@@ -50,7 +53,7 @@ export const ActivityChart=memo(function ActivityChart({days,agents,selectedDay,
     options={[{value:'all',label:total+' 次变更'},...days.map(day=>({value:day.day,label:day.day+' · '+day.total+' 次'}))]}
     onChange={value=>onSelect(value==='all'?null:value as ISODateString)} hasSearch presentation="adaptive"/>
   </figcaption>
-  <div ref={scroll} className="activity-chart-scroll"><Chart className="activity-chart-canvas" style={{minWidth:Math.max(520,days.length*17)}}
+  <div ref={scroll} className="activity-chart-scroll"><Chart className="activity-chart-canvas" style={{minWidth:days.length*9+48}}
    data={data} xKey="day" series={series} height={200} margin={{top:12,left:36,right:12,bottom:28}}
    aria-label="每日变更次数，按本人、各个 Agent 和系统堆叠显示" yDomain={days.every(day=>day.total===0)?[0,1]:undefined}
    grid={<ChartGrid tickCount={3}/>}

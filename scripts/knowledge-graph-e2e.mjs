@@ -313,7 +313,10 @@ try{
  await page.goto(base+'/graph?focus='+A.id,{waitUntil:'networkidle'});
  await page.getByRole('button',{name:'文稿列表',exact:true}).click();
  await visible(page.getByRole('complementary',{name:'文稿列表',exact:true}));
- assert.ok((await canvas.boundingBox()).height>550,'Wide tablet uses a tall graph and the common desktop panel');
+ // The graph shares the site-wide page top gap, so its title never jumps
+ // when switching from narrow pages; the remaining canvas stays tall.
+ const tabletCanvas=await canvas.boundingBox();
+ assert.ok(tabletCanvas.height>=540,'Wide tablet uses a tall graph and the common desktop panel: '+tabletCanvas.height);
  await page.goto('about:blank');await page.setViewportSize({width:390,height:844});
  step('mobile');
  await page.goto(base+'/graph?focus='+A.id,{waitUntil:'networkidle'});

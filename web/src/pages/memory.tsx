@@ -45,9 +45,9 @@ function EntriesView(){
    <Selector label="类型" isLabelHidden size="sm" variant="secondary" value={type||'all'} onChange={v=>setType(v==='all'?'':v)}
     options={[{value:'all',label:'全部类型'},...(Object.keys(TYPE_LABELS) as MemoryType[]).map(t=>({value:t,label:TYPE_LABELS[t]}))]}/>
   </>} search={<WorkspaceSearch label="搜索记忆" placeholder="搜索标题或内容…" value={search} onChange={setSearch}/>}
-  meta={<Button label="添加记忆" size="sm" variant="secondary" icon={<Icon name="plus" size="sm"/>} onClick={()=>setCreating(true)}/>}/>
+  actions={<Button label="添加记忆" size="sm" variant="secondary" icon={<Icon name="plus" size="sm"/>} onClick={()=>setCreating(true)}/>}/>
   {list.isError&&<ErrorText error={list.error}/>}
-  {list.isPending?<LoadingRows kind="compact"/>:!items.length?<Empty title="还没有记忆" description="开启 Hermes 记忆 Provider 后，对话中的长期信息会自动出现在这里。"/>:
+  {list.isPending?<LoadingRows kind="compact"/>:!items.length?<Empty page icon="bulb" title="还没有记忆" description="开启 Hermes 记忆 Provider 后，对话中的长期信息会自动出现在这里。"/>:
    <div className="memory-list">{items.map(item=><ClickableCard key={item.id} label={item.title} className="memory-row" onClick={()=>setOpen(item)}>
     <div className="memory-row-head"><strong>{item.title}</strong><span className="memory-badges"><Badge label={TYPE_LABELS[item.type]}/>
      {item.freshness!=='verified'&&<Badge variant={item.freshness==='needs_review'?'error':'info'} label={FRESHNESS_LABELS[item.freshness]??item.freshness}/>}
@@ -86,7 +86,7 @@ function ScenesView(){
   <div className="memory-actions"><Selector label="状态" isLabelHidden size="sm" variant="secondary" value={status} onChange={setStatus}
    options={[{value:'active',label:'活跃'},{value:'dormant',label:'休眠'},{value:'archived',label:'已归档'},{value:'all',label:'全部'}]}/></div>
   {error!==null&&<ErrorText error={error}/>}{scenes.isError&&<ErrorText error={scenes.error}/>}
-  {scenes.isPending?<LoadingRows kind="compact"/>:!scenes.data?.items.length?<Empty title="没有场景" description="对话中明确提到的项目和目标会自动成为场景。"/>:
+  {scenes.isPending?<LoadingRows kind="compact"/>:!scenes.data?.items.length?<Empty page icon="bulb" title="没有场景" description="对话中明确提到的项目和目标会自动成为场景。"/>:
    <div className="memory-list">{scenes.data.items.map((s:Scene)=><div key={s.id} className="memory-scene">
     <div className="memory-row-head"><strong>{s.name}</strong><span className="memory-badges"><Badge label={s.kind==='goal'?'目标':'场景'}/>
      {s.goalStatus&&<Badge label={{proposed:'提议',active:'进行中',paused:'暂停',completed:'已完成',cancelled:'已取消'}[s.goalStatus]??s.goalStatus}/>}<span className="muted small">{s.memories??0} 条记忆</span></span></div>

@@ -173,9 +173,14 @@ try{
     return {recordId:list.id,id:result.tasks.at(-1).id,title:title.trim()};
   });
  await skeletonPage.goto(url+'/tasks',{waitUntil:'networkidle'});
+ // A first visit on a phone starts in the list view; the board stays one tap away.
+ const taskViews=skeletonPage.getByRole('group',{name:'任务视图'});
+ assert.equal(await taskViews.getByRole('button',{name:'列表',exact:true}).getAttribute('aria-pressed'),'true','phones default to the task list view');
+ await taskViews.getByRole('button',{name:'看板',exact:true}).click();
+ await skeletonPage.waitForFunction(()=>document.querySelectorAll('[data-task-column]').length===5);
  const taskCard=skeletonPage.locator('[data-task-id="'+taskFixture.id+'"]');
  await taskCard.waitFor();
- assert.equal(await skeletonPage.locator('[data-task-column]').count(),5,'global task board initially displays all five states');
+ assert.equal(await skeletonPage.locator('[data-task-column]').count(),5,'global task board displays all five states');
  assert.equal(await taskCard.locator('.tasks-status-control').count(),1,'each task has a single status control');
  assert.equal(await taskCard.locator('input[type="checkbox"]').count(),0,'task cards have no duplicate completion checkbox');
  assert.equal(await taskCard.locator('[data-task-source]').getAttribute('href'),'/records/'+taskFixture.recordId,'card preserves its source list link');
@@ -334,7 +339,9 @@ try{
  await mobilePage.locator('.sidebar.mobile-open').waitFor();
  await mobilePage.getByRole('link',{name:'活动',exact:true}).first().tap();
  await mobilePage.getByRole('heading',{name:'活动',level:1}).waitFor();
- await mobilePage.getByRole('link',{name:'设置',exact:true}).last().tap();
+ // The bottom tabs lead with the overview; settings live in the drawer.
+ await mobilePage.locator('.bottom-nav').getByRole('link',{name:'概览',exact:true}).tap();
+ await mobilePage.getByRole('heading',{name:'概览',level:1}).waitFor();
  // One theme control, in the navigation drawer (no duplicate in the top bar).
  assert.equal(await mobilePage.locator('.topbar').getByRole('button',{name:/主题/}).count(),0,'top bar has no duplicate theme toggle');
  await mobilePage.getByRole('button',{name:'打开导航'}).tap();

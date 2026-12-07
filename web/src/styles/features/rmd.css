@@ -911,6 +911,13 @@ html[data-effective-theme="dark"] :is(.record-main,.rmd-preview-surface) .rk-rmd
   --rk-document-leading: 1.75;
 }
 
+/* A record already sits inside the page gutter, aligned with its title as on
+   desktop; only standalone preview surfaces need their own inset. */
+.record-main,
+.record-main .rmd-preview-surface {
+  --rk-document-pad: 0px;
+}
+
 
 :is(.record-main,.rmd-preview-surface) :is(.tiptap, .markdown-preview) {
   padding: 22px var(--rk-document-pad) 42px;

@@ -11,6 +11,7 @@ import {documentDisplayName} from '../document-filename';
 import {activityQuery,recentUpdatesQuery,tasksQuery} from '../queries';
 import {PageTitle,ErrorText,LoadingRows,Empty,ago,greeting} from './shared';
 import {AutoResizer,AutoTransition} from '../motion-primitives';
+import {useShortcutHint} from '../use-media';
 
 type RecentMode='visited'|'updated';
 const recentModeKey='recalloom:home-recent-mode';
@@ -59,7 +60,7 @@ export function HomePage(){
  const nameCounts=new Map<string,number>();
  for(const page of cards){const key=page.name.toLowerCase();nameCounts.set(key,(nameCounts.get(key)??0)+1);}
  const active=todo?.items.filter(t=>!['done','cancelled'].includes(t.status))??[];
- const shortcut=/Mac|iPhone|iPad/.test(navigator.platform)?'⌘ K':'Ctrl K';
+ const shortcut=useShortcutHint();
  return <div className="page home-page"><PageTitle title="概览" description={greeting()+'。从最近的页面继续，或查看待办与近期变化。'}/>
  <section className="home-section" aria-label="最近访问与更新">
   <div className="recent-mode-heading">
@@ -93,7 +94,7 @@ export function HomePage(){
     <small className="recent-page-meta truncate" title={recentMode==='updated'&&'actorName' in page&&page.actorName?String(page.actorName):undefined}>{ago(meta)}{recentMode==='updated'&&'actorName' in page&&page.actorName?' · '+page.actorName:''}</small>
    </Link>;
   })}</RecentRail>
-    :<div className="recent-empty"><p className="muted small">{recentMode==='updated'?'暂无内容更新记录。':'最近打开的页面会显示在这里。按 '+shortcut+' 可随时搜索。'}</p><Link to="/library" className="small text-link">浏览知识库</Link></div>}
+    :<div className="recent-empty"><p className="muted small">{recentMode==='updated'?'暂无内容更新记录。':'最近打开的页面会显示在这里。'+(shortcut?'按 '+shortcut+' 可随时搜索。':'')}</p><Link to="/library" className="small text-link">浏览知识库</Link></div>}
    </AutoTransition>
   </AutoResizer>
  </section>

@@ -153,13 +153,6 @@
   color: var(--rk-ink-soft);
 }
 
-.doc-header-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 18px;
-}
-
 .page-properties {
   display: grid;
   gap: 2px;
@@ -208,6 +201,10 @@
   flex-wrap: nowrap;
   overflow-x: auto;
   overflow-y: hidden;
+  scrollbar-width: none;
+  /* Hint that more sections continue past the edge. */
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
  }
  .topbar-slot-start .crumbs .astryx-breadcrumb-item:not(:has(.crumb-current)) {
   display: none;
@@ -311,14 +308,7 @@
 }
 
 .page-icon {
-  width: 44px;
-  height: 44px;
-  margin-bottom: 6px;
-}
-
-.page-icon svg {
-  width: 28px;
-  height: 28px;
+  display: none;
 }
 
 .page {
@@ -379,14 +369,17 @@
    shell topbar has no breadcrumb/actions, the gap naturally scrolls away;
    when it has content the real topbar stays anchored above the viewport.
    Do not stack a second document-header margin on this same reserved space. */
+/* One shared top gap for narrow and full-width pages, so switching between
+   e.g. Library and Tasks never moves the page title. On desktop it clears the
+   46px floating topbar (breadcrumbs/actions) with a comfortable margin. */
 @media (min-width: 1001px) {
- .page, .page.record-page, .page.folder-page { padding-top: 96px; }
+ .page, .page.record-page, .page.folder-page { --rk-page-top: 64px; padding-top: var(--rk-page-top); }
 }
 @media (min-width: 721px) and (max-width: 1000px) {
- .page, .page.record-page, .page.folder-page { padding-top: 92px; }
+ .page, .page.record-page, .page.folder-page { --rk-page-top: 60px; padding-top: var(--rk-page-top); }
 }
 @media (max-width: 720px) {
- .page, .page.record-page, .page.folder-page { padding-top: 20px; }
+ .page, .page.record-page, .page.folder-page { --rk-page-top: 20px; padding-top: var(--rk-page-top); }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -327,7 +327,7 @@ try{
    await new Promise(requestAnimationFrame);
    return {top,moved};
   });
-  assert.equal(spacing.top,96,'all desktop pages must share the preview/workbench first-content baseline');
+  assert.equal(spacing.top,64,'all desktop pages must share the preview/workbench first-content baseline');
   assert.ok(Math.abs(spacing.moved-80)<=2,'home top spacing must scroll away with the content');
   // Ordinary routes share the document baseline. The full-width task workbench
   // has a deliberately compact header so its independently scrolling board fits.

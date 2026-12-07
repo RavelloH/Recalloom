@@ -7,7 +7,7 @@ import {Selector} from '@astryxdesign/core/Selector';
 import {Icon} from '../icon';
 import {WorkspaceToolbar,WorkspaceSearch} from '../workspace-toolbar';
 import {api,mutate,queryString} from '../api';
-import {ErrorText,LoadingRows,PageTitle} from './shared';
+import {Empty,ErrorText,LoadingRows,PageTitle} from './shared';
 import {FeedCard,feedKindLabels} from '../feed/feed-card';
 import type {FeedDetailItem} from '../feed/feed-detail';
 import {FeedPanels,type FeedPanelSession} from '../feed/feed-panels';
@@ -169,17 +169,14 @@ export function FeedPage(){
     {views.map(([id,label])=><Button key={id} label={label} aria-pressed={view===id}
      size="sm" variant={view===id?'secondary':'ghost'} onClick={()=>changeView(id)}/>)}
    </nav>
-   <div className="feed-kind-picker"><Selector label="动态类型" isLabelHidden size="sm" variant="secondary" value={kind} onChange={value=>{unreadSnapshot.current.clear();removedFromUnread.current.clear();setKind(value as Kind|'all');}}
-    options={[{value:'all',label:'全部类型'},...Object.entries(feedKindLabels).map(([value,label])=>({value,label}))]} presentation="adaptive"/></div>
-  </div>} search={<WorkspaceSearch label="搜索动态" placeholder="搜索标题或摘要…" value={search} onChange={value=>{unreadSnapshot.current.clear();removedFromUnread.current.clear();setSearch(value.slice(0,200));}}/>}/>
+  </div>} search={<WorkspaceSearch label="搜索动态" placeholder="搜索标题或摘要…" value={search} onChange={value=>{unreadSnapshot.current.clear();removedFromUnread.current.clear();setSearch(value.slice(0,200));}}/>}
+   actions={<div className="feed-kind-picker"><Selector label="动态类型" isLabelHidden size="sm" variant="secondary" value={kind} onChange={value=>{unreadSnapshot.current.clear();removedFromUnread.current.clear();setKind(value as Kind|'all');}}
+    options={[{value:'all',label:'全部类型'},...Object.entries(feedKindLabels).map(([value,label])=>({value,label}))]} presentation="adaptive"/></div>}/>
   {error!==null&&<div className="feed-inline-error"><ErrorText error={error}/></div>}
   {feed.isPending?<div className="feed-loading"><LoadingRows kind="activity" count={5}/></div>:
    feed.isError&&!items.length?<div className="feed-inline-error"><ErrorText error={feed.error}/><Button label="重试" variant="secondary" onClick={()=>void feed.refetch()}/></div>:
-   !items.length?<div className="feed-empty" role="status">
-    <div className="feed-empty-icon"><Icon name={view==='saved'?'bookmark':view==='unread'?'check':'feed'} size="lg"/></div>
-    <h2>{emptyTitle}</h2><p>{emptyDescription}</p>
-    {filtered&&<Button label="清除筛选条件" size="sm" variant="secondary" onClick={()=>{unreadSnapshot.current.clear();removedFromUnread.current.clear();setKind('all');setSearch('');setQuery('');}}/>}
-   </div>:<>
+   !items.length?<Empty page icon={view==='saved'?'bookmark':view==='unread'?'check':'feed'} title={emptyTitle} description={emptyDescription}
+    actions={filtered&&<Button label="清除筛选条件" size="sm" variant="secondary" onClick={()=>{unreadSnapshot.current.clear();removedFromUnread.current.clear();setKind('all');setSearch('');setQuery('');}}/>}/>:<>
     <div className="feed-overview">
      <span>{views.find(([id])=>id===view)?.[1]} <span className="feed-overview-count">{items.length}{feed.hasNextPage?'+':''} 条</span></span>
      <span className="feed-overview-order"><Icon name="clock" size="sm"/>按发布时间排序</span>

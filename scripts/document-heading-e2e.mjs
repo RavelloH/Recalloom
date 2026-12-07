@@ -62,7 +62,7 @@ try{
  assert.equal((await read(plain.id)).content,'A paragraph.\n\n# Later H1',
   'renaming the file must never change Markdown content');
  await page.getByRole('button',{name:'信息',exact:true}).click();
- const inspector=page.locator('#document-panel');
+ const inspector=page.locator('#document-panel-info');
  await inspector.waitFor();
  assert.equal(await inspector.getByRole('textbox',{name:'文件名'}).count(),0,
   'filename editing lives in the top title, not in the metadata inspector');

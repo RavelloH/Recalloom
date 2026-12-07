@@ -171,6 +171,24 @@
   min-height: 168px;
 }
 
+.knowledge-empty.is-page {
+  min-height: 245px;
+  padding: 36px 22px;
+  border: 1px dashed var(--rk-border-soft);
+  border-radius: 13px;
+}
+
+.knowledge-empty-icon {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border: 1px solid var(--rk-border-soft);
+  border-radius: 14px;
+  color: var(--rk-ink-soft);
+  background: var(--color-background-muted);
+}
+
 .toolbar > * {
   flex: none;
 }
@@ -683,8 +701,7 @@
 .settings-nav {
   overflow-x: auto;
   flex-wrap: nowrap;
-  margin-inline: -4px;
-  padding: 0 4px 5px;
+  padding: 0 0 5px;
 }
 
 .settings-tab {
@@ -736,4 +753,18 @@
   animation: none !important;
   transition: none !important;
 }
+}
+
+/* Astryx floors every Selector at 16px on iOS-like coarse pointers to avoid
+   focus zoom. The trigger is a button, not a text field, so Safari never
+   zooms for it; without this a compact sm Selector renders visibly larger
+   than the sm Buttons and segmented controls sharing its toolbar row.
+   Text inputs keep the library floor. The library rule is deliberately
+   pinned with :not(#id) specificity, so this third-party override needs
+   !important. */
+@media (pointer: coarse) {
+ .astryx-selector[data-size="sm"],
+ .astryx-multi-selector[data-size="sm"] {
+  font-size: var(--rk-font-label) !important;
+ }
 }

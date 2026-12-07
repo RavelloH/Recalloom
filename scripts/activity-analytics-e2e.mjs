@@ -111,7 +111,7 @@ try{
  // shrink crash is also reproducible with the pre-upgrade application.
  await page.goto('about:blank');await page.setViewportSize({width:390,height:844});await page.goto(base+'/activity');
  await chart.getByRole('img').waitFor();await noOverflow();
- assert.ok(await page.locator('.activity-chart-scroll').evaluate(element=>element.scrollWidth>element.clientWidth),'Chart scrolls inside its own region on mobile');
+ assert.ok(await page.locator('.activity-chart-scroll').evaluate(element=>element.scrollWidth<=element.clientWidth+1),'A 30-day chart fits the phone width, keeping its y-axis and oldest days visible');
  await page.screenshot({path:artifacts+'/mobile-dark.png'});
  await page.locator('.activity-group').first().locator('.activity-event-card').first().click({position:{x:12,y:20}});
  const sheet=page.getByRole('dialog',{name:'活动详情',exact:true});await sheet.waitFor();

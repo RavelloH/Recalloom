@@ -1,9 +1,7 @@
 /* Feed owns only this route's editorial timeline, controls and detail surfaces. */
-.feed-page { max-width:880px; }
 
 .feed-toolbar-filters {
- display:grid;
- grid-template-columns:minmax(0,1fr) auto;
+ display:flex;
  width:100%;
  min-width:0;
  align-items:center;
@@ -143,21 +141,6 @@
 .feed-story[data-kind="alert"] .feed-story-symbol { color:var(--color-text-warning,var(--rk-ink-soft)); }
 
 .feed-list-bottom { margin:18px auto 0; padding-bottom:10px; display:flex; align-items:center; justify-content:center; min-height:42px; font-size:var(--rk-font-small); color:var(--rk-ink-faint); }
-.feed-empty {
- border:1px dashed var(--rk-border-soft);
- border-radius:13px;
- display:flex;
- flex-direction:column;
- align-items:center;
- justify-content:center;
- gap:10px;
- min-height:245px;
- padding:36px 22px;
- text-align:center;
-}
-.feed-empty-icon { display:grid; place-items:center; width:48px; height:48px; border:1px solid var(--rk-border-soft); border-radius:14px; color:var(--rk-ink-soft); background:var(--color-background-muted); margin-bottom:2px; }
-.feed-empty h2 { margin:0; font-size:var(--rk-font-body); font-weight:650; }
-.feed-empty p { margin:0; color:var(--rk-ink-soft); max-width:380px; line-height:1.75; font-size:var(--rk-font-label); }
 .feed-empty > button { margin-top:4px; }
 .feed-loading { padding-block:12px; }
 .feed-inline-error { display:grid; gap:10px; margin-block:12px; }
@@ -224,9 +207,8 @@
   mask-image:linear-gradient(to right,#000 calc(100% - 18px),transparent);
  }
  .feed-overview { margin-bottom:13px; }
- .feed-views button,.feed-kind-picker button,.feed-story-actions > button,.feed-story-reading button,.feed-story-external { min-height:40px; }
+ .feed-story-actions > button,.feed-story-reading button,.feed-story-external { min-height:40px; }
  .feed-story-actions > button { min-width:40px; }
- .feed-page .workspace-toolbar-search input { min-height:40px; }
  .feed-story { padding:16px 16px 11px; border-radius:11px; }
  .feed-story-symbol { width:35px; height:35px; border-radius:10px; }
  .feed-story-title { font-size:18px; margin-top:13px; }
@@ -237,7 +219,6 @@
  .feed-stream { gap:21px; }
 }
 @media (max-width:480px) {
- .feed-toolbar-filters { grid-template-columns:minmax(0,1fr) auto; }
  .feed-views { max-width:100%; }
  .feed-story-footer { flex-wrap:wrap; }
  .feed-story-reading { flex:1 1 100%; justify-content:flex-end; }

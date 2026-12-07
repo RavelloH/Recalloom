@@ -264,7 +264,7 @@ try{
     insideTopbar:Boolean(document.querySelector('.topbar .editor-topline')),
     topbarPosition:getComputedStyle(document.querySelector('.topbar')).position};
   });
-  const expectedTop=width<=720?52+20:width<=1000?92:96;
+  const expectedTop=width<=720?52+20:width<=1000?60:64;
   assert.ok(Math.abs(geometry.header.top-expectedTop)<=2,
    'document header must align with the site-wide baseline: '+width+' '+JSON.stringify(geometry));
   if(width>720&&width<=1200){

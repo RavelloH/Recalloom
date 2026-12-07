@@ -1,16 +1,5 @@
 /* Recalloom styles — owned by components / library */
 
-.folder-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.folder-link:hover {
-  background: var(--color-background-surface,#ececec);
-  color: var(--color-text-primary,#111);
-}
-
 .file-row:last-child {
   border: 0;
 }
@@ -26,24 +15,6 @@
 .file-row>span:not(:first-child) {
   color: var(--color-text-secondary,#777);
   font-size: var(--rk-font-caption);
-}
-
-.folder-link {
-  border: 0;
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  text-align: left;
-  background: transparent;
-  color: var(--color-text-secondary,#666);
-  white-space: nowrap;
-  padding: 7px 10px;
-  min-height: 44px;
-  border-radius: 9px;
-  font-size: var(--rk-font-label);
-  transition: background-color var(--rk-motion-fast) ease,
-              color var(--rk-motion-fast) ease;
 }
 
 .file-row:nth-child(1) {
@@ -182,11 +153,21 @@
 .folder-page .file-table {
   margin-inline: auto;
   max-width: none;
+  margin-top: 0;
+  border-top: 0;
+}
+
+.folder-page .doc-header {
+  margin-bottom: 22px;
+}
+
+.folder-page .create-surface {
+  margin-bottom: 16px;
 }
 
 .folder-page .create-surface {
   margin-inline: auto;
-  margin-top: 18px;
+  margin-top: 0;
   max-width: none;
 }
 
@@ -203,31 +184,40 @@
 
 @media (max-width: 720px) {
 
-.file-table-head span:last-child {
+.file-table-head span:nth-child(2) {
   display: none;
 }
 
-.file-row>span:last-child {
+.file-row>span:nth-child(2) {
   display: none;
 }
 
-.skeleton-files .file-row > span:last-child {
+.skeleton-files .file-row > span:nth-child(2) {
   display: none;
 }
 
 .file-table-head {
-  gap: 6px;
+  gap: 10px;
   font-size: var(--rk-font-caption);
-  grid-template-columns: minmax(0, 1fr) 64px;
+  grid-template-columns: minmax(0, 1fr) auto;
   padding: 10px 4px;
 }
 
 .file-row {
-  gap: 6px;
+  gap: 10px;
   font-size: var(--rk-font-label);
-  grid-template-columns: minmax(0, 1fr) 64px;
+  grid-template-columns: minmax(0, 1fr) auto;
   padding: 10px 4px;
   min-height: 48px;
+}
+
+.file-row > span:last-child {
+  font-size: var(--rk-font-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.folder-page .doc-header {
+  margin-bottom: 16px;
 }
 
 }
@@ -240,10 +230,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-
-.folder-link {
-  transition: none !important;
-}
 
 .file-row {
   transition: none !important;

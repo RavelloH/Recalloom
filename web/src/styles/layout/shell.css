@@ -4,12 +4,6 @@
   --aside: 0px;
 }
 
-.sidebar-content {
-  padding: 12px 10px;
-  overflow-y: auto;
-  flex: 1;
-}
-
 .nav-label-row {
   display: flex;
   align-items: center;
@@ -83,6 +77,7 @@ a.nav-link {
 
 .bottom-link.active {
   color: var(--color-text-primary, inherit);
+  font-weight: 600;
 }
 
 .route-stage {
@@ -726,8 +721,8 @@ html[data-effective-theme="dark"] .shell[data-scrolled] .topbar {
   gap: 4px;
   align-items: center;
   padding: 6px;
-  font-size: 10px;
-  color: var(--color-text-secondary,#777);
+  font-size: 11px;
+  color: var(--rk-ink-faint);
 }
 
 /* The viewport now stops before the fixed tab bar. Keep a small natural
@@ -736,8 +731,17 @@ html[data-effective-theme="dark"] .shell[data-scrolled] .topbar {
   padding-block-end: 16px;
 }
 
+/* Large-title pattern: the page h1 names the section at rest; the compact
+   topbar repeats it only once that h1 has scrolled away. */
 .topbar-title {
   font-size: var(--rk-font-body);
+  color: var(--color-text-primary, inherit);
+  opacity: 0;
+  transition: opacity 180ms var(--rk-ease-out);
+}
+
+.shell[data-scrolled] .topbar-title {
+  opacity: 1;
 }
 
 .workspace {
@@ -908,8 +912,23 @@ html[data-effective-theme="dark"] .sidebar-footer .rk-nav-row-action.astryx-butt
 
 @media (hover: none) {
 
+/* Touch-first devices have no implied hardware keyboard. */
+.nav-kbd {
+  display: none;
+}
+
+/* Without hover, a "+" on every folder row turns the tree into a column of
+   buttons. Keep the per-row create menu on the current folder only; every
+   folder page also offers the full create menu in its toolbar. */
 .tree-actions {
+  opacity: 0;
+  visibility: hidden;
+}
+
+.tree-row.is-active .tree-actions,
+.tree-row:focus-within .tree-actions {
   opacity: .6;
+  visibility: visible;
 }
 
 .tree-heading > :last-child {

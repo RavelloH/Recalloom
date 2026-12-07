@@ -1,4 +1,4 @@
-import {Icon} from '../icon';
+import {Icon,type IconName} from '../icon';
 import React from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Heading} from '@astryxdesign/core/Heading';
@@ -25,7 +25,12 @@ export const LoadingRows=({count=4,kind='files'}:{count?:number;kind?:SkeletonKi
   <div className="recent-entry" key={i}><Skeleton width={15} height={15} radius={1}/><div className="loading-lines"><Skeleton width={i%2?'65%':'85%'} height={14} radius={1}/><Skeleton width="30%" height={11} radius={1}/></div><Skeleton width={58} height={11} radius={1}/></div>:
   <div className="compact-row" key={i}><Skeleton width={8} height={8} radius={2}/><Skeleton width={i%2?'62%':'80%'} height={14} radius={1}/><Skeleton width={24} height={11} radius={1}/></div>)}</div>;
 
-export const Empty=({title,description}:{title:string;description?:string})=><EmptyState role="status" className="knowledge-empty" title={title} description={description} icon={<Icon name="document" size="lg"/>} isCompact/>;
+/** Empty content. `page` is the primary content area of a route (one bordered
+ * surface with an icon tile, shared by every collection page); the default
+ * compact form sits inside cards, pickers and side panels. */
+export const Empty=({title,description,icon='document',actions,page=false}:{title:string;description?:string;icon?:IconName;actions?:React.ReactNode;page?:boolean})=>
+ <EmptyState role="status" className={'knowledge-empty'+(page?' is-page':'')} title={title} description={description}
+  icon={page?<span className="knowledge-empty-icon"><Icon name={icon} size="lg"/></span>:<Icon name={icon} size="lg"/>} actions={actions} isCompact={!page}/>;
 
 export const fmt=(v?:string|number)=>{if(v===undefined||v===null)return '—';const n=typeof v==='number'?v:Date.parse(v);return Number.isFinite(n)?new Intl.DateTimeFormat('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}).format(n):String(v)};
 

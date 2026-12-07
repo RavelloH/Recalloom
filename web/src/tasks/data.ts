@@ -52,6 +52,9 @@ export function readTaskPreferences():Preferences{
   const value=JSON.parse(localStorage.getItem(preferenceKey)??'null') as Partial<Preferences>|null;
   if(value?.version===1&&Array.isArray(value.statuses))return {version:1,view:value.view==='list'?'list':'board',statuses:taskStatuses.filter(s=>value.statuses!.includes(s))};
  }catch{/* Storage is optional in private browsing. */}
- return {version:1,view:'board',statuses:[...taskStatuses]};
+ // A five-column board shows a single column on a phone; first-time phone
+ // visitors start in the list view. An explicit choice is persisted above.
+ const compact=typeof matchMedia==='function'&&matchMedia('(max-width:720px)').matches;
+ return {version:1,view:compact?'list':'board',statuses:[...taskStatuses]};
 }
 export function writeTaskPreferences(view:'board'|'list',statuses:TaskStatus[]){try{localStorage.setItem(preferenceKey,JSON.stringify({version:1,view,statuses}));}catch{/* Keep this session usable without storage. */}}

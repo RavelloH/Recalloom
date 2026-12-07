@@ -349,7 +349,8 @@
 .tasks-board {
   display: grid;
   grid-auto-flow: column;
-  grid-auto-columns: minmax(236px, 1fr);
+  /* Five status columns fit a 1440px desktop beside the sidebar. */
+  grid-auto-columns: minmax(200px, 1fr);
   gap: 12px;
   width: 100%;
   height: 100%;
@@ -630,6 +631,12 @@
   gap: 8px;
   color: var(--rk-ink-faint);
   font-size: var(--rk-font-caption);
+}
+
+/* Once a group is fully loaded the slot stays as the drop end anchor but
+   stops reserving an empty 34px band beneath the last task. */
+.tasks-load-more[data-state="done"] {
+  min-height: 0;
 }
 
 .tasks-groups {

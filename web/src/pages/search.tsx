@@ -6,6 +6,7 @@ import {TextInput} from '@astryxdesign/core/TextInput';
 import {SegmentedControl,SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Icon} from '../icon';
 import {AutoResizer,AutoTransition} from '../motion-primitives';
+import {useShortcutHint} from '../use-media';
 import {SearchResultCard,SearchLoading} from '../search-result-card';
 import {searchModes,searchQuery,type SearchMode} from '../queries';
 import {PageTitle,ErrorText,Empty,Swap} from './shared';
@@ -29,12 +30,12 @@ export function SearchPage(){
    .catch(()=>{if(navigationId.current===id)setSelectedMode(displayMode);})
    .finally(()=>{if(navigationId.current===id)setNavigating(false);});
  };
- const shortcut=/Mac|iPhone|iPad/.test(navigator.platform)?'⌘ K':'Ctrl K';
+ const shortcut=useShortcutHint();
  const items=q.data?.items??[];
  const state=!submitted?'idle':q.data?(items.length?'ready':'empty'):q.isError?'error':'loading';
 
  return <div className="page search-page">
-  <PageTitle title="搜索" description={'搜索文稿和任务。按 '+shortcut+' 可在任意页面打开快速搜索。'}/>
+  <PageTitle title="搜索" description={'搜索文稿和任务。'+(shortcut?'按 '+shortcut+' 可在任意页面打开快速搜索。':'')}/>
   <div className="search-surface">
    <form className="search-form" onSubmit={event=>{event.preventDefault();go({q:term});}}>
     <div className="search-query-field"><TextInput label="搜索关键字" isLabelHidden width="100%" hasAutoFocus startIcon={<Icon name="search" size="md"/>} placeholder="输入关键词或自然语言问题…" value={term} onChange={setTerm}/></div>
@@ -54,7 +55,7 @@ export function SearchPage(){
     <AutoResizer>{q.data?.degraded?<p className="search-status-note muted small" role="status">{q.data.unavailableChannels?.includes('literal')?'关键词搜索暂不可用，当前显示语义结果。':'语义搜索暂不可用，当前显示关键词结果。'}</p>:q.data?.indexMayLag?<p className="search-status-note muted small">新内容的语义索引可能略有延迟。</p>:null}</AutoResizer>
     {q.isError&&<div className="search-error"><ErrorText error={q.error}/><Button label="重试搜索" variant="ghost" size="sm" onClick={()=>void q.refetch()}/></div>}
     <div className="search-results">{items.map((result,index)=><SearchResultCard key={result.id+'-'+index} result={result} index={index} query={submitted}/>)}</div>
-   </>:state==='empty'?<Empty title="未找到结果" description="尝试其他关键词，或切换到“语义”按含义查找。"/>:<div className="search-initial-hint"><Icon name="search" size="md"/><p>输入关键词或问题开始搜索。“智能”结合关键词与语义，也可以按名称或含义查找。</p></div>}
+   </>:state==='empty'?<Empty page icon="search" title="未找到结果" description="尝试其他关键词，或切换到“语义”按含义查找。"/>:<div className="search-initial-hint"><Icon name="search" size="md"/><p>输入关键词或问题开始搜索。“智能”结合关键词与语义，也可以按名称或含义查找。</p></div>}
   </Swap>
  </div>;
 }

@@ -117,7 +117,7 @@ async function assertTaskRecordLayout(width){
  });
  assert.ok(layout.header&&layout.toolbar&&layout.actions&&layout.more&&layout.create&&layout.view,
   'Task record exposes its compact header and grouped actions at '+width+'px: '+JSON.stringify(layout));
- const expectedHeaderTop=layout.viewport.top+(width<=720?20:width<=1000?92:96);
+ const expectedHeaderTop=layout.viewport.top+(width<=720?20:width<=1000?60:64);
  assert.ok(Math.abs(layout.header.y-expectedHeaderTop)<2,
   'Task record uses the ordinary page top gap at '+width+'px: '+JSON.stringify(layout));
  assert.ok(layout.identity&&layout.identity.y>=layout.topbarBottom&&layout.identity.height>=20,

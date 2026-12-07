@@ -27,6 +27,10 @@ import {PageTransition} from './page-transition';
 import {useFullWidth} from './preferences';
 import {WorkspacePanels} from './workspace-panels';
 
+const bottomLinks=menu.filter(item=>['/','/library','/tasks','/feed','/search'].includes(item.to));
+/** Section name for the compact topbar: the longest menu prefix that owns the path. */
+const sectionName=(pathname:string)=>menu.filter(item=>item.to==='/'?pathname==='/':pathname===item.to||pathname.startsWith(item.to+'/'))
+ .sort((a,b)=>b.to.length-a.to.length)[0]?.name;
 const quickLinks=menu.filter(item=>['/','/tasks','/feed','/memory','/tags','/collections','/activity','/archive','/graph'].includes(item.to));
 const appleShortcut=typeof navigator!=='undefined'&&/Mac|iPhone|iPad/.test(navigator.platform);
 
@@ -144,7 +148,7 @@ export function Shell({children}:{children:React.ReactNode}){
     setMobileOpen(true);
    }}/>
    {collapsed&&<IconButton className="desktop-toggle" variant="ghost" size="sm" label="展开侧边栏" icon={<Icon name="layoutSidebarLeftExpand"/>} onClick={()=>setCollapsed(false)}/>}
-   <span className="topbar-title">Recalloom</span>
+   <span className="topbar-title">{sectionName(pathname)??'Recalloom'}</span>
    <div className="topbar-slot topbar-slot-start" ref={setSlotStart}/>
   </div>
   <div className="topbar-actions"><div className="topbar-slot topbar-slot-end" ref={setSlotEnd}/></div>
@@ -155,7 +159,7 @@ export function Shell({children}:{children:React.ReactNode}){
    </TopbarSlotProvider>
   </OverlayScroll>
  </main></WorkspacePanels>
- <div className="bottom-nav">{menu.filter(x=>['/library','/tasks','/feed','/search','/settings'].includes(x.to)).map(({to,name,icon})=><Link key={to} to={to} className="bottom-link" activeProps={{className:'bottom-link active'}}><Icon name={icon} size="lg"/><span>{name}</span></Link>)}</div>
+ <nav className="bottom-nav" aria-label="底部导航">{bottomLinks.map(({to,name,icon})=><Link key={to} to={to} className="bottom-link" activeOptions={{exact:to==='/'}} activeProps={{className:'bottom-link active'}}><Icon name={icon} size="lg"/><span>{name}</span></Link>)}</nav>
  {paletteActivated&&<React.Suspense fallback={commands?<div className="palette-loading" role="status"><Spinner size="sm" label="正在打开搜索…"/></div>:null}><QuickSwitcher isOpen={commands} onOpenChange={setCommands}/></React.Suspense>}
  {confirmation}
  </div>;

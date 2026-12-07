@@ -344,6 +344,11 @@ html[data-effective-theme="dark"] .wysiwyg-toolbar {
   padding-inline:var(--rk-gutter);
   background:inherit;
 }
+/* The OverlayScroll viewport resets its own padding, so the full-bleed strip
+   insets its first tool through the owned toolbar wrapper instead. */
+.record-main .rk-editor-format-scroll .rk-editor-touch-toolbar {
+  margin-inline:calc(var(--rk-gutter) - 8px);
+}
 
 .source-editor .cm-editor {
   font-size: 16px;

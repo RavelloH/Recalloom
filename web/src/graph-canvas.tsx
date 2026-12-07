@@ -140,6 +140,9 @@ export function GraphCanvas({nodes,edges,selected,focusId,onSelect,cyRef,query,t
    const zoom=cy.zoom(),occupied:Array<{left:number;right:number;top:number;bottom:number}>=[];
    const priority=(node:cytoscape.NodeSingular)=>node.hasClass('focus-node')?0:node.hasClass('neighbor-node')?1:node.hasClass('prominent-node')?2:3;
    const candidates=cy.nodes().toArray().sort((a,b)=>priority(a)-priority(b)||a.id().localeCompare(b.id()));
+   // A label must not cover another document's node either; on a dense
+   // phone-sized canvas that is what made names unreadable.
+   const bodies=candidates.map(node=>{const p=node.renderedPosition(),r=node.renderedWidth()/2;return {id:node.id(),left:p.x-r,right:p.x+r,top:p.y-r,bottom:p.y+r};});
    cy.batch(()=>{for(const node of candidates){
     const important=priority(node)<2,font=node.hasClass('focus-node')?18:important?14:12;
     const point=node.renderedPosition(),label=String(node.data('label'));
@@ -147,7 +150,8 @@ export function GraphCanvas({nodes,edges,selected,focusId,onSelect,cyRef,query,t
     const width=Math.min(130,measurement?.measureText(label).width??label.length*font);
     const top=point.y+node.renderedHeight()/2+10*zoom;
     const box={left:point.x-width/2-5,right:point.x+width/2+5,top:top-3,bottom:top+font*1.4+3};
-    const fits=!occupied.some(other=>box.left<other.right&&box.right>other.left&&box.top<other.bottom&&box.bottom>other.top);
+    const overlaps=(other:{left:number;right:number;top:number;bottom:number})=>box.left<other.right&&box.right>other.left&&box.top<other.bottom&&box.bottom>other.top;
+    const fits=!occupied.some(overlaps)&&!bodies.some(body=>body.id!==node.id()&&overlaps(body));
     const inside=box.left>=4&&box.right<=cy.width()-4&&box.top>=4&&box.bottom<=cy.height()-45;
     const visible=priority(node)===0||fits&&inside;
     node.toggleClass('label-visible',visible);

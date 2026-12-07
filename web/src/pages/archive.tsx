@@ -68,7 +68,7 @@ export function ArchivePage(){
      {q.isPending?<LoadingRows kind="files" count={5}/>:q.isError&&!q.data?<div><ErrorText error={q.error}/><Button label="重新加载归档" variant="ghost" onClick={()=>void q.refetch()}/></div>:items.length?<div className="archive-list">{groups.map(group=><section key={group.name} className="archive-group">
       {grouped&&<h2 className="archive-group-title" title={group.name}>{group.name} <span className="muted small">{group.items.length}{q.hasNextPage?' 项已加载':' 项'}</span></h2>}
       <ArchiveList items={group.items} selected={selected} onSelect={select} onPreview={preview} onRestore={item=>void actions.restore([item])} onRestoreTo={item=>openRestore([item])} onDelete={item=>void actions.remove([item])} busy={actions.busy}/>
-     </section>)}</div>:<Empty title={filter||kind!=='all'?'没有符合条件的归档内容':'暂无归档内容'} description={filter||kind!=='all'?'调整搜索或类型筛选后重试。':'归档的文稿和任务列表会显示在这里，内容和历史版本都会保留。'}/>}
+     </section>)}</div>:<Empty page icon="archive" title={filter||kind!=='all'?'没有符合条件的归档内容':'暂无归档内容'} description={filter||kind!=='all'?'调整搜索或类型筛选后重试。':'归档的文稿和任务列表会显示在这里，内容和历史版本都会保留。'}/>}
     </AutoTransition></AutoResizer>
     {q.data&&<TaskLoadMore root={viewport} hasMore={Boolean(q.hasNextPage)} loading={q.isFetchingNextPage} error={q.isFetchNextPageError} onLoad={()=>void q.fetchNextPage()} animateWidth={false} loadingLabel="正在加载更多归档…"/>}
    </OverlayScroll>

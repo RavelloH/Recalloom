@@ -27,7 +27,8 @@ try{
   await page.getByRole('button',{name:'登录',exact:true}).click();
   await page.waitForURL(base+'/',{timeout:30000});
   await page.goto(base+'/library');
-  const add=page.locator('.file-new');
+  // The create menu is a toolbar action beside the directory search.
+  const add=page.locator('.workspace-toolbar-actions').getByRole('button',{name:'新建',exact:true});
   await add.waitFor({state:'visible',timeout:25000});
   const measurements=await page.evaluate(()=>{
    const bounds=(e)=>{if(!e)return null;const r=e.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height}};
@@ -39,14 +40,18 @@ try{
    return {viewport:innerWidth,scrollWidth:document.documentElement.scrollWidth,
     fine:matchMedia('(hover: hover) and (pointer: fine)').matches,
     coarse:matchMedia('(pointer: coarse)').matches,
-    nav:navigation,sidebar:bounds(q('.sidebar')),add:bounds(q('.file-new')),
+    nav:navigation,sidebar:bounds(q('.sidebar')),add:bounds(q('.workspace-toolbar-actions button')),
+    search:bounds(q('.workspace-toolbar-search')),
+    tabs:[...document.querySelectorAll('.bottom-nav a')].map(a=>a.getAttribute('href')),
     bottom:bounds(q('.bottom-nav')),topbar:bounds(q('.topbar')),
     scroll:bounds(q('.main-scroll')),main:bounds(q('.main-content')),
     scrollContentPadding:parseFloat(getComputedStyle(q('.route-stage')).paddingBottom),
     bottomShadow:getComputedStyle(q('.bottom-nav')).boxShadow};
   });
   assert.ok(measurements.scrollWidth<=measurements.viewport+1,mode.name+' page horizontal overflow '+JSON.stringify(measurements));
-  assert.ok(measurements.add&&measurements.add.h>=30&&measurements.add.w>=100,mode.name+' add button collapsed '+JSON.stringify(measurements.add));
+  assert.ok(measurements.add&&measurements.add.h>=28&&measurements.add.w>=60,mode.name+' add button collapsed '+JSON.stringify(measurements.add));
+  assert.ok(Math.abs((measurements.add.y+measurements.add.h/2)-(measurements.search.y+measurements.search.h/2))<2,
+   mode.name+' create menu shares the search row instead of taking its own line '+JSON.stringify({add:measurements.add,search:measurements.search}));
   assert.equal(measurements.fine,!mode.hasTouch,mode.name+' input media query mismatch');
   assert.equal(measurements.coarse,mode.hasTouch,mode.name+' input media query mismatch');
   if(mode.width>720){
@@ -62,6 +67,7 @@ try{
    await page.locator('.sidebar.mobile-open').waitFor({state:'hidden'});
    await page.waitForFunction(()=>document.querySelector('.sidebar')?.getBoundingClientRect().right<=1,{timeout:5000});
    assert.ok(measurements.bottom&&measurements.bottom.h>=45,mode.name+' missing mobile bottom navigation');
+   assert.deepEqual(measurements.tabs,['/','/library','/tasks','/feed','/search'],mode.name+' bottom tabs lead with the overview');
    assert.ok(Math.abs(measurements.scroll.y+measurements.scroll.h-measurements.bottom.y)<=1,
     mode.name+' route snapshot viewport stops exactly above tab bar: '+JSON.stringify(measurements));
    assert.equal(measurements.scrollContentPadding,16,mode.name+' retains natural content end inset without duplicating reserved tab height');
@@ -69,7 +75,8 @@ try{
   }
   await page.screenshot({path:'tmp/css-layout-snapshots/'+mode.name+'.png'});
   if(mode.name==='desktop'){
-   await Promise.all([page.waitForURL(/\/records\/[^/]+/,{timeout:20000}),add.click()]);
+   await add.click();
+   await Promise.all([page.waitForURL(/\/records\/[^/]+/,{timeout:20000}),page.getByRole('menuitem',{name:'新建页面'}).click()]);
    const tag=page.getByRole('button',{name:'添加标签'});
    if(await tag.count()>0){
     await tag.first().click();

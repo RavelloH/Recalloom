@@ -69,7 +69,7 @@ function CollectionIndex() {
           <span><strong>{item.name}</strong><small className="muted">{item.description || (item.rule.target === 'task' ? '任务集合' : '文稿集合')}</small></span>
           <Icon name="chevronRight" size="sm" />
         </Link>)}</div>
-      ) : <Empty title="还没有智能集合" description="例如：最近 30 天更新的、关于编辑器性能的文稿。" />}
+      ) : <Empty page icon="sparkles" title="还没有智能集合" description="例如：最近 30 天更新的、关于编辑器性能的文稿。" />}
     </Swap>
     {list.isFetchNextPageError && <ErrorText error={list.error} />}
     {list.hasNextPage && <Button label="加载更多集合" variant="ghost" isLoading={list.isFetchingNextPage} onClick={() => void list.fetchNextPage()} />}

@@ -424,7 +424,10 @@ export function RecordEditor({item,onSaved,jumpToHeading,outlineOpen,historyOpen
   data-remote-revision={item.revision} className="editor-section">{confirmation}
   <PageActions className="editor-topline" pinned={<>
    <AutoResizer animateWidth animateHeight={false} className="save-status-box"><AutoTransition as="span" mode="sync" transitionKey={busy?'busy':changed?'dirty':remoteAhead?'remote':'clean'} duration={.14}><span className={'save-status'+(changed||remoteAhead?' is-dirty':'')} title={changed?'按 Ctrl/⌘ + S 保存':remoteAhead?'服务器已有 R'+item.revision+'，当前仍为 R'+base.revision:'所有更改已保存'}>{busy?'保存中…':changed?'未保存':remoteAhead?'有新版':'已保存'}</span></AutoTransition></AutoResizer>
-   <Button label="保存" icon={<Icon name="save"/>} variant={changed&&!remoteAhead?'primary':'ghost'} size="sm" onClick={save} isDisabled={!changed||busy||mergeBusy||remoteAhead} isLoading={busy}/>
+   <Button label="保存" icon={<Icon name="save"/>} variant={changed&&!remoteAhead?'primary':'ghost'} size="sm" onClick={save} isDisabled={!changed||busy||mergeBusy||remoteAhead} isLoading={busy}
+    /* With nothing to save the status already reads "已保存"; a second
+       full "保存" label beside it is noise, so the idle button shrinks to its icon. */
+    isIconOnly={!changed&&!busy}/>
   </>}>
    <div className="editor-view-switcher">
     <ButtonGroup label="内容视图" size="sm"><Button label="可视化" icon={<Icon name="typography"/>} variant={mode==='visual'?'secondary':'ghost'} onClick={()=>switchMode('visual')}/><Button label="源码" icon={<Icon name="code"/>} variant={mode==='source'?'secondary':'ghost'} onClick={()=>switchMode('source')}/><Button label="预览" icon={<Icon name="eye"/>} variant={mode==='preview'?'secondary':'ghost'} onClick={()=>switchMode('preview')}/></ButtonGroup>

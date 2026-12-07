@@ -19,3 +19,11 @@ export const useCompactLayout=()=>useMediaQuery(COMPACT_QUERY);
  * opt into desktop interactions while a touch-only tablet keeps native UI. */
 export const FINE_POINTER_QUERY='(hover: hover) and (pointer: fine)';
 export const useFinePointer=()=>useMediaQuery(FINE_POINTER_QUERY);
+
+/** Keyboard shortcut label for hints, or null on touch-first devices where
+ * advertising "Ctrl K" is noise (no hardware keyboard is implied). */
+export function useShortcutHint(){
+ const fine=useFinePointer();
+ if(!fine)return null;
+ return /Mac|iPhone|iPad/.test(navigator.platform)?'⌘ K':'Ctrl K';
+}

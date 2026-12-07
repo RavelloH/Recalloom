@@ -384,6 +384,12 @@
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 
+/* A bare "R1" reads as noise; name it without changing the text node. */
+.workbench-document .workbench-revision::before {
+  content: "版本 ";
+  font-family: var(--font-family-body, inherit);
+}
+
 .workbench-document .workbench-header .page-title {
   font-size: clamp(28px, 2.7vw, 36px);
   line-height: 1.24;
@@ -465,6 +471,18 @@
 }
 .workbench-document .workbench-character-count {
   white-space: nowrap;
+}
+
+/* On a phone the meta line wraps; a "·" separator would then start the next
+   line on its own. Spacing alone separates the items there. */
+@media (max-width: 720px) {
+ .workbench-document .workbench-meta-separator {
+  display: none;
+ }
+ .workbench-document .workbench-summary-details,
+ .workbench-document .workbench-editor-entry {
+  column-gap: 12px;
+ }
 }
 
 .workbench-document .workbench-details-trigger {

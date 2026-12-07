@@ -16,7 +16,7 @@ export function useTaskIntersection(root:HTMLElement|null,enabled:boolean,onVisi
 export function TaskLoadMore({root,hasMore,loading,error,onLoad,animateWidth=true,loadingLabel='正在加载更多任务…'}:{root:HTMLElement|null;hasMore:boolean;loading:boolean;error:boolean;onLoad:()=>void;animateWidth?:boolean;loadingLabel?:string}){
  const ref=useTaskIntersection(root,hasMore&&!loading&&!error,onLoad);
  const state=loading?'loading':error?'error':hasMore?'more':'done';
- return <div className="tasks-load-more" ref={ref}><AutoResizer animateWidth={animateWidth}><AutoTransition transitionKey={state}>
+ return <div className="tasks-load-more" data-state={state} ref={ref}><AutoResizer animateWidth={animateWidth}><AutoTransition transitionKey={state}>
   {loading?<Spinner size="sm" label={loadingLabel}/>:error?<Button label="加载失败，重试" variant="ghost" size="sm" onClick={onLoad}/>:hasMore?<Button label="加载更多" variant="ghost" size="sm" onClick={onLoad}/>:null}
  </AutoTransition></AutoResizer></div>;
 }
