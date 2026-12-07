@@ -657,5 +657,94 @@ class ReviewFixTests(unittest.TestCase):
             server.server_close()
 
 
+class FirstSessionScopeTests(unittest.TestCase):
+    def test_first_session_after_authorization_learns_scope_once(self):
+        import http.server
+        import threading
+        hits = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers['content-length']))
+                hits.append(self.path)
+                data = json.dumps({'access_token': 'a1', 'expires_in': 3600, 'refresh_token': 'r2',
+                                   'scope': 'notes:read notes:write memory:read memory:write'}).encode()
+                self.send_response(200); self.send_header('content-type', 'application/json'); self.end_headers(); self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        home = tempfile.TemporaryDirectory()
+        env = patch.dict(os.environ, {'RECALLOOM_BASE_URL': f'http://127.0.0.1:{server.server_port}', 'RECALLOOM_CLIENT_ID': 'client',
+                                      'RECALLOOM_REFRESH_TOKEN': 'seed', 'HERMES_HOME': home.name})
+        env.start()
+        try:
+            provider = RecalloomMemoryProvider(llm=lambda p: '', autostart=False)
+            provider.initialize('s1', hermes_home=home.name, platform='cli', agent_context='primary')
+            self.assertIn('ORGANIZATION —', provider.system_prompt_block(), 'write guidance in the very first session')
+            provider.shutdown()
+            again = RecalloomMemoryProvider(llm=lambda p: '', autostart=False)
+            again.initialize('s2', hermes_home=home.name, platform='cli', agent_context='primary')
+            self.assertIn('ORGANIZATION —', again.system_prompt_block())
+            again.shutdown()
+            self.assertEqual(len(hits), 1, 'later sessions use the cached scope without a startup request')
+            cron = RecalloomMemoryProvider(llm=lambda p: '', autostart=False)
+            cron.initialize('s3', hermes_home=home.name, platform='cli', agent_context='cron')
+            cron.shutdown()
+            self.assertEqual(len(hits), 1)
+        finally:
+            env.stop()
+            server.shutdown()
+            server.server_close()
+            home.cleanup()
+
+
+class TokenPersistenceTests(unittest.TestCase):
+    def _server(self, state):
+        import http.server
+        import threading
+        import urllib.parse
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = urllib.parse.parse_qs(self.rfile.read(int(self.headers['content-length'])).decode())
+                state['requests'] += 1
+                if body['refresh_token'][0] != state['valid']:
+                    self.send_response(400); self.end_headers(); self.wfile.write(b'{"error":"invalid_grant"}'); return
+                state['n'] += 1
+                state['valid'] = f"r{state['n']}"
+                data = json.dumps({'access_token': f"a{state['n']}", 'expires_in': 3600, 'refresh_token': state['valid'], 'scope': 'notes:read'}).encode()
+                self.send_response(200); self.send_header('content-type', 'application/json'); self.end_headers(); self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f'http://127.0.0.1:{server.server_port}'
+
+    def test_new_processes_reuse_the_persisted_access_token(self):
+        state = {'valid': 'seed', 'n': 0, 'requests': 0}
+        base = self._server(state)
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / 'token.json'
+            self.assertEqual(TokenStore(path, 'seed', 'client').access_token(base, 5), 'a1')
+            self.assertEqual(TokenStore(path, 'seed', 'client').access_token(base, 5), 'a1', 'no refresh in a new process')
+            self.assertEqual(state['requests'], 1)
+
+    def test_lost_rotation_race_adopts_the_other_process_token(self):
+        state = {'valid': 'seed', 'n': 0, 'requests': 0}
+        base = self._server(state)
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / 'token.json'
+            gateway, cli = TokenStore(path, 'seed', 'client'), TokenStore(path, 'seed', 'client')
+            self.assertEqual(gateway.access_token(base, 5), 'a1')  # rotates seed -> r1
+            self.assertEqual(cli.access_token(base, 5), 'a1', 'adopts the persisted fresh access token')
+            self.assertEqual(cli.access_token(base, 5, force=True), 'a2', 'forced refresh uses the rotated refresh token')
+            self.assertEqual(gateway.access_token(base, 5, force=True), 'a3', 'stale holder recovers after a 400 by reloading')
+
+
 if __name__ == '__main__':
     unittest.main()

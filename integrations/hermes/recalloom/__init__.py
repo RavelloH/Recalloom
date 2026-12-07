@@ -53,6 +53,7 @@ from .store import Outbox
 from .worker import CurationWorker, strip_recall
 
 logger = logging.getLogger('recalloom.provider')
+PLUGIN_BUILD = "v1.1"
 PREFETCH_TIMEOUT = 3.0
 PREFETCH_TIMEOUT_MIN = 0.5
 PREFETCH_TIMEOUT_MAX = 8.0
@@ -62,6 +63,7 @@ CONFIG_FILE = 'recalloom.json'
 RECALL_INDICATOR = False
 SYSTEM_BLOCK = MEMORY_ONLY_BLOCK  # kept for compatibility; the active block depends on scope
 KNOWLEDGE_READ_TIMEOUT = 10.0
+SCOPE_PROBE_TIMEOUT = 2.5
 KNOWLEDGE_WRITE_TIMEOUT = 20.0
 OUTCOME_UNKNOWN = {'error': 'OUTCOME_UNKNOWN',
                    'message': 'The request may or may not have been applied. Read the target back before retrying.'}
@@ -163,6 +165,7 @@ class RecalloomMemoryProvider(MemoryProvider):
         self._prefetch_timeout = _prefetch_timeout(self._config.get('prefetch_timeout'))
         self._recall_indicator = _recall_indicator(self._config.get('recall_indicator'))
         context = kwargs.get('agent_context') or 'primary'
+        logger.info('Recalloom provider %s initialized (pid %s, context %s)', PLUGIN_BUILD, os.getpid(), context)
         # Only the owner's primary conversations read or write private memory. Cron, flush,
         # subagent and other contexts stay out unless explicitly redesigned.
         self._read = self._write = context == 'primary'
@@ -177,6 +180,14 @@ class RecalloomMemoryProvider(MemoryProvider):
         self._scope = getattr(tokens, 'scope', None) if tokens is not None else None
         if self._scope is None:
             self._scope = cached_scope(home / 'recalloom' / 'token.json', self._config.get('client_id', ''))
+        if self._scope is None and self._read and tokens is not None and hasattr(tokens, 'access_token'):
+            # First session after authorization: learn the granted scope once (bounded) so
+            # this session already gets the matching prompt; later sessions read the cache.
+            try:
+                tokens.access_token(self._config['base_url'], SCOPE_PROBE_TIMEOUT)
+                self._scope = getattr(tokens, 'scope', None)
+            except Exception:  # offline or revoked: stay on the read-only default
+                logger.info('Recalloom scope unknown at startup; using read-only knowledge guidance')
         self._worker = CurationWorker(self._outbox, self._client, self._llm_override or self._call_curator, spawn_context_thread)
         if self._autostart:
             self._worker.start()
@@ -319,8 +330,9 @@ class RecalloomMemoryProvider(MemoryProvider):
             scope = cached_scope(home / 'recalloom' / 'token.json', _load_config(home).get('client_id', ''))
         tools = [{'name': 'recalloom_memory_search', 'description': 'Search the user\'s long-term Recalloom memory. Returns relevant memories as data.',
                   'parameters': {'type': 'object', 'properties': {'query': {'type': 'string'}}, 'required': ['query']}}]
-        tools.append({'name': 'recalloom_remember', 'description': 'Mark the current conversation as containing something the user explicitly asked to remember. '
-                          'The memory is written from the user\'s own words shortly after.',
+        tools.append({'name': 'recalloom_remember', 'description': 'Flag that the user explicitly asked you to remember a fact about themselves '
+                          '(a preference, decision, constraint or personal fact). A background curator records it later from the '
+                          'user\'s own words; it is not saved yet. Not for work results, research or troubleshooting lessons.',
                           'parameters': {'type': 'object', 'properties': {'note': {'type': 'string'}}, 'required': []}})
         if knowledge_access(scope) != 'none':
             tools.extend(KNOWLEDGE_TOOLS)
@@ -342,7 +354,8 @@ class RecalloomMemoryProvider(MemoryProvider):
             self._outbox.mark_urgent(self._session)
             if self._worker:
                 self._worker.wake()
-            return json.dumps({'queued': True, 'note': 'Will be remembered from the user\'s words shortly.'})
+            return json.dumps({'queued': True, 'saved': False,
+                               'note': 'Queued for the curator; not saved yet. Do not tell the user it is saved or recorded.'})
         return json.dumps({'error': 'UNKNOWN_TOOL'})
 
     # --- knowledge -----------------------------------------------------------------

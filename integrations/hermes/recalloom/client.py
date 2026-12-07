@@ -63,7 +63,12 @@ def cached_scope(path: Path, client_id: str = '') -> Optional[list[str]]:
 
 
 class TokenStore:
-    """Refresh token persisted per profile; the environment value is only the seed."""
+    """OAuth state persisted per profile (mode 0600); the environment value is only the seed.
+
+    The short-lived access token is persisted with its expiry so new processes (CLI
+    one-shot sessions, restarts) skip a refresh round trip. Several processes may share a
+    profile (gateway and CLI): a refresh that fails re-reads the file once, because another
+    process may have rotated the refresh token in the meantime."""
 
     def __init__(self, path: Path, seed_refresh: str, client_id: str):
         self.path = path
@@ -73,26 +78,52 @@ class TokenStore:
         self._expires = 0.0
         self._refresh = seed_refresh
         self.scope: Optional[list[str]] = None
+        self._load()
+
+    def _load(self) -> bool:
+        """Adopt the persisted state if it belongs to this client. True if anything changed."""
         try:
-            saved = json.loads(path.read_text(encoding='utf8'))
-            if saved.get('client_id') == client_id and saved.get('refresh_token'):
-                self._refresh = saved['refresh_token']
-                self.scope = _scope_list(saved.get('scope'))
+            saved = json.loads(self.path.read_text(encoding='utf8'))
         except (OSError, ValueError):
-            pass
+            return False
+        if saved.get('client_id') != self.client_id or not saved.get('refresh_token'):
+            return False
+        changed = saved['refresh_token'] != self._refresh
+        self._refresh = saved['refresh_token']
+        self.scope = _scope_list(saved.get('scope')) or self.scope
+        expires = saved.get('access_expires_at')
+        if isinstance(saved.get('access_token'), str) and isinstance(expires, (int, float)) and expires > self._expires:
+            self._access, self._expires = saved['access_token'], float(expires)
+            changed = True
+        return changed
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix('.tmp')
-        state = {'client_id': self.client_id, 'refresh_token': self._refresh}
+        state: dict[str, Any] = {'client_id': self.client_id, 'refresh_token': self._refresh}
         if self.scope is not None:
             state['scope'] = ' '.join(self.scope)
+        if self._access:
+            state['access_token'], state['access_expires_at'] = self._access, self._expires
         tmp.write_text(json.dumps(state), encoding='utf8')
         try:
             os.chmod(tmp, 0o600)
         except OSError:
             pass
         os.replace(tmp, self.path)
+
+    def _refresh_once(self, base_url: str, deadline: float) -> dict:
+        body = urllib.parse.urlencode({'grant_type': 'refresh_token', 'client_id': self.client_id,
+                                       'refresh_token': self._refresh, 'resource': base_url.rstrip('/') + '/mcp'}).encode()
+        request = urllib.request.Request(base_url.rstrip('/') + '/oauth/token', data=body, method='POST',
+                                         headers={'content-type': 'application/x-www-form-urlencoded', 'user-agent': USER_AGENT})
+        try:
+            with urllib.request.urlopen(request, timeout=remaining(deadline)) as response:
+                return json.loads(response.read().decode())
+        except urllib.error.HTTPError as error:
+            raise RecalloomError(error.code, 'TOKEN_REFRESH_FAILED') from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise RecalloomError(0, 'NETWORK') from None
 
     def access_token(self, base_url: str, timeout: float, force: bool = False) -> str:
         deadline = time.monotonic() + timeout
@@ -101,30 +132,30 @@ class TokenStore:
         try:
             if self._access and not force and time.time() < self._expires - 60:
                 return self._access
+            # Another process may already hold a fresh token.
+            stale = self._access
+            if self._load() and not force and self._access != stale and time.time() < self._expires - 60:
+                return self._access
             if not self._refresh:
                 raise RecalloomError(401, 'NOT_AUTHORIZED')
-            body = urllib.parse.urlencode({'grant_type': 'refresh_token', 'client_id': self.client_id,
-                                           'refresh_token': self._refresh, 'resource': base_url.rstrip('/') + '/mcp'}).encode()
-            request = urllib.request.Request(base_url.rstrip('/') + '/oauth/token', data=body, method='POST',
-                                             headers={'content-type': 'application/x-www-form-urlencoded', 'user-agent': USER_AGENT})
             try:
-                with urllib.request.urlopen(request, timeout=remaining(deadline)) as response:
-                    data = json.loads(response.read().decode())
-            except urllib.error.HTTPError as error:
-                raise RecalloomError(error.code, 'TOKEN_REFRESH_FAILED') from None
-            except (urllib.error.URLError, TimeoutError, OSError):
-                raise RecalloomError(0, 'NETWORK') from None
+                data = self._refresh_once(base_url, deadline)
+            except RecalloomError as error:
+                # Lost a rotation race with another process: adopt its refresh token, retry once.
+                if error.status in (400, 401) and self._load():
+                    if not force and self._access and time.time() < self._expires - 60:
+                        return self._access
+                    data = self._refresh_once(base_url, deadline)
+                else:
+                    raise
             self._access = data['access_token']
             self._expires = time.time() + float(data.get('expires_in', 3600))
             scope = _scope_list(data.get('scope'))
-            scope_changed = scope is not None and scope != self.scope
             if scope is not None:
                 self.scope = scope  # the granted scope, persisted so tools and prompt match it next session
-            if data.get('refresh_token') and data['refresh_token'] != self._refresh:
+            if data.get('refresh_token'):
                 self._refresh = data['refresh_token']
-                self._save()
-            elif scope_changed or not self.path.exists():
-                self._save()
+            self._save()
             return self._access
         finally:
             self._lock.release()
