@@ -363,3 +363,38 @@ test('knowledge pointer paths shorten from the left and never cut the ID',async(
  assert.match(out.lines[0]!,/^- …\/.*\/最终文档\.md \(ac96d8c5@4\)$/);
  assert.ok(out.tokens<=120);
 });
+
+
+test('ANN hydration is hit-driven and garbage lookup retains indexed owner protection',async()=>{
+ const f=setup(),id=await create(f,'plan','Atlas','Atlas plan');
+ await processMemoryIndexJobs(f.env);
+ const published=`m:${id}:1:0`,orphan=`m:${id}:0:0`;
+ // Published vectors must survive even if an inconsistent garbage row exists.
+ for(const vector of [published,orphan])f.sql.prepare('INSERT INTO memory_vector_garbage(vector_id,scope_id,created_at) VALUES(?,?,?)').run(vector,'owner','2000-01-01');
+ const plans=new Map<string,string[]>();
+ const db=f.env.DB,prepare=db.prepare.bind(db);
+ db.prepare=(query:string)=>{
+  const statement=prepare(query),bind=statement.bind.bind(statement);
+  statement.bind=(...args:any[])=>{
+   const kind=query.includes('h.value AS hit')?'hydrate':query.includes('SELECT MIN(due)')?'due':query.includes('SELECT g.vector_id FROM memory_vector_garbage')?'garbage':null;
+   if(kind)plans.set(kind,f.sql.prepare('EXPLAIN QUERY PLAN '+query).all(...args).map(r=>String(r.detail)));
+   return bind(...args);
+  };
+  return statement;
+ };
+ const recalled=await contextSearch(f.env,f.owner,{query:'Atlas plan'},{knowledge:false});
+ assert.ok(recalled.items.some(i=>i.id===id));
+ assert.equal(await memoryIndexDueDelay(f.env),0);
+ assert.deepEqual(await collectMemoryVectorGarbage(f.env),{deleted:1});
+ assert.equal(f.count('memory_vector_garbage'),1);
+ assert.equal(await memoryIndexDueDelay(f.env),null);
+ assert.ok(f.vec.store.has(published));
+ const hydration=plans.get('hydrate')!;
+ assert.match(hydration[0]!,/SCAN h VIRTUAL TABLE/);
+ for(const alias of ['e','j','r','a'])assert.ok(hydration.some(line=>line.startsWith('SEARCH '+alias+' USING INDEX')&&line.includes('scope_id=?')&&line.includes(alias==='e'?'id=?':'entry_id=?')),alias+' must use a point lookup');
+ const due=plans.get('due')!;
+ assert.ok(due.some(line=>line.includes('memory_vector_garbage_due')));
+ assert.ok(due.some(line=>line.includes('memory_index_jobs_lease_due')));
+ for(const kind of ['due','garbage'])assert.ok(plans.get(kind)!.some(line=>line.startsWith('SEARCH j USING INDEX')&&line.includes('scope_id=? AND entry_id=?')));
+ f.sql.close();
+});

@@ -159,6 +159,20 @@ export async function processMemoryIndexJobs(env:Env,limit=8,deadline=Date.now()
  return {processed,published,failed};
 }
 
+// All Memory vector IDs are generated as m:<entry UUID>:<generation>:<chunk>.
+// Resolve the owner by ID first; retain the manifest membership checks (including
+// reused published generations). Unknown/legacy ID formats use the conservative
+// original scope-wide lookup rather than risking deletion of a live vector.
+const canonicalGarbageId="substr(g.vector_id,1,2)='m:' AND substr(g.vector_id,39,1)=':'";
+const garbageProtection=(owner:string)=>`NOT EXISTS(SELECT 1 FROM memory_index_jobs j,json_each(j.vector_ids) v
+   WHERE j.scope_id=g.scope_id ${owner?'AND j.entry_id='+owner:''} AND v.value=g.vector_id)
+  AND NOT EXISTS(SELECT 1 FROM memory_index_checkpoints c JOIN memory_index_jobs j
+   ON j.scope_id=c.scope_id AND j.entry_id=c.entry_id AND j.generation=c.generation,json_each(c.vector_ids) v
+   WHERE c.scope_id=g.scope_id ${owner?'AND c.entry_id='+owner:''}
+   AND j.state IN ('pending','running','retry') AND v.value=g.vector_id)`;
+const garbageUnprotected=`CASE WHEN ${canonicalGarbageId} THEN (${garbageProtection('substr(g.vector_id,3,36)')})
+  ELSE (${garbageProtection('')}) END`;
+
 /** Keep deletion responsibility until Vectorize actually confirms absence.
  * Never delete a published vector or a live upload plan, even if a stale
  * garbage row was left behind. Abandoned uploads keep their pre-write grace. */
@@ -166,10 +180,7 @@ export async function collectMemoryVectorGarbage(env:Env){
  const index=env.MEMORY_VECTORIZE;if(!index)return {deleted:0};
  const rows=(await q(env,`SELECT g.vector_id FROM memory_vector_garbage g
   WHERE (g.next_retry_at IS NULL OR g.next_retry_at<=?)
-  AND NOT EXISTS(SELECT 1 FROM memory_index_jobs j,json_each(j.vector_ids) v WHERE j.scope_id=g.scope_id AND v.value=g.vector_id)
-  AND NOT EXISTS(SELECT 1 FROM memory_index_checkpoints c JOIN memory_index_jobs j
-   ON j.scope_id=c.scope_id AND j.entry_id=c.entry_id AND j.generation=c.generation,json_each(c.vector_ids) v
-   WHERE c.scope_id=g.scope_id AND j.state IN ('pending','running','retry') AND v.value=g.vector_id)
+  AND ${garbageUnprotected}
   ORDER BY g.created_at LIMIT ?`,now(),DELETE_BATCH).all<{vector_id:string}>()).results;
  if(!rows.length)return {deleted:0};
  const ids=rows.map(r=>r.vector_id);
@@ -191,15 +202,14 @@ export async function collectMemoryVectorGarbage(env:Env){
 /** Earliest due Memory job in seconds (null when none), for the shared wake scheduler. */
 export async function memoryIndexDueDelay(env:Env){
  const ts=now();
+ // Indexed state-specific minima avoid scanning the entire job history.
  const row=await q(env,`SELECT MIN(due) AS due FROM (
-  SELECT CASE WHEN state='pending' THEN ? WHEN state='retry' THEN next_retry_at ELSE lease_expires_at END AS due
-   FROM memory_index_jobs WHERE state IN ('pending','retry','running')
+  SELECT ? AS due WHERE EXISTS(SELECT 1 FROM memory_index_jobs WHERE state='pending')
+  UNION ALL SELECT MIN(next_retry_at) FROM memory_index_jobs WHERE state='retry'
+  UNION ALL SELECT MIN(lease_expires_at) FROM memory_index_jobs WHERE state='running'
   UNION ALL
-  SELECT COALESCE(g.next_retry_at,?) AS due FROM memory_vector_garbage g
-   WHERE NOT EXISTS(SELECT 1 FROM memory_index_jobs j,json_each(j.vector_ids) v WHERE j.scope_id=g.scope_id AND v.value=g.vector_id)
-   AND NOT EXISTS(SELECT 1 FROM memory_index_checkpoints c JOIN memory_index_jobs j
-    ON j.scope_id=c.scope_id AND j.entry_id=c.entry_id AND j.generation=c.generation,json_each(c.vector_ids) v
-    WHERE c.scope_id=g.scope_id AND j.state IN ('pending','running','retry') AND v.value=g.vector_id)
+  SELECT (SELECT COALESCE(g.next_retry_at,?) FROM memory_vector_garbage g
+    WHERE ${garbageUnprotected} ORDER BY COALESCE(g.next_retry_at,'') LIMIT 1)
  )`,ts,ts).first<{due:string|null}>();
  return row?.due?Math.max(0,Math.ceil((Date.parse(row.due)-Date.now())/1000)):null;
 }

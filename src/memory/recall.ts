@@ -39,14 +39,15 @@ export type RecallTrust={freshness:'verified'|'unverified'|'needs_review';report
 export type RecallItem={id:string;semanticRevision:number;section:'core'|'constraint'|'scene'|'memory';type:string;title:string;subjectId:string|null;
  normativeForce:string;content:string;score?:number;validity?:unknown;trust?:RecallTrust};
 // Trust travels with the row in the same hydration query: no extra round trip per entry.
-const SELECT_CURRENT=`SELECT e.id,e.type,e.title,e.subject_id,e.normative_force,e.core_policy,e.semantic_revision,e.state_revision,e.freshness,e.last_verified_at,e.updated_at,
+const currentSelect=(from="memory_entries e",extra="")=>`SELECT e.id,e.type,e.title,e.subject_id,e.normative_force,e.core_policy,e.semantic_revision,e.state_revision,e.freshness,e.last_verified_at,e.updated_at,
  CASE WHEN e.freshness<>'verified' AND EXISTS(SELECT 1 FROM memory_evidence v JOIN memory_sources s ON s.scope_id=v.scope_id AND s.id=v.source_id
   WHERE v.scope_id=e.scope_id AND v.entry_id=e.id AND v.semantic_revision=e.semantic_revision AND s.basis='assistant-reported')
   THEN (SELECT r0.actor_id FROM memory_revisions r0 WHERE r0.scope_id=e.scope_id AND r0.entry_id=e.id AND r0.semantic_revision=1) ELSE NULL END AS report_creator,
- r.content,a.time_json FROM memory_entries e
+ r.content,a.time_json${extra} FROM ${from}
  JOIN memory_revisions r ON r.scope_id=e.scope_id AND r.entry_id=e.id AND r.semantic_revision=e.semantic_revision
  JOIN memory_assertions a ON a.scope_id=e.scope_id AND a.entry_id=e.id AND a.semantic_revision=e.semantic_revision
  WHERE e.scope_id=? AND e.status='active' AND a.disposition='current' AND (a.start_kind<>'known' OR a.valid_from<=strftime('%Y-%m-%dT%H:%M:%fZ','now')) AND (a.end_kind<>'known' OR a.valid_until>strftime('%Y-%m-%dT%H:%M:%fZ','now'))`;
+const SELECT_CURRENT=currentSelect();
 /** Content-free continuation ("继续", "go on"): only these may need a project choice. */
 const CONTINUATION=/^(继续|接着|接着来|然后呢?|下一步|继续吧|好的?继续|go on|continue|carry on|proceed|next|keep going)[\s。.!！?？…]*$/i;
 const FORCE_ORDER:Record<string,number>={must_not:0,must:1,should:2,prefer:3,none:4};
@@ -162,12 +163,15 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
    WHERE hits>0 ${pending?'AND (named>0 OR hits>=2)':''} ORDER BY named DESC,hits DESC,updated_at DESC LIMIT 20`,
    ...terms.flatMap(t=>[t,t]),...named.flatMap(t=>[t,t]),a.scopeId,...(pending?[a.scopeId]:[]));
  };
- const liveQuery=q(env,`SELECT x.*,h.value AS hit FROM (${SELECT_CURRENT}) x
-    JOIN memory_index_jobs j ON j.scope_id=? AND j.entry_id=x.id
-    JOIN json_each(?) h ON json_extract(h.value,'$.entry')=x.id
-    WHERE j.state='done' AND j.published_generation=json_extract(h.value,'$.gen')
+ // Drive hydration from at most topK ANN hits, not every active entry in the scope.
+ // CROSS JOIN fixes the outer loop order in SQLite; all authoritative checks remain.
+ const liveFrom=`json_each(?) h
+    CROSS JOIN memory_entries e ON e.id=json_extract(h.value,'$.entry')
+    CROSS JOIN memory_index_jobs j ON j.scope_id=e.scope_id AND j.entry_id=e.id`;
+ const liveQuery=q(env,currentSelect(liveFrom,',h.value AS hit')+`
+    AND j.state='done' AND j.published_generation=json_extract(h.value,'$.gen')
     AND EXISTS(SELECT 1 FROM json_each(j.vector_ids) v WHERE v.value=json_extract(h.value,'$.id'))`,
-    a.scopeId,a.scopeId,JSON.stringify(hits));
+    JSON.stringify(hits),a.scopeId);
  const knowledgeQuery=q(env,`SELECT r.id,r.name,c.revision FROM records r JOIN record_contents c ON c.record_id=r.id
    WHERE r.status<>'archived' AND r.id IN (SELECT value FROM json_each(?))`,JSON.stringify([...knowledgeHits.keys()]));
  const pathQuery=recordPathsQuery(env,[...knowledgeHits.keys()]);

@@ -31,6 +31,10 @@ async function releaseWake(env:Env,token:string){
 export async function scheduleIndexWork(env:Env){
  if(env.INDEX_BACKGROUND_ENABLED==='false')return;
  if(!env.INDEX_QUEUE){await drainIndexJobs(env);await drainMemoryIndex(env);return;}
+ // A live wake already guarantees another scheduling pass after consumption.
+ // Avoid expensive due-work inspection for redundant producer notifications.
+ const active=await env.DB.prepare("SELECT 1 AS active FROM index_wake WHERE id=1 AND state<>'idle' AND expires_at>?").bind(iso()).first();
+ if(active)return;
  const delay=await nextWakeDelay(env);
  if(delay===null)return;
  const token=crypto.randomUUID(),now=iso();
