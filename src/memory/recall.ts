@@ -2,7 +2,7 @@ import {z} from 'zod';
 import type {Env} from '../types.js';
 import {embed} from '../indexing.js';
 import {requireScope,scopeRead,assertScopeRow,q,sessionKey,type MemoryAccess} from './access.js';
-import {loadScenes,type SceneSummary} from './scenes.js';
+import {loadScenes,namedSceneCandidates,scenesForMemories,type SceneSummary} from './scenes.js';
 import {memoryQueryProjection} from './indexing.js';
 import {recordPathsQuery} from '../record-paths.js';
 import {shortIdMap,displayId} from '../short-id.js';
@@ -49,7 +49,7 @@ const currentSelect=(from="memory_entries e",extra="")=>`SELECT e.id,e.type,e.ti
  WHERE e.scope_id=? AND e.status='active' AND a.disposition='current' AND (a.start_kind<>'known' OR a.valid_from<=strftime('%Y-%m-%dT%H:%M:%fZ','now')) AND (a.end_kind<>'known' OR a.valid_until>strftime('%Y-%m-%dT%H:%M:%fZ','now'))`;
 const SELECT_CURRENT=currentSelect();
 /** Content-free continuation ("继续", "go on"): only these may need a project choice. */
-const CONTINUATION=/^(继续|接着|接着来|然后呢?|下一步|继续吧|好的?继续|go on|continue|carry on|proceed|next|keep going)[\s。.!！?？…]*$/i;
+const CONTINUATION=/^(?:(?:很好|好的?|不错|非常好)[，,。!！\s]*)?(继续(?:推进|吧)?|接着|接着来|然后呢?|下一步|go on|continue|carry on|proceed|next|keep going)[\s。.!！?？…]*$/i;
 const FORCE_ORDER:Record<string,number>={must_not:0,must:1,should:2,prefer:3,none:4};
 const SHARES={core:0.14,constraint:0.22,scene:0.22,memory:0.42};
 /** Calibrated for EmbeddingGemma 2 (512d). Internal seam for tests with other embedders. */
@@ -109,18 +109,28 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
   return {memory,knowledge};
  })().catch(()=>undefined);
 
- // Scenes: explicit IDs, else the session's current scene. Never guessed from similarity.
+ // Explicit IDs win. Current named targets override previous session state.
  const sceneTask=(async()=>{
-  let ids=input.sceneIds??[];
-  if(!ids.length&&input.sessionId){
-   const row=await q(env,'SELECT current_scene_id FROM memory_sessions WHERE scope_id=? AND id=?',a.scopeId,await sessionKey(a,input.sessionId)).first<{current_scene_id:string|null}>();
-   if(row?.current_scene_id)ids=[row.current_scene_id];
+  let scenes:SceneSummary[]=[],choices:SceneSummary[]=[];
+  const explicit=input.sceneIds??[],continuation=CONTINUATION.test(input.query.trim());
+  if(explicit.length)scenes=await loadScenes(env,a.scopeId,"AND s.status<>'archived' AND s.id IN (SELECT value FROM json_each(?))",JSON.stringify(explicit));
+  else {
+   const named=await namedSceneCandidates(env,a.scopeId,input.query);
+   if(named.length===1)scenes=named;
+   else if(named.length>1)choices=named.slice(0,3);
+   else if(continuation){
+    const prior=input.previousMessage?await namedSceneCandidates(env,a.scopeId,input.previousMessage):[];
+    if(prior.length===1)scenes=prior;
+    else if(prior.length>1)choices=prior.slice(0,3);
+    else if(input.sessionId){
+     const row=await q(env,'SELECT current_scene_id FROM memory_sessions WHERE scope_id=? AND id=?',a.scopeId,await sessionKey(a,input.sessionId)).first<{current_scene_id:string|null}>();
+     if(row?.current_scene_id)scenes=await loadScenes(env,a.scopeId,"AND s.status<>'archived' AND s.id=?",row.current_scene_id);
+    }
+    if(!scenes.length&&!choices.length)choices=await loadScenes(env,a.scopeId,"AND s.status='active' AND s.kind='goal' ORDER BY s.updated_at DESC LIMIT 3");
+   }
   }
-  const scenes=ids.length?await loadScenes(env,a.scopeId,"AND s.status<>'archived' AND s.id IN (SELECT value FROM json_each(?))",JSON.stringify(ids)):[];
-  // A short message with no known scene: offer choices, do not resume one blindly.
-  const choices=!scenes.length&&CONTINUATION.test(input.query.trim())?(await loadScenes(env,a.scopeId,"AND s.status='active' AND s.kind='goal' ORDER BY s.updated_at DESC LIMIT 3")):[];
   const refs=[...new Set(scenes.flatMap(s=>s.checkpoint?.constraintRefs??[]))];
-  const refRows=refs.length?(await q(env,SELECT_CURRENT+" AND e.freshness<>'unverified' AND e.normative_force<>'none' AND e.id IN (SELECT value FROM json_each(?))",a.scopeId,JSON.stringify(refs)).all<EntryRow>()).results:[];
+  const refRows=refs.length?(await q(env,SELECT_CURRENT+" AND e.freshness='verified' AND e.normative_force<>'none' AND e.id IN (SELECT value FROM json_each(?))",a.scopeId,JSON.stringify(refs)).all<EntryRow>()).results:[];
   mark('scenes');return {scenes,choices,refRows};
  })();
  const [vectors,sceneData]=await Promise.all([withDeadline(vectorTask,deadline),sceneTask]);
@@ -241,6 +251,11 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
 
  const top=Math.max(0,...memoryRows.map(r=>scores.get(r.id)??0));
  if(vectorBacked)memoryRows=memoryRows.filter(r=>{const s=scores.get(r.id)??0;return literalIds.has(r.id)||(s>=gates.memoryFloor&&s>=top-gates.memorySpread);});
+ // Member hits suggest a possible scene, never auto-resume or inject its checkpoint.
+ if(!sceneData.scenes.length&&!sceneData.choices.length&&!input.sceneIds?.length&&vectorBacked&&Date.now()<deadline){
+  const related=memoryRows.filter(r=>r.freshness==='verified'&&!literalIds.has(r.id)).map(r=>r.id).slice(0,12);
+  if(related.length>=2){const [candidates,fence]=await Promise.all([scenesForMemories(env,a.scopeId,related),scopeRead(env,a).first<{epoch:number;grant_ok:number|null}>()]);assertScopeRow(a,fence??undefined);sceneData.choices=candidates;}
+ }
  // must_not always applies. Other constraints are dropped only when clearly unrelated;
  // without vector evidence every applicable constraint is kept (fail safe).
  const applicable=constraints.filter(r=>r.normative_force==='must_not'||r.normative_force==='must'||!vectorBacked||(scores.get(r.id)??0)>=gates.constraintFloor);
@@ -326,7 +341,7 @@ export function renderContext(items:RecallItem[],knowledgeLines:string[],sceneBl
  section('Core memories',items.filter(i=>i.section==='core'));
  if(sceneBlock)parts.push(sceneBlock);
  section('Scene constraints',items.filter(i=>i.section==='scene'));
- if(sceneChoices.length)parts.push('## Ambiguous continuation target','Possible targets; ask the user to confirm rather than choosing one yourself: '+sceneChoices.map(s=>safe(s.name)).join('; '));
+ if(sceneChoices.length)parts.push('## Ambiguous continuation target / possible scene targets','Possible targets; ask the user to confirm rather than choosing one yourself: '+sceneChoices.map(s=>safe(s.name)).join('; '));
  section('Applicable constraints',items.filter(i=>i.section==='constraint'));
  section('Relevant memories',items.filter(i=>i.section==='memory'));
  if(knowledgeLines.length)parts.push(KNOWLEDGE_HEADER,...knowledgeLines);

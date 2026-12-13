@@ -13,14 +13,14 @@ export type CheckpointItem={text:string;sourceIds:string[]};
 export type NextItem=CheckpointItem&{status:'proposed'|'confirmed'};
 export type Checkpoint={approval:CheckpointItem|null;verified:CheckpointItem[];next:NextItem[];constraintRefs:string[];resourceRefs:string[];stateRevision:number;updatedAt:string};
 export type SceneSummary={id:string;kind:'persistent'|'goal';name:string;description:string;status:string;goalStatus:string|null;externalRef:string|null;stateRevision:number;
- updatedAt:string;archivedFrom?:string|null;checkpoint:Checkpoint|null};
+ updatedAt:string;archivedFrom?:string|null;aliases?:string[];checkpoint:Checkpoint|null};
 type SceneRow={id:string;kind:'persistent'|'goal';name:string;description:string;status:string;goal_status:string|null;external_ref:string|null;state_revision:number;updated_at:string;
- archived_from:string|null;approval_json:string|null;verified_json:string|null;next_json:string|null;constraint_refs:string|null;resource_refs:string|null;cp_revision:number|null;cp_updated:string|null};
-const SELECT_SCENE=`SELECT s.id,s.kind,s.name,s.description,s.status,s.goal_status,s.external_ref,s.state_revision,s.updated_at,s.archived_from,
+ archived_from:string|null;aliases_json:string;approval_json:string|null;verified_json:string|null;next_json:string|null;constraint_refs:string|null;resource_refs:string|null;cp_revision:number|null;cp_updated:string|null};
+const SELECT_SCENE=`SELECT s.id,s.kind,s.name,s.description,s.status,s.goal_status,s.external_ref,s.state_revision,s.updated_at,s.archived_from,s.aliases_json,
  c.approval_json,c.verified_json,c.next_json,c.constraint_refs,c.resource_refs,c.state_revision AS cp_revision,c.updated_at AS cp_updated
  FROM memory_scenes s LEFT JOIN memory_checkpoints c ON c.scope_id=s.scope_id AND c.scene_id=s.id WHERE s.scope_id=?`;
 export function sceneFromRow(r:SceneRow):SceneSummary{
- return {id:r.id,kind:r.kind,name:r.name,description:r.description,status:r.status,goalStatus:r.goal_status,externalRef:r.external_ref,stateRevision:r.state_revision,updatedAt:r.updated_at,archivedFrom:r.archived_from,
+ return {id:r.id,kind:r.kind,name:r.name,description:r.description,status:r.status,goalStatus:r.goal_status,externalRef:r.external_ref,stateRevision:r.state_revision,updatedAt:r.updated_at,archivedFrom:r.archived_from,aliases:JSON.parse(r.aliases_json),
   checkpoint:r.cp_revision===null?null:{approval:r.approval_json?JSON.parse(r.approval_json):null,verified:JSON.parse(r.verified_json!),next:JSON.parse(r.next_json!),
    constraintRefs:JSON.parse(r.constraint_refs!),resourceRefs:JSON.parse(r.resource_refs!),stateRevision:r.cp_revision,updatedAt:r.cp_updated!}};
 }
@@ -32,7 +32,7 @@ export async function listScenes(env:Env,a:MemoryAccess,raw:unknown){
  const input=z.object({status:z.enum(['active','dormant','archived','all']).default('active'),limit:z.number().int().min(1).max(100).default(50)}).strict().parse(raw);
  await requireScope(env,a);
  const scenes=await loadScenes(env,a.scopeId,"AND (?='all' OR s.status=?) ORDER BY s.updated_at DESC LIMIT ?",input.status,input.status,input.limit);
- const counts=new Map((await q(env,'SELECT scene_id,count(*) n FROM memory_scene_members WHERE scope_id=? GROUP BY scene_id',a.scopeId).all<{scene_id:string;n:number}>()).results.map(r=>[r.scene_id,r.n]));
+ const counts=new Map((await q(env,'SELECT scene_id,count(*) n FROM memory_scene_members WHERE scope_id=? AND scene_id IN (SELECT value FROM json_each(?)) GROUP BY scene_id',a.scopeId,JSON.stringify(scenes.map(s=>s.id))).all<{scene_id:string;n:number}>()).results.map(r=>[r.scene_id,r.n]));
  return {items:scenes.map(s=>({...s,memories:counts.get(s.id)??0}))};
 }
 export async function readScene(env:Env,a:MemoryAccess,id:string){
@@ -109,12 +109,13 @@ export async function forgetScene(env:Env,a:MemoryAccess,id:string,raw:unknown){
 
 const sceneName=z.string().trim().min(1).max(120);
 const sceneDescription=z.string().trim().max(1000);
+const sceneAliases=z.array(z.string().trim().min(2).max(120)).max(12).transform(v=>[...new Map(v.map(x=>[x.replace(/[A-Z]/g,c=>c.toLowerCase()),x])).values()]);
 const sceneStatus=z.enum(['active','dormant','archived']);
 const sceneGoalStatus=z.enum(['proposed','active','paused','completed','cancelled']);
 const sceneRevision=z.number().int().positive();
 const sceneUuid=z.string().uuid();
-export const sceneCreateInput=z.object({requestId:z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),kind:z.enum(['persistent','goal']),name:sceneName,description:sceneDescription.default(''),goalStatus:sceneGoalStatus.optional()}).strict();
-export const sceneEditInput=z.object({expectedStateRevision:sceneRevision,restore:z.literal(true).optional(),name:sceneName.optional(),description:sceneDescription.optional(),status:sceneStatus.optional(),goalStatus:sceneGoalStatus.optional(),externalRef:z.string().max(300).nullable().optional()}).strict();
+export const sceneCreateInput=z.object({requestId:z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),kind:z.enum(['persistent','goal']),name:sceneName,description:sceneDescription.default(''),aliases:sceneAliases.default([]),goalStatus:sceneGoalStatus.optional()}).strict();
+export const sceneEditInput=z.object({expectedStateRevision:sceneRevision,restore:z.literal(true).optional(),name:sceneName.optional(),description:sceneDescription.optional(),aliases:sceneAliases.optional(),status:sceneStatus.optional(),goalStatus:sceneGoalStatus.optional(),externalRef:z.string().max(300).nullable().optional()}).strict();
 export const sceneMembersInput=z.object({expectedStateRevision:sceneRevision,mode:z.enum(['add','remove','replace']),entryIds:z.array(sceneUuid).max(100)}).strict();
 const checkpointItemInput=z.object({text:z.string().trim().min(1).max(1000),sourceIds:z.array(memoryIdSchema).max(20)}).strict();
 const nextItemInput=checkpointItemInput.extend({status:z.enum(['proposed','confirmed'])});
@@ -131,7 +132,7 @@ export async function createScene(env:Env,a:MemoryAccess,raw:unknown){
  requireMemoryManagement(a);await requireScope(env,a);
  const x=sceneCreateInput.parse(raw);
  if(x.kind==='persistent'&&x.goalStatus)throw new MemoryError('NOT_A_GOAL');
- if(containsCredential(x.name+'\n'+x.description))throw new MemoryError('INVALID_ARGUMENT','Do not store credentials.');
+ if(containsCredential(x.name+'\n'+x.description+'\n'+x.aliases.join(' ')))throw new MemoryError('INVALID_ARGUMENT','Do not store credentials.');
  const mutationId='scene-create:'+await sha256(JSON.stringify([a.grantId??'owner',a.actorId,x.requestId]));
  const digest=await sha256(JSON.stringify(x));
  const lookup=async()=>{
@@ -144,7 +145,7 @@ export async function createScene(env:Env,a:MemoryAccess,raw:unknown){
  const id=crypto.randomUUID(),ts=now();
  try{
   await sceneBatch(env,a,[scopeGuard(env,a),
-   q(env,'INSERT INTO memory_scenes(scope_id,id,kind,name,description,goal_status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',a.scopeId,id,x.kind,x.name,x.description,x.kind==='goal'?x.goalStatus??'active':null,ts,ts),
+   q(env,'INSERT INTO memory_scenes(scope_id,id,kind,name,description,aliases_json,goal_status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',a.scopeId,id,x.kind,x.name,x.description,JSON.stringify(x.aliases),x.kind==='goal'?x.goalStatus??'active':null,ts,ts),
    q(env,'INSERT INTO memory_mutations(scope_id,mutation_id,actor_id,payload_hash,receipt_json,committed_at) VALUES(?,?,?,?,?,?)',a.scopeId,mutationId,a.actorId,digest,JSON.stringify({mutationId,items:[],sceneId:id}),ts)]);
  }catch(e){await requireScope(env,a);const replay=await lookup();if(replay)return replay;throw e;}
  return readScene(env,a,id);
@@ -159,11 +160,11 @@ export async function editScene(env:Env,a:MemoryAccess,id:string,raw:unknown){
  if(x.restore&&!scene.archivedFrom)throw new MemoryError('ARCHIVE_STATUS_UNKNOWN','Choose active or dormant explicitly for a legacy archive.');
  const status=x.restore?scene.archivedFrom:x.status;
  if(x.goalStatus&&scene.kind!=='goal')throw new MemoryError('NOT_A_GOAL');
- if(containsCredential((x.name??'')+'\n'+(x.description??'')+'\n'+(x.externalRef??'')))throw new MemoryError('INVALID_ARGUMENT');
+ if(containsCredential((x.name??'')+'\n'+(x.description??'')+'\n'+(x.aliases??[]).join(' ')+'\n'+(x.externalRef??'')))throw new MemoryError('INVALID_ARGUMENT');
  // External resource pointers are currently opaque; only an owner may add them.
  if(a.grantId&&x.externalRef!=null&&x.externalRef!==scene.externalRef)throw new MemoryError('INSUFFICIENT_SCOPE','External links require owner management.');
  await sceneBatch(env,a,[scopeGuard(env,a),sceneGuard(env,a,id,x.expectedStateRevision),
-  q(env,`UPDATE memory_scenes SET name=COALESCE(?,name),description=COALESCE(?,description),status=COALESCE(?,status),archived_from=CASE WHEN ?='archived' AND status<>'archived' THEN status WHEN ? IN ('active','dormant') THEN NULL ELSE archived_from END,goal_status=COALESCE(?,goal_status),external_ref=CASE WHEN ? THEN ? ELSE external_ref END,state_revision=state_revision+1,updated_at=? WHERE scope_id=? AND id=?`,x.name??null,x.description??null,status??null,status??null,status??null,x.goalStatus??null,Number(x.externalRef!==undefined),x.externalRef??null,now(),a.scopeId,id)]);
+  q(env,`UPDATE memory_scenes SET name=COALESCE(?,name),description=COALESCE(?,description),aliases_json=COALESCE(?,aliases_json),status=COALESCE(?,status),archived_from=CASE WHEN ?='archived' AND status<>'archived' THEN status WHEN ? IN ('active','dormant') THEN NULL ELSE archived_from END,goal_status=COALESCE(?,goal_status),external_ref=CASE WHEN ? THEN ? ELSE external_ref END,state_revision=state_revision+1,updated_at=? WHERE scope_id=? AND id=?`,x.name??null,x.description??null,x.aliases===undefined?null:JSON.stringify(x.aliases),status??null,status??null,status??null,x.goalStatus??null,Number(x.externalRef!==undefined),x.externalRef??null,now(),a.scopeId,id)]);
  return readScene(env,a,id);
 }
 export async function manageSceneMembers(env:Env,a:MemoryAccess,id:string,raw:unknown){
@@ -207,4 +208,55 @@ export async function editSceneCheckpoint(env:Env,a:MemoryAccess,id:string,raw:u
   q(env,'UPDATE memory_scenes SET state_revision=state_revision+1,updated_at=? WHERE scope_id=? AND id=?',ts,a.scopeId,id)];
  await sceneBatch(env,a,statements);
  return readScene(env,a,id);
+}
+
+export async function scenesForMemories(env:Env,scopeId:string,entryIds:string[]){
+ if(!entryIds.length)return [];
+ const matches=(await q(env,`SELECT m.scene_id,count(*) AS hits FROM json_each(?) k
+ CROSS JOIN memory_scene_members m ON m.scope_id=? AND m.entry_id=k.value
+ CROSS JOIN memory_scenes s ON s.scope_id=m.scope_id AND s.id=m.scene_id
+ CROSS JOIN memory_entries e ON e.scope_id=m.scope_id AND e.id=m.entry_id
+ WHERE s.status<>'archived' AND e.status='active' AND e.freshness='verified' GROUP BY m.scene_id HAVING count(*)>=2 ORDER BY hits DESC,m.scene_id LIMIT 3`,JSON.stringify([...new Set(entryIds)].slice(0,12)),scopeId).all<{scene_id:string;hits:number}>()).results;
+ if(!matches.length)return [];
+ return loadScenes(env,scopeId,"AND s.status<>'archived' AND s.id IN (SELECT value FROM json_each(?))",JSON.stringify(matches.map(m=>m.scene_id)));
+}
+
+/** Bounded exact term lookup: ASCII token boundaries, CJK substring matching. */
+export function sceneTermMatches(text:string,term:string){
+ const t=term.trim().toLowerCase(),hay=text.toLowerCase();
+ if(t.length<2)return false;
+ let start=0;
+ while(true){
+  const at=hay.indexOf(t,start);if(at<0)return false;
+  const before=hay[at-1]??'',after=hay[at+t.length]??'';
+  if(!(/^[a-z0-9_]$/.test(t[0]!)&&/[a-z0-9_]/.test(before))&&!(/[a-z0-9_]$/.test(t)&&/[a-z0-9_]/.test(after)))return true;
+  start=at+1;
+ }
+}
+export function sceneLookupTerms(text:string){
+ const bounded=text.length<=1200?text:text.slice(0,600)+' '+text.slice(-600),out=new Set<string>();
+ const add=(s:string)=>{if(s.length>=2&&s.length<=120&&out.size<256)out.add(s.toLowerCase());};
+ const parts=[...bounded.matchAll(/[a-zA-Z0-9][a-zA-Z0-9_.:-]*|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu)];
+ const words=parts.map(m=>m[0]);
+ add(bounded.trim());
+ for(const w of words.slice(0,64)){add(w);add(w.replace(/[.:-]+$/,''));}
+ // Mixed-script names such as Lumen 记忆 can appear next to unsegmented Chinese text.
+ for(let i=0;i+1<Math.min(parts.length,64);i++){
+  const left=parts[i]!,right=parts[i+1]!,gap=bounded.slice(left.index!+left[0].length,right.index!);
+  if(!/^\s*$/.test(gap))continue;
+  const latin=/^[a-zA-Z0-9]/;
+  if(latin.test(left[0])&&!latin.test(right[0]))for(let n=2;n<=Math.min(12,right[0].length);n++)add(left[0]+gap+right[0].slice(0,n));
+  if(!latin.test(left[0])&&latin.test(right[0]))for(let n=2;n<=Math.min(12,left[0].length);n++)add(left[0].slice(-n)+gap+right[0]);
+ }
+ const latin=bounded.match(/[a-zA-Z0-9][a-zA-Z0-9_.:-]*(?:[ \t]+[a-zA-Z0-9][a-zA-Z0-9_.:-]*)*/g)??[];
+ for(const run of latin){const w=run.split(/\s+/).slice(0,24);for(let n=2;n<=5;n++)for(let i=0;i+n<=w.length;i++)add(w.slice(i,i+n).join(' '));}
+ const cjk=words.filter(w=>/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+$/u.test(w));
+ for(let n=2;n<=12;n++)for(const w of cjk)for(let i=0;i+n<=Math.min(64,w.length)&&out.size<256;i++)add(w.slice(i,i+n));
+ return [...out];
+}
+export async function namedSceneCandidates(env:Env,scopeId:string,text:string,recent:SceneSummary[]=[]){
+ const terms=sceneLookupTerms(text);
+ if(!terms.length)return [];
+ const found=terms.length?await loadScenes(env,scopeId,"AND s.status<>'archived' AND s.id IN (SELECT t.scene_id FROM json_each(?) j CROSS JOIN memory_scene_terms t ON t.scope_id=? AND t.term=j.value GROUP BY t.scene_id LIMIT 32) LIMIT 32",JSON.stringify(terms),scopeId):[];
+ return [...new Map([...found,...recent].map(s=>[s.id,s])).values()].filter(s=>s.status!=='archived'&&[s.name,...(s.aliases??[])].some(t=>sceneTermMatches(text,t))).slice(0,8);
 }

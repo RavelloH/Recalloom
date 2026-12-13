@@ -22,7 +22,7 @@ const rows={
   session_id:nstr,seq:int.nullable(),time_zone:nstr,processed_at:nstr}).strict(),
  sessions:z.object({id:str,actor_id:str,parent_id:nstr,captured_seq:int,processed_seq:int,created_at:str,updated_at:str}).strict(),
  deferred:z.object({id:str,session_id:nstr,source_ids:str,reason:str,state:str,offered:int,created_at:str,updated_at:str}).strict(),
- scenes:z.object({id:str,kind:str,name:str,description:str,status:str,goal_status:nstr,external_ref:nstr,state_revision:int,created_at:str,updated_at:str,archived_from:z.enum(['active','dormant']).nullable().optional()}).strict(),
+ scenes:z.object({id:str,kind:str,name:str,description:str,status:str,goal_status:nstr,external_ref:nstr,state_revision:int,created_at:str,updated_at:str,archived_from:z.enum(['active','dormant']).nullable().optional(),aliases_json:str.optional()}).strict(),
  sceneMembers:z.object({scene_id:str,entry_id:str,created_at:str}).strict(),
  checkpoints:z.object({scene_id:str,approval_json:nstr,verified_json:str,next_json:str,constraint_refs:str,resource_refs:str,source_ids:str,state_revision:int,updated_at:str}).strict(),
  evidence:z.object({entry_id:str,semantic_revision:int,source_id:str,recorded_at:str}).strict(),
@@ -46,7 +46,7 @@ const SELECTS:Record<keyof SnapshotData,string>={
  sources:'SELECT id,actor_id,source_kind,basis,content,content_sha256,observed_at,recorded_at,session_id,seq,time_zone,processed_at FROM memory_sources WHERE scope_id=? ORDER BY id',
  sessions:'SELECT id,actor_id,parent_id,captured_seq,processed_seq,created_at,updated_at FROM memory_sessions WHERE scope_id=? ORDER BY id',
  deferred:'SELECT id,session_id,source_ids,reason,state,offered,created_at,updated_at FROM memory_deferred WHERE scope_id=? ORDER BY id',
- scenes:'SELECT id,kind,name,description,status,goal_status,external_ref,state_revision,created_at,updated_at,archived_from FROM memory_scenes WHERE scope_id=? ORDER BY id',
+ scenes:'SELECT id,kind,name,description,status,goal_status,external_ref,state_revision,created_at,updated_at,archived_from,aliases_json FROM memory_scenes WHERE scope_id=? ORDER BY id',
  sceneMembers:'SELECT scene_id,entry_id,created_at FROM memory_scene_members WHERE scope_id=? ORDER BY scene_id,entry_id',
  checkpoints:'SELECT scene_id,approval_json,verified_json,next_json,constraint_refs,resource_refs,source_ids,state_revision,updated_at FROM memory_checkpoints WHERE scope_id=? ORDER BY scene_id',
  evidence:'SELECT entry_id,semantic_revision,source_id,recorded_at FROM memory_evidence WHERE scope_id=? ORDER BY entry_id,semantic_revision,source_id',
@@ -104,6 +104,7 @@ async function verifyBundle(bundle:MemorySnapshot){
  for(const scene of d.scenes){
   if(scene.archived_from!=null&&scene.status!=='archived')bad('archive status on non-archived scene');
   if(bundle.format===MEMORY_SNAPSHOT_FORMAT&&scene.archived_from===undefined)bad('missing scene archive metadata');
+  if(scene.aliases_json!==undefined){try{const aliases=JSON.parse(scene.aliases_json);if(!Array.isArray(aliases)||aliases.length>12||aliases.some(x=>typeof x!=='string'||x.trim().length<2||x.length>120))bad('invalid scene aliases');}catch{bad('invalid scene aliases');}}
  }
  if(d.tombstones.some(t=>!['entry','source','scene'].includes(t.kind)))bad('invalid tombstone kind');
  for(const s of d.sources)if(await sha256(s.content)!==s.content_sha256)bad('source content hash');
@@ -185,8 +186,8 @@ export async function importMemorySnapshot(env:Env,a:MemoryAccess,raw:unknown,dr
  for(const x of d.sessions)statements.push(q(env,'INSERT OR IGNORE INTO memory_sessions(scope_id,id,actor_id,parent_id,captured_seq,processed_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
   S,x.id,x.actor_id,x.parent_id,x.captured_seq,x.processed_seq,x.created_at,x.updated_at));
  // Scenes restore if absent; membership only for entries that exist after the import.
- for(const x of keepScenes)statements.push(q(env,`INSERT OR IGNORE INTO memory_scenes(scope_id,id,kind,name,description,status,goal_status,external_ref,state_revision,created_at,updated_at,archived_from)
-  VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,S,x.id,x.kind,x.name,x.description,x.status,x.goal_status,x.external_ref,x.state_revision,x.created_at,x.updated_at,x.archived_from??null));
+ for(const x of keepScenes)statements.push(q(env,`INSERT OR IGNORE INTO memory_scenes(scope_id,id,kind,name,description,status,goal_status,external_ref,state_revision,created_at,updated_at,archived_from,aliases_json)
+  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,S,x.id,x.kind,x.name,x.description,x.status,x.goal_status,x.external_ref,x.state_revision,x.created_at,x.updated_at,x.archived_from??null,x.aliases_json??'[]'));
  // Sources forgotten in the target (or in the bundle) take their quoted text with them.
  const forgottenSources=new Set([...skipSources].filter(id=>forgotten.has('source:'+id)).concat(d.tombstones.filter(t=>t.kind==='source').map(t=>t.id)));
  const cites=(ids:unknown)=>Array.isArray(ids)&&ids.some(id=>forgottenSources.has(String(id)));

@@ -93,6 +93,7 @@ function ScenesView(){
     <div className="memory-row-head"><strong>{s.name}</strong><span className="memory-badges"><Badge label={s.kind==='goal'?'目标':'场景'}/>
      {s.goalStatus&&<Badge label={{proposed:'提议',active:'进行中',paused:'暂停',completed:'已完成',cancelled:'已取消'}[s.goalStatus]??s.goalStatus}/>}<span className="muted small">{s.memories??0} 条记忆</span></span></div>
     {s.description&&<p className="small">{s.description}</p>}
+    {!!s.aliases?.length&&<p className="muted small">别名：{s.aliases.join('、')}</p>}
     {s.checkpoint?.approval&&<p className="small">已批准：{s.checkpoint.approval.text}</p>}
     {s.checkpoint?.verified.map((v,i)=><p key={'v'+i} className="small">已验证：{v.text}</p>)}
     {s.checkpoint?.next.map((n,i)=><p key={'n'+i} className="small">{n.status==='confirmed'?'下一步：':'建议：'}{n.text}</p>)}
@@ -149,13 +150,14 @@ function StatusView(){
 }
 
 function SceneCreateDialog({onClose,onSaved}:{onClose:()=>void;onSaved:(id:string)=>Promise<void>}){
- const [name,setName]=useState(''),[description,setDescription]=useState(''),[kind,setKind]=useState<'persistent'|'goal'>('persistent'),[busy,setBusy]=useState(false),[error,setError]=useState<unknown>(null);
- const save=async()=>{setBusy(true);setError(null);try{const x=await createScene({name,description,kind});await onSaved(x.id);}catch(e){setError(e);}finally{setBusy(false);}};
+ const [name,setName]=useState(''),[description,setDescription]=useState(''),[aliases,setAliases]=useState(''),[kind,setKind]=useState<'persistent'|'goal'>('persistent'),[busy,setBusy]=useState(false),[error,setError]=useState<unknown>(null);
+ const save=async()=>{setBusy(true);setError(null);try{const x=await createScene({name,description,kind,aliases:aliases.split(/[\n,，、]/).map(s=>s.trim()).filter(Boolean)});await onSaved(x.id);}catch(e){setError(e);}finally{setBusy(false);}};
  return <Dialog isOpen onOpenChange={v=>{if(!v&&!busy)onClose();}} purpose="form" width={520} padding={4} aria-label="创建场景">
   <div className="memory-edit"><h2>创建场景</h2>
    <Selector label="类型" value={kind} onChange={v=>setKind(v as typeof kind)} options={[{value:'persistent',label:'长期场景'},{value:'goal',label:'目标'}]}/>
    <TextInput label="名称" value={name} onChange={setName} width="100%"/>
    <TextArea label="描述" value={description} onChange={setDescription} width="100%"/>
+   <TextInput label="别名（用顿号或逗号分隔）" value={aliases} onChange={setAliases} width="100%"/>
    {error!==null&&<ErrorText error={error}/>}
    <div className="memory-actions"><Button label="创建" variant="primary" isDisabled={busy||!name.trim()} isLoading={busy} onClick={()=>void save()}/><Button label="取消" isDisabled={busy} onClick={onClose}/></div>
   </div>
@@ -163,9 +165,9 @@ function SceneCreateDialog({onClose,onSaved}:{onClose:()=>void;onSaved:(id:strin
 }
 function SceneDetailDialog({id,onClose}:{id:string;onClose:()=>void}){
  const client=useQueryClient(),detail=useQuery({queryKey:['memory-scene',id],queryFn:()=>readScene(id)}),s=detail.data;
- const [name,setName]=useState(''),[description,setDescription]=useState(''),[member,setMember]=useState(''),[next,setNext]=useState(''),[status,setStatus]=useState('active');
+ const [name,setName]=useState(''),[description,setDescription]=useState(''),[aliases,setAliases]=useState(''),[member,setMember]=useState(''),[next,setNext]=useState(''),[status,setStatus]=useState('active');
  const [error,setError]=useState<unknown>(null),[busy,setBusy]=useState(false);
- useEffect(()=>{if(s){setName(s.name);setDescription(s.description);setStatus(s.status);setNext((s.checkpoint?.next??[]).filter(n=>n.status==='proposed').map(n=>n.text).join('\n'));}},[s]);
+ useEffect(()=>{if(s){setName(s.name);setDescription(s.description);setAliases((s.aliases??[]).join('、'));setStatus(s.status);setNext((s.checkpoint?.next??[]).filter(n=>n.status==='proposed').map(n=>n.text).join('\n'));}},[s]);
  const act=async(work:()=>Promise<unknown>)=>{setBusy(true);setError(null);try{await work();await Promise.all([client.invalidateQueries({queryKey:['memory-scene',id]}),client.invalidateQueries({queryKey:['memory-scenes']})]);}catch(e){setError(e);}finally{setBusy(false);}};
  const patch=(fields:Parameters<typeof editCheckpoint>[1])=>editCheckpoint(id,fields);
  const base=()=>({expectedStateRevision:s!.stateRevision,expectedCheckpointRevision:s!.checkpoint?.stateRevision??null});
@@ -175,8 +177,9 @@ function SceneDetailDialog({id,onClose}:{id:string;onClose:()=>void}){
    {s&&<>
     <TextInput label="名称" value={name} onChange={setName} width="100%"/>
     <TextArea label="描述" value={description} onChange={setDescription} width="100%"/>
+   <TextInput label="别名（用顿号或逗号分隔）" value={aliases} onChange={setAliases} width="100%"/>
     <Selector label="生命周期" value={status} onChange={setStatus} options={[{value:'active',label:'活跃'},{value:'dormant',label:'休眠'},{value:'archived',label:'归档'}]}/>
-    <Button label="保存属性" variant="primary" isDisabled={busy||!name.trim()} onClick={()=>void act(()=>editScene(id,{expectedStateRevision:s.stateRevision,name,description,status}))}/>
+    <Button label="保存属性" variant="primary" isDisabled={busy||!name.trim()} onClick={()=>void act(()=>editScene(id,{expectedStateRevision:s.stateRevision,name,description,aliases:aliases.split(/[\n,，、]/).map(s=>s.trim()).filter(Boolean),status}))}/>
     <h3>成员记忆</h3>
     {(s.members??[]).map(m=><div className="memory-row-head" key={m.id}><span>{m.title} · {TYPE_LABELS[m.type]}</span><Button label="移除" size="sm" isDisabled={busy||s.status==='archived'} onClick={()=>void act(()=>editSceneMembers(id,{expectedStateRevision:s.stateRevision,mode:'remove',entryIds:[m.id]}))}/></div>)}
     <TextInput label="添加成员（完整记忆 ID）" value={member} onChange={setMember} width="100%"/>
