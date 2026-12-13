@@ -499,7 +499,7 @@ export async function repairLegacyArchive(env:Env,a:MemoryAccess,id:string,raw:u
 // Explicit trust upgrade from an already admitted user source, not arbitrary agent text.
 export const memoryConfirmEvidenceInput=z.object({
  requestId:z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),expectedStateRevision:z.number().int().positive(),
- sourceId:memoryIdSchema,reason:z.string().trim().min(1).max(500)
+ sourceId:memoryIdSchema,reason:z.string().trim().min(1).max(500),resolveDispute:z.boolean().optional()
 }).strict();
 export async function confirmMemoryEvidence(env:Env,a:MemoryAccess,id:string,raw:unknown){
  requireMemoryManagement(a);await requireScope(env,a);
@@ -511,8 +511,10 @@ export async function confirmMemoryEvidence(env:Env,a:MemoryAccess,id:string,raw
  const row=await q(env,SELECT_ENTRY+' WHERE e.scope_id=? AND e.id=?',S,id).first<Row>();
  if(!row||row.status==='withdrawn')throw new MemoryError('MEMORY_NOT_FOUND');
  if(row.state_revision!==x.expectedStateRevision)throw new MemoryError('STALE_REVISION');
- if(row.status!=='active')throw new MemoryError('MEMORY_NOT_ACTIVE');
- if(row.freshness==='verified')throw new MemoryError('MEMORY_TRUST_UNCHANGED');
+ const resolving=x.resolveDispute===true;
+ if(resolving?row.status!=='disputed':row.status!=='active')throw new MemoryError(resolving?'MEMORY_NOT_DISPUTED':'MEMORY_NOT_ACTIVE');
+ if(resolving&&await q(env,"SELECT 1 FROM memory_assertions WHERE scope_id=? AND entry_id=? AND disposition='valid_history' LIMIT 1",S,id).first())throw new MemoryError('IDENTITY_HISTORY_REQUIRES_REVIEW','Historical disputes require explicit timeline review.');
+ if(row.freshness==='verified'&&!resolving)throw new MemoryError('MEMORY_TRUST_UNCHANGED');
  if(row.normative_force!=='none'||row.core_policy==='pinned')throw new MemoryError('EVIDENCE_REQUIRED','Use the owner review path for protected rules and pinned memories.');
  const source=await q(env,"SELECT id,actor_id,basis,content,content_sha256,recorded_at,observed_at FROM memory_sources WHERE scope_id=? AND id=? AND basis IN ('user-stated','user-corrected')",S,x.sourceId).first<SourceRow&{content:string}>();
  // Only an actual admitted statement by the same client, verbatim as written.
@@ -520,15 +522,33 @@ export async function confirmMemoryEvidence(env:Env,a:MemoryAccess,id:string,raw
  if(!source||a.grantId&&source.actor_id!==a.actorId||await sha256(source.content)!==source.content_sha256||![row.content.trim(),(row.title+'\n\n'+row.content).trim()].includes(source.content.trim()))throw new MemoryError('EVIDENCE_REQUIRED','Use a stored user statement matching the memory exactly. Weak, unrelated or another client’s sources cannot confirm it.');
  if(await q(env,'SELECT 1 FROM memory_evidence WHERE scope_id=? AND entry_id=? AND source_id=? LIMIT 1',S,id,x.sourceId).first())throw new MemoryError('NO_NEW_EVIDENCE');
  const sem=row.semantic_revision+1,state=row.state_revision+1,ts=now(),time=intervalSchema.parse(JSON.parse(row.time_json));
- const snapshot={type:row.type,title:row.title,subjectId:row.subject_id,attributeKey:row.attribute_key,qualifierKey:row.qualifier_key,cardinality:row.cardinality,status:row.status,freshness:'verified',normativeForce:row.normative_force,corePolicy:row.core_policy,time,management:'confirm_evidence',evidence:a.grantId?'client-attested-user-source':'stored-user-source'};
+ const snapshot={type:row.type,title:row.title,subjectId:row.subject_id,attributeKey:row.attribute_key,qualifierKey:row.qualifier_key,cardinality:row.cardinality,status:resolving?'active':row.status,freshness:'verified',normativeForce:row.normative_force,corePolicy:row.core_policy,time,management:resolving?'resolve_dispute':'confirm_evidence',evidence:a.grantId?'client-attested-user-source':'stored-user-source'};
  const result:Receipt={mutationId,items:[{id,op:'refine',stateRevision:state,semanticRevision:sem,bodyRevision:row.body_revision,changed:true}]};
- try{await batchOrExplain(env,a,[scopeGuard(env,a),guard(env,"EXISTS(SELECT 1 FROM memory_entries WHERE scope_id=? AND id=? AND state_revision=? AND status='active')",S,id,x.expectedStateRevision),
+ try{await batchOrExplain(env,a,[scopeGuard(env,a),guard(env,"EXISTS(SELECT 1 FROM memory_entries WHERE scope_id=? AND id=? AND state_revision=? AND status=?)",S,id,x.expectedStateRevision,row.status),
   guard(env,'EXISTS(SELECT 1 FROM memory_sources WHERE scope_id=? AND id=? AND actor_id=? AND basis=? AND content_sha256=?) AND NOT EXISTS(SELECT 1 FROM memory_evidence WHERE scope_id=? AND entry_id=? AND source_id=?)',S,source.id,source.actor_id,source.basis,source.content_sha256,S,id,source.id),
-  updateAssertion(env,S,id,row.semantic_revision,'refined',time),revision(env,a,id,sem,row.body_revision,row.content,row.content_sha256,'refine',snapshot,x.reason,mutationId,ts),assertion(env,S,id,sem,row.disposition,time),
+  ...(resolving?[guard(env,"NOT EXISTS(SELECT 1 FROM memory_assertions WHERE scope_id=? AND entry_id=? AND disposition='valid_history')",S,id),...historyGuard(env,S,row.identity_key,time),q(env,"UPDATE memory_assertions SET disposition='disputed' WHERE scope_id=? AND entry_id=? AND disposition='current'",S,id)]:[updateAssertion(env,S,id,row.semantic_revision,'refined',time)]),
+  revision(env,a,id,sem,row.body_revision,row.content,row.content_sha256,'refine',snapshot,x.reason,mutationId,ts),assertion(env,S,id,sem,resolving?'current':row.disposition,time),
   q(env,'INSERT INTO memory_evidence(scope_id,entry_id,semantic_revision,source_id,recorded_at) SELECT scope_id,entry_id,?,source_id,recorded_at FROM memory_evidence WHERE scope_id=? AND entry_id=? AND semantic_revision=?',sem,S,id,row.semantic_revision),
   evidence(env,a,id,sem,[source.id],ts),
-  q(env,"UPDATE memory_entries SET freshness='verified',semantic_revision=?,state_revision=?,updated_at=?,last_verified_at=MAX(COALESCE(last_verified_at,''),?) WHERE scope_id=? AND id=?",sem,state,ts,source.observed_at??source.recorded_at,S,id),
+  q(env,"UPDATE memory_entries SET status=?,freshness='verified',semantic_revision=?,state_revision=?,updated_at=?,last_verified_at=MAX(COALESCE(last_verified_at,''),?) WHERE scope_id=? AND id=?",resolving?'active':row.status,sem,state,ts,source.observed_at??source.recorded_at,S,id),
   q(env,'INSERT INTO memory_mutations(scope_id,mutation_id,actor_id,payload_hash,receipt_json,committed_at) VALUES(?,?,?,?,?,?)',S,mutationId,a.actorId,digest,JSON.stringify(result),ts)]);
  }catch(error){await requireScope(env,a);const replay=await receipt(env,a,plan,digest);if(replay)return replay;throw error;}
  return result;
+}
+
+// Exact-match candidate discovery: metadata only, no source body or other-client lookup.
+export const memoryEvidenceCandidatesInput=z.object({limit:z.number().int().min(1).max(20).default(10)}).strict();
+export async function memoryEvidenceCandidates(env:Env,a:MemoryAccess,id:string,raw:unknown){
+ requireMemoryManagement(a);await requireScope(env,a);
+ const x=memoryEvidenceCandidatesInput.parse(raw),S=a.scopeId;
+ const row=await q(env,SELECT_ENTRY+' WHERE e.scope_id=? AND e.id=?',S,id).first<Row>();
+ if(!row||row.status==='withdrawn')throw new MemoryError('MEMORY_NOT_FOUND');
+ const hashes=[...new Set(await Promise.all([row.content.trim(),(row.title+'\n\n'+row.content).trim()].map(sha256)))];
+ const candidates=(await q(env,`SELECT s.id,s.basis,s.recorded_at AS recordedAt,s.observed_at AS observedAt
+ FROM memory_sources s WHERE s.scope_id=? AND s.content_sha256 IN (SELECT value FROM json_each(?))
+ AND s.basis IN ('user-stated','user-corrected')${a.grantId?' AND s.actor_id=?':''}
+ AND NOT EXISTS(SELECT 1 FROM memory_evidence v WHERE v.scope_id=s.scope_id AND v.entry_id=? AND v.source_id=s.id)
+ ORDER BY s.recorded_at DESC,s.id LIMIT ?`,S,JSON.stringify(hashes),...(a.grantId?[a.actorId]:[]),id,x.limit).all<{id:string;basis:string;recordedAt:string;observedAt:string|null}>()).results;
+ await requireScope(env,a);
+ return {id,expectedStateRevision:row.state_revision,items:candidates};
 }

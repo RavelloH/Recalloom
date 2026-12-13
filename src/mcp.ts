@@ -21,7 +21,7 @@ import {publishFeedSchema,feedListInput,feedFeedbackInput} from './feed-model.js
 import {publishFeed,listFeed,getFeedItem,listFeedFeedback} from './feed.js';
 import {getHelp,listHelpResources,HELP_TOPICS,RMD_COMPONENT_NAMES,RMD_NODE_NAMES,type HelpTopic} from './help/index.js';
 import {MemoryError,requireMemoryManagement,type MemoryAccess} from './memory/access.js';
-import {memoryEditInput,editMemoryEntry,readMemoryEntry,memoryIdentityInput,reclassifyMemoryIdentity,memoryRepairArchiveInput,repairLegacyArchive,memoryConfirmEvidenceInput,confirmMemoryEvidence} from './memory/store.js';
+import {memoryEditInput,editMemoryEntry,readMemoryEntry,memoryIdentityInput,reclassifyMemoryIdentity,memoryRepairArchiveInput,repairLegacyArchive,memoryConfirmEvidenceInput,confirmMemoryEvidence,memoryEvidenceCandidatesInput,memoryEvidenceCandidates} from './memory/store.js';
 import {memoryRestructureInput,restructureMemory} from './memory/restructure.js';
 import {contextSearch,contextSearchInput} from './memory/recall.js';
 import {listScenes,readScene,createScene,editScene,manageSceneMembers,editSceneCheckpoint,sceneCreateInput,sceneEditInput,sceneMembersInput,sceneCheckpointInput,sceneForgetInput,forgetScene,sceneHistoryInput,sceneHistory} from './memory/scenes.js';
@@ -31,7 +31,7 @@ import {parseCollectionDescription} from './collection-parser.js';
 import {collectionResults,deleteCollection,getCollection,listCollections,resolveCollectionDraft,saveCollection} from './collections.js';
 import {feedStateInput} from './feed-model.js';
 import {updateFeedState} from './feed.js';
-import {listMemoryInput,listMemoryEntries,memoryEntryHistory,memoryArchiveStateInput,archiveMemoryEntry,restoreMemoryEntry,memoryForgetInput,forgetMemoryEntry} from './memory/manage.js';
+import {listMemoryInput,listMemoryEntries,memoryEntryHistory,memoryArchiveStateInput,archiveMemoryEntry,restoreMemoryEntry,memoryForgetInput,forgetMemoryEntry,memoryLineageInput,memoryLineage} from './memory/manage.js';
 import {expandShortIds,schemaHasIds,widenIdSchema} from './short-id.js';
 
 const uuid=z.string().uuid().describe('Stable record/folder UUID returned by browse, search, or resolve_path.');
@@ -208,6 +208,8 @@ const toolSchemas={
   memory_identity:memoryIdentityInput.extend({id:uuid}),
   memory_archive_repair:memoryRepairArchiveInput.extend({id:uuid}),
   memory_confirm_evidence:memoryConfirmEvidenceInput.extend({id:uuid}),
+  memory_evidence_candidates:memoryEvidenceCandidatesInput.extend({id:uuid}),
+  memory_lineage:memoryLineageInput.extend({id:uuid}),
   memory_record:memoryRecordInput,
   memory_archive:memoryArchiveStateInput.extend({id:uuid}),
   memory_restore:memoryArchiveStateInput.extend({id:uuid}),
@@ -246,7 +248,7 @@ const inputSchemas=new Map<z.ZodTypeAny,unknown>([...strictJson.keys()].map(sche
 
 /** `area` selects the OAuth scope family: notes (knowledge), memory, or any (help). */
 type ToolArea='notes'|'memory'|'any';
-type ToolContext={memory:(write:boolean)=>Promise<MemoryAccess>};
+type ToolContext={memory:(write:boolean)=>Promise<MemoryAccess>;notesRead?:boolean};
 type ToolDefinition={schema:z.ZodTypeAny;write:boolean;area?:ToolArea;action:(env:Env,actor:string,input:any,ctx:ToolContext)=>Promise<unknown>};
 const toolDefinitions:Record<RecalloomToolName,ToolDefinition>={
   get_help:{schema:toolSchemas.get_help,write:false,area:'any',action:(env,actor,x)=>Promise.resolve(getHelp(x.topic,{component:x.component,node:x.node,kind:x.kind}))},
@@ -332,6 +334,8 @@ const toolDefinitions:Record<RecalloomToolName,ToolDefinition>={
   memory_forget:{schema:toolSchemas.memory_forget,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return forgetMemoryEntry(env,await ctx.memory(true),id,input);}},
   memory_identity:{schema:toolSchemas.memory_identity,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return reclassifyMemoryIdentity(env,await ctx.memory(true),id,input);}},
   memory_archive_repair:{schema:toolSchemas.memory_archive_repair,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return repairLegacyArchive(env,await ctx.memory(true),id,input);}},
+  memory_evidence_candidates:{schema:toolSchemas.memory_evidence_candidates,write:false,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return memoryEvidenceCandidates(env,await ctx.memory(false),id,input);}},
+  memory_lineage:{schema:toolSchemas.memory_lineage,write:false,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return memoryLineage(env,await ctx.memory(false),id,input);}},
   memory_confirm_evidence:{schema:toolSchemas.memory_confirm_evidence,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return confirmMemoryEvidence(env,await ctx.memory(true),id,input);}},
   memory_restructure:{schema:toolSchemas.memory_restructure,write:true,area:'memory',action:async(env,actor,x,ctx)=>restructureMemory(env,await ctx.memory(true),x)},
   memory_edit:{schema:toolSchemas.memory_edit,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return editMemoryEntry(env,await ctx.memory(true),id,input);}},
@@ -344,7 +348,7 @@ const toolDefinitions:Record<RecalloomToolName,ToolDefinition>={
   memory_scene_create:{schema:toolSchemas.memory_scene_create,write:true,area:'memory',action:async(env,actor,x,ctx)=>createScene(env,await ctx.memory(true),x)},
   memory_scene_edit:{schema:toolSchemas.memory_scene_edit,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return editScene(env,await ctx.memory(true),id,input);}},
   memory_scene_members:{schema:toolSchemas.memory_scene_members,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return manageSceneMembers(env,await ctx.memory(true),id,input);}},
-  memory_scene_checkpoint:{schema:toolSchemas.memory_scene_checkpoint,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return editSceneCheckpoint(env,await ctx.memory(true),id,input);}},
+  memory_scene_checkpoint:{schema:toolSchemas.memory_scene_checkpoint,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return editSceneCheckpoint(env,await ctx.memory(true),id,input,ctx.notesRead===true);}},
   memory_scene_list:{schema:toolSchemas.memory_scene_list,write:false,area:'memory',action:async(env,actor,x,ctx)=>listScenes(env,await ctx.memory(false),x)},
   memory_scene_read:{schema:toolSchemas.memory_scene_read,write:false,area:'memory',action:async(env,actor,x,ctx)=>readScene(env,await ctx.memory(false),x.id)},
   memory_scene_history:{schema:toolSchemas.memory_scene_history,write:false,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return sceneHistory(env,await ctx.memory(false),id,input);}},
@@ -431,11 +435,11 @@ export async function runTool(env:Env,scopes:readonly string[],actor:string,name
     // Full UUIDs retain the original path (no extra lookup).
     let access:Awaited<ReturnType<ToolContext['memory']>>|undefined;
     const memory=async(w:boolean)=>access??=await ctx.memory(w);
-    const archiveLookup=name==='memory_restore'||name==='memory_archive_repair'||name==='memory_restructure'||name==='memory_forget'||name==='memory_history'||name==='memory_scene_members'||name==='memory_read'&&Boolean(raw&&typeof raw==='object'&&'includeArchived'in raw&&raw.includeArchived===true);
+    const archiveLookup=name==='memory_restore'||name==='memory_archive_repair'||name==='memory_restructure'||name==='memory_lineage'||name==='memory_forget'||name==='memory_history'||name==='memory_scene_members'||name==='memory_read'&&Boolean(raw&&typeof raw==='object'&&'includeArchived'in raw&&raw.includeArchived===true);
     const expanded=schemaHasIds(strict)?await expandShortIds(env,area==='memory'?'memory':'knowledge',strict,raw,()=>memory(write),archiveLookup):raw;
     const data=definition.schema.parse(expanded);
     const helpInput=name==='get_help'?data as z.infer<typeof toolSchemas.get_help>:undefined;
-    const value=helpInput?.tool?operationHelp(scopes,helpInput.tool,helpInput.operation):await definition.action(env,actor,data,{...ctx,memory});
+    const value=helpInput?.tool?operationHelp(scopes,helpInput.tool,helpInput.operation):await definition.action(env,actor,data,{...ctx,memory,notesRead:scopes.includes('notes:read')});
     if(write)ctx.onWrite?.();
     return {ok:true,value};
   }catch(error) {

@@ -45,6 +45,10 @@ export type RestructureInput={requestId:string;mode:'merge'|'split';originals:{i
 export const restructureMemory=(input:RestructureInput)=>mutate<{previewToken?:string;sourceReferences?:number;sceneIds?:string[];created?:string[];archived?:string[]}>('/memory/entries/restructure',input);
 export type IdentityInput={requestId:string;expectedStateRevision:number;subjectId:string|null;attributeKey:string|null;qualifierKey:string|null;cardinality:'none'|'multi'|'single';reason:string;dryRun:boolean;previewToken?:string};
 export const editIdentity=(id:string,input:IdentityInput)=>mutate<{previewToken?:string;subjectId?:string|null;attributeKey?:string|null;qualifierKey?:string|null;conflicts?:{id:string;title:string}[];historicalConflicts?:{id:string}[];items?:{id:string}[]}>('/memory/entries/'+id+'/identity',input);
+export type LineagePage={items:{id:string;originalRevision:number;status:string|null;title:string|null;freshness:string|null;stateRevision:number|null;missing:boolean}[];nextAfterId:string|null};
+export const readLineage=(id:string,direction:'origins'|'derived',afterId?:string)=>api<LineagePage>('/memory/entries/'+id+'/lineage?'+queryString({direction,afterId}));
+export const evidenceCandidates=(id:string)=>api<{id:string;expectedStateRevision:number;items:{id:string;basis:string;recordedAt:string;observedAt:string|null}[]}>('/memory/entries/'+id+'/evidence-candidates');
+export const confirmEvidence=(id:string,input:{requestId:string;expectedStateRevision:number;sourceId:string;reason:string;resolveDispute?:boolean})=>mutate('/memory/entries/'+id+'/confirm-evidence',input);
 export const repairArchive=(id:string,input:{requestId:string;expectedStateRevision:number;reason:string})=>mutate('/memory/entries/'+id+'/archive-repair',input);
 export const editMemory=(id:string,input:{expectedStateRevision:number;reason:string;changes:{type?:MemoryType;normativeForce?:NormativeForce;corePolicy?:CorePolicy;review?:true}})=>mutate('/memory/entries/'+id+'/edit',{requestId:requestId(),...input});
 export const changeMemory=(id:string,input:{kind:'correct'|'supersede'|'refine';expectedStateRevision:number;content:string;reason:string})=>mutate('/memory/entries/'+id+'/change',{requestId:requestId(),...input});
@@ -53,7 +57,7 @@ export const changeTrust=(id:string,input:{action:'confirm'|'review';expectedSta
  mutate('/memory/entries/'+id+'/trust',{requestId:requestId(),...input});
 export const setWithdrawn=(id:string,withdraw:boolean,expectedStateRevision:number,reason:string)=>mutate('/memory/entries/'+id+(withdraw?'/archive':'/restore'),{expectedStateRevision,reason});
 export const forgetMemory=(id:string,expectedStateRevision:number,dryRun:boolean,previewToken?:string)=>
- mutate<{exclusiveSources:number;sharedSourcesKept:number;previewToken:string;affectedCheckpoints:number;sceneMemberships:number;deferredItems:number}>('/memory/entries/'+id+'/forget',{expectedStateRevision,confirm:'FORGET',dryRun,previewToken});
+ mutate<{exclusiveSources:number;sharedSourcesKept:number;previewToken:string;affectedCheckpoints:number;sceneMemberships:number;deferredItems:number;directDerivedEntriesKept:number}>('/memory/entries/'+id+'/forget',{expectedStateRevision,confirm:'FORGET',dryRun,previewToken});
 export const sceneList=(status:string)=>api<{items:Scene[]}>('/memory/scenes?'+queryString({status}));
 export type SceneHistory={items:{revision:number;recordedAt:string;change:Record<string,number|string|null>}[];nextBeforeRevision:number|null};
 export const readSceneHistory=(id:string,stream:'scene'|'checkpoint',beforeRevision?:number)=>api<SceneHistory>('/memory/scenes/'+id+'/history?stream='+stream+(beforeRevision?'&beforeRevision='+beforeRevision:''));
@@ -61,7 +65,7 @@ export const readScene=(id:string)=>api<Scene>('/memory/scenes/'+id);
 export const createScene=(input:{name:string;description:string;aliases?:string[];kind:'persistent'|'goal'})=>mutate<Scene>('/memory/scenes',{requestId:requestId(),...input});
 export const editScene=(id:string,input:{expectedStateRevision:number;name?:string;description?:string;aliases?:string[];restore?:true;status?:string;goalStatus?:string})=>mutate<Scene>('/memory/scenes/'+id+'/edit',input);
 export const editSceneMembers=(id:string,input:{expectedStateRevision:number;mode:'add'|'remove'|'replace';entryIds:string[]})=>mutate<Scene>('/memory/scenes/'+id+'/members',input);
-export const editCheckpoint=(id:string,input:{expectedStateRevision:number;expectedCheckpointRevision:number|null;approval?:CheckpointItem|null;verified?:CheckpointItem[];reported?:CheckpointItem[];next?:Checkpoint['next'];constraintRefs?:string[];resourceRefs?:string[]})=>mutate<Scene>('/memory/scenes/'+id+'/checkpoint',input);
+export const editCheckpoint=(id:string,input:{expectedStateRevision:number;expectedCheckpointRevision:number|null;approval?:CheckpointItem|null;verified?:CheckpointItem[];reported?:CheckpointItem[];next?:Checkpoint['next'];constraintRefs?:string[];resourceRefs?:string[];resourceRecordIds?:string[]})=>mutate<Scene>('/memory/scenes/'+id+'/checkpoint',input);
 export const updateScene=(id:string,input:{expectedStateRevision:number;status?:string;goalStatus?:string})=>mutate<Scene>('/memory/scenes/'+id,input);
 export const forgetScene=(id:string,expectedStateRevision:number,dryRun=true,previewToken?:string)=>mutate<{previewToken:string;memberMemoriesKept:number;checkpointDeleted:boolean}>('/memory/scenes/'+id+'/forget',{expectedStateRevision,confirm:'FORGET',dryRun,previewToken});
 export const diagnostics=()=>api<Diagnostics>('/memory/diagnostics');

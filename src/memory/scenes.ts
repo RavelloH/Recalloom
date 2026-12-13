@@ -122,7 +122,7 @@ const checkpointItemInput=z.object({text:z.string().trim().min(1).max(1000),sour
 const nextItemInput=checkpointItemInput.extend({status:z.enum(['proposed','confirmed'])});
 export const sceneCheckpointInput=z.object({expectedStateRevision:sceneRevision,expectedCheckpointRevision:sceneRevision.nullable(),
  approval:checkpointItemInput.nullable().optional(),verified:z.array(checkpointItemInput).max(8).optional(),reported:z.array(checkpointItemInput).max(8).optional(),next:z.array(nextItemInput).max(8).optional(),
- constraintRefs:z.array(sceneUuid).max(30).optional(),resourceRefs:z.array(z.string().max(300)).max(30).optional()}).strict();
+ constraintRefs:z.array(sceneUuid).max(30).optional(),resourceRefs:z.array(z.string().max(300)).max(30).optional(),resourceRecordIds:z.array(z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)).max(30).optional()}).strict();
 
 const sceneGuard=(env:Env,a:MemoryAccess,id:string,revision:number)=>guard(env,'EXISTS(SELECT 1 FROM memory_scenes WHERE scope_id=? AND id=? AND state_revision=?)',a.scopeId,id,revision);
 async function sceneBatch(env:Env,a:MemoryAccess,statements:D1PreparedStatement[]){
@@ -181,7 +181,7 @@ export async function manageSceneMembers(env:Env,a:MemoryAccess,id:string,raw:un
  await sceneBatch(env,a,statements);
  return readScene(env,a,id);
 }
-export async function editSceneCheckpoint(env:Env,a:MemoryAccess,id:string,raw:unknown){
+export async function editSceneCheckpoint(env:Env,a:MemoryAccess,id:string,raw:unknown,notesRead=false){
  requireMemoryManagement(a);await requireScope(env,a);
  const x=sceneCheckpointInput.parse(raw),scene=await readScene(env,a,id),old=scene.checkpoint;
  if(scene.status==='archived')throw new MemoryError('SCENE_ARCHIVED');
@@ -189,14 +189,21 @@ export async function editSceneCheckpoint(env:Env,a:MemoryAccess,id:string,raw:u
  if((old?.stateRevision??null)!==x.expectedCheckpointRevision)throw new MemoryError('STALE_REVISION');
  const approval=x.approval===undefined?old?.approval??null:x.approval;
  const verified=x.verified??old?.verified??[],reported=x.reported??old?.reported??[],next=x.next??old?.next??[];
- const constraints=[...new Set(x.constraintRefs??old?.constraintRefs??[])],resources=[...new Set(x.resourceRefs??old?.resourceRefs??[])];
+ const constraints=[...new Set(x.constraintRefs??old?.constraintRefs??[])];
+ if(x.resourceRecordIds!==undefined&&x.resourceRefs!==undefined)throw new MemoryError('INVALID_ARGUMENT','Choose resourceRecordIds or resourceRefs, not both.');
+ const priorResources=old?.resourceRefs??[];
+ const resources=[...new Set(x.resourceRecordIds===undefined?x.resourceRefs??priorResources:[...priorResources.filter(v=>!v.startsWith('record:')),...x.resourceRecordIds.map(v=>'record:'+v.toLowerCase())])];
+ if(resources.length>30)throw new MemoryError('INVALID_ARGUMENT','Too many resource references.');
  const equal=(a:unknown,b:unknown)=>JSON.stringify(a)===JSON.stringify(b);
  const subset=(items:unknown[],prior:unknown[])=>items.every(v=>prior.some(p=>equal(p,v)));
  // New trusted claims belong to the evidence-based path; management can remove or reorder
  // them, never manufacture a user approval or verified result.
  if(approval&&!equal(approval,old?.approval)||!subset(verified,old?.verified??[])||!subset(next.filter(n=>n.status==='confirmed'),old?.next??[]))
   throw new MemoryError('EVIDENCE_REQUIRED','New approval, confirmed next steps and verified progress require the evidence-based path.');
- if(a.grantId&&!subset(resources,old?.resourceRefs??[]))throw new MemoryError('INSUFFICIENT_SCOPE','Adding external resource references requires owner management.');
+ const added=resources.filter(v=>!priorResources.includes(v)),recordIds=added.filter(v=>v.startsWith('record:')).map(v=>v.slice(7));
+ if(a.grantId&&(added.some(v=>!v.startsWith('record:'))||recordIds.length&&!notesRead))throw new MemoryError('INSUFFICIENT_SCOPE','New record links require notes:read; arbitrary external references require owner management.');
+ if(added.some(v=>containsCredential(v))||recordIds.some(v=>!sceneUuid.safeParse(v).success))throw new MemoryError('INVALID_ARGUMENT','Invalid resource reference.');
+ if(recordIds.length){const existing=await q(env,"SELECT count(*) AS n FROM records WHERE status<>'archived' AND id IN (SELECT value FROM json_each(?))",JSON.stringify(recordIds)).first<{n:number}>();if(existing?.n!==recordIds.length)throw new MemoryError('RESOURCE_NOT_FOUND','A referenced record is missing or archived.');}
  if([...next,...reported].some(n=>containsCredential(n.text)))throw new MemoryError('INVALID_ARGUMENT');
  const sources=[...new Set([...(approval?[approval]:[]),...verified,...reported,...next].flatMap(v=>v.sourceIds))];
  if(sources.length>500)throw new MemoryError('INVALID_ARGUMENT','Too many checkpoint sources');
@@ -204,6 +211,7 @@ export async function editSceneCheckpoint(env:Env,a:MemoryAccess,id:string,raw:u
  const statements=[scopeGuard(env,a),sceneGuard(env,a,id,x.expectedStateRevision),
   guard(env,old?'EXISTS(SELECT 1 FROM memory_checkpoints WHERE scope_id=? AND scene_id=? AND state_revision=?)':'NOT EXISTS(SELECT 1 FROM memory_checkpoints WHERE scope_id=? AND scene_id=?)',...(old?[a.scopeId,id,old.stateRevision]:[a.scopeId,id])),
   guard(env,"(SELECT count(*) FROM memory_sources WHERE scope_id=? AND id IN (SELECT value FROM json_each(?)))=?",a.scopeId,JSON.stringify(sources),sources.length),
+  ...(recordIds.length?[guard(env,"(SELECT count(*) FROM records WHERE status<>'archived' AND id IN (SELECT value FROM json_each(?)))=?",JSON.stringify(recordIds),recordIds.length)]:[]),
   guard(env,"(SELECT count(*) FROM memory_entries WHERE scope_id=? AND status='active' AND freshness='verified' AND normative_force<>'none' AND id IN (SELECT value FROM json_each(?)))=?",a.scopeId,JSON.stringify(constraints),constraints.length),
   q(env,'INSERT INTO memory_checkpoints(scope_id,scene_id,approval_json,verified_json,reported_json,next_json,constraint_refs,resource_refs,source_ids,state_revision,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_id,scene_id) DO UPDATE SET approval_json=excluded.approval_json,verified_json=excluded.verified_json,reported_json=excluded.reported_json,next_json=excluded.next_json,constraint_refs=excluded.constraint_refs,resource_refs=excluded.resource_refs,source_ids=excluded.source_ids,state_revision=excluded.state_revision,updated_at=excluded.updated_at',a.scopeId,id,approval?JSON.stringify(approval):null,JSON.stringify(verified),JSON.stringify(reported),JSON.stringify(next),JSON.stringify(constraints),JSON.stringify(resources),JSON.stringify(sources),revision,ts),
   q(env,'UPDATE memory_scenes SET state_revision=state_revision+1,updated_at=? WHERE scope_id=? AND id=?',ts,a.scopeId,id)];

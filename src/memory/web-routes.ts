@@ -3,8 +3,8 @@ import {z} from 'zod';
 import type {Env} from '../types.js';
 import type {WebSession} from '../web-auth.js';
 import {ownerWebAccess} from './auth.js';
-import {editMemoryEntry,memoryEditInput,memoryIdentityInput,reclassifyMemoryIdentity,memoryRepairArchiveInput,repairLegacyArchive,commitMemoryMutation,readMemoryEntry,registerMemorySource,changeMemoryTrust} from './store.js';
-import {listMemoryEntries,memoryEntryHistory,memoryEntryEvidence,withdrawMemoryEntry,restoreMemoryEntry,forgetMemoryEntry,registerKeyAlias} from './manage.js';
+import {editMemoryEntry,memoryEditInput,memoryIdentityInput,reclassifyMemoryIdentity,memoryRepairArchiveInput,repairLegacyArchive,memoryConfirmEvidenceInput,confirmMemoryEvidence,memoryEvidenceCandidates,commitMemoryMutation,readMemoryEntry,registerMemorySource,changeMemoryTrust} from './store.js';
+import {listMemoryEntries,memoryEntryHistory,memoryEntryEvidence,withdrawMemoryEntry,restoreMemoryEntry,forgetMemoryEntry,registerKeyAlias,memoryLineage} from './manage.js';
 import {memoryTypes,normativeForces,memoryKeySchema,memoryIdSchema} from './model.js';
 import {intervalSchema} from './time.js';
 import {MemoryError} from './access.js';
@@ -42,6 +42,9 @@ memoryWebApi.get('/entries',async c=>{
   query:p.get('query')??undefined,cursor:p.get('cursor')??undefined,limit:p.has('limit')?Number(p.get('limit')):undefined}));
 });
 memoryWebApi.get('/entries/:id',async c=>json(await readMemoryEntry(c.env,await access(c),entryId(c.req.param('id')),c.req.query('includeArchived')==='true')));
+memoryWebApi.get('/entries/:id/lineage',async c=>json(await memoryLineage(c.env,await access(c),entryId(c.req.param('id')),{direction:c.req.query('direction')??'origins',...(c.req.query('afterId')?{afterId:c.req.query('afterId')}:{}),...(c.req.query('limit')?{limit:Number(c.req.query('limit'))}:{})})));
+memoryWebApi.get('/entries/:id/evidence-candidates',async c=>json(await memoryEvidenceCandidates(c.env,await access(c),entryId(c.req.param('id')),{})));
+memoryWebApi.post('/entries/:id/confirm-evidence',async c=>json(await confirmMemoryEvidence(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,memoryConfirmEvidenceInput))));
 memoryWebApi.get('/entries/:id/history',async c=>json(await memoryEntryHistory(c.env,await access(c),entryId(c.req.param('id')))));
 
 memoryWebApi.get('/entries/:id/history/:revision/evidence/:sourceId',async c=>json(await memoryEntryEvidence(
@@ -85,12 +88,12 @@ memoryWebApi.post('/aliases',async c=>json(await registerKeyAlias(c.env,await ac
 
 /** HTTP status for domain errors. Cross-scope and forgotten IDs are indistinguishable (404). */
 export function memoryErrorStatus(code:string):400|401|403|404|409|413|422{
- if(code==='MEMORY_NOT_FOUND')return 404;
+ if(code==='MEMORY_NOT_FOUND'||code==='RESOURCE_NOT_FOUND')return 404;
  if(code==='MEMORY_ACCESS_REVOKED')return 401;
  if(code==='OWNER_REQUIRED'||code==='INSUFFICIENT_SCOPE'||code==='MEMORY_RECONSENT_REQUIRED')return 403;
  if(code==='PAYLOAD_TOO_LARGE')return 413;
  if(['STALE_REVISION','IDEMPOTENCY_CONFLICT','IDENTITY_CONFLICT','HISTORY_CONFLICT','SOURCE_ID_CONFLICT','SOURCE_FORGOTTEN',
-  'IDENTITY_REQUIRES_REVIEW','IDENTITY_HISTORY_REQUIRES_REVIEW','SCENE_NAME_CONFLICT','SCENE_ARCHIVED','PREVIEW_CHANGED','ARCHIVE_REQUIRED','PREVIEW_REQUIRED','ARCHIVE_STATUS_UNKNOWN','MEMORY_ALREADY_WITHDRAWN','MEMORY_NOT_WITHDRAWN','MEMORY_NOT_ACTIVE','MEMORY_TRUST_UNCHANGED','ALIAS_CYCLE','SNAPSHOT_CONFLICT','SNAPSHOT_CHANGED','STALE_CANDIDATES'].includes(code))return 409;
+  'IDENTITY_REQUIRES_REVIEW','IDENTITY_HISTORY_REQUIRES_REVIEW','SCENE_NAME_CONFLICT','SCENE_ARCHIVED','PREVIEW_CHANGED','ARCHIVE_REQUIRED','PREVIEW_REQUIRED','ARCHIVE_STATUS_UNKNOWN','MEMORY_ALREADY_WITHDRAWN','MEMORY_NOT_WITHDRAWN','MEMORY_NOT_ACTIVE','MEMORY_NOT_DISPUTED','MEMORY_TRUST_UNCHANGED','ALIAS_CYCLE','SNAPSHOT_CONFLICT','SNAPSHOT_CHANGED','STALE_CANDIDATES'].includes(code))return 409;
  if(code==='CANDIDATES_NOT_FOUND'||code==='MUTATION_NOT_FOUND'||code==='SCENE_NOT_FOUND')return 404;
  if(code==='CURATOR_OUTPUT_INVALID')return 422;
  if(code==='SNAPSHOT_TOO_LARGE')return 413;

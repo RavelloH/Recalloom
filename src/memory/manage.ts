@@ -154,10 +154,11 @@ export async function forgetMemoryEntry(env:Env,a:MemoryAccess,id:string,raw:unk
   .all<{scene_id:string;approval_json:string|null;verified_json:string;reported_json:string;next_json:string;constraint_refs:string;source_ids:string;state_revision:number}>()).results;
  const members=(await q(env,'SELECT scene_id FROM memory_scene_members WHERE scope_id=? AND entry_id=? ORDER BY scene_id',a.scopeId,id).all<{scene_id:string}>()).results.map(x=>x.scene_id);
  const deferred=(await q(env,"SELECT id FROM memory_deferred WHERE scope_id=? AND EXISTS(SELECT 1 FROM json_each(source_ids) j WHERE j.value IN (SELECT value FROM json_each(?))) ORDER BY id",a.scopeId,JSON.stringify(exclusive)).all<{id:string}>()).results.map(x=>x.id);
+ const derivedCount=(await q(env,'SELECT count(DISTINCT derived_id) AS n FROM memory_derivations WHERE scope_id=? AND original_id=?',a.scopeId,id).first<{n:number}>())?.n??0;
  const cpVersions=checkpoints.map(c=>[c.scene_id,c.state_revision]).sort((x,y)=>String(x[0]).localeCompare(String(y[0])));
- const previewToken=await sha256(JSON.stringify([a.scopeId,a.scopeEpoch,a.grantId??null,a.actorId,id,row.state_revision,row.status,exclusive,shared,members,deferred,cpVersions]));
- const preview={id,exclusiveSources:exclusive.length,sharedSourcesKept:shared.length,affectedCheckpoints:checkpoints.length,sceneMemberships:members.length,deferredItems:deferred.length,irreversible:true,previewToken,
-  limits:['Content already sent to a model context cannot be withdrawn.','External or earlier backups are not modified.']};
+ const previewToken=await sha256(JSON.stringify([a.scopeId,a.scopeEpoch,a.grantId??null,a.actorId,id,row.state_revision,row.status,exclusive,shared,members,deferred,cpVersions,derivedCount]));
+ const preview={id,exclusiveSources:exclusive.length,sharedSourcesKept:shared.length,affectedCheckpoints:checkpoints.length,sceneMemberships:members.length,deferredItems:deferred.length,directDerivedEntriesKept:derivedCount,irreversible:true,previewToken,
+  limits:['Content already sent to a model context cannot be withdrawn.','External or earlier backups are not modified.','Derived entries and their shared evidence are retained; review them separately.']};
  if(input.dryRun)return {dryRun:true,...preview};
  if(a.grantId&&row.status!=='withdrawn')throw new MemoryError('ARCHIVE_REQUIRED','Archive the entry before permanent deletion.');
  if(a.grantId&&!input.previewToken)throw new MemoryError('PREVIEW_REQUIRED','Obtain a fresh preview and explicit user authorization before executing.');
@@ -179,6 +180,7 @@ export async function forgetMemoryEntry(env:Env,a:MemoryAccess,id:string,raw:unk
   guard(env,"(SELECT count(*) FROM memory_scene_members WHERE scope_id=? AND entry_id=?)=? AND NOT EXISTS(SELECT 1 FROM memory_scene_members WHERE scope_id=? AND entry_id=? AND scene_id NOT IN (SELECT value FROM json_each(?)))",a.scopeId,id,members.length,a.scopeId,id,JSON.stringify(members)),
   guard(env,"NOT EXISTS(SELECT 1 FROM memory_checkpoints c WHERE c.scope_id=? AND (EXISTS(SELECT 1 FROM json_each(c.source_ids) j WHERE j.value IN (SELECT value FROM json_each(?))) OR EXISTS(SELECT 1 FROM json_each(c.constraint_refs) j WHERE j.value=?)) AND c.scene_id NOT IN (SELECT value FROM json_each(?)))",a.scopeId,JSON.stringify(exclusive),id,JSON.stringify(checkpoints.map(c=>c.scene_id))),
   guard(env,"(SELECT count(*) FROM memory_deferred WHERE scope_id=? AND EXISTS(SELECT 1 FROM json_each(source_ids) j WHERE j.value IN (SELECT value FROM json_each(?))))=? AND NOT EXISTS(SELECT 1 FROM memory_deferred WHERE scope_id=? AND EXISTS(SELECT 1 FROM json_each(source_ids) j WHERE j.value IN (SELECT value FROM json_each(?))) AND id NOT IN (SELECT value FROM json_each(?)))",a.scopeId,JSON.stringify(exclusive),deferred.length,a.scopeId,JSON.stringify(exclusive),JSON.stringify(deferred)),
+  guard(env,'(SELECT count(DISTINCT derived_id) FROM memory_derivations WHERE scope_id=? AND original_id=?)=?',a.scopeId,id,derivedCount),
   ...scrub,
   // Earlier withdraw/restore reasons are free text; deferred items quote the evidence.
   q(env,'DELETE FROM memory_events WHERE scope_id=? AND entry_id=?',a.scopeId,id),
@@ -214,4 +216,25 @@ export async function registerKeyAlias(env:Env,a:MemoryAccess,raw:unknown){
    ON CONFLICT(scope_id,kind,alias) DO UPDATE SET canonical=excluded.canonical`,a.scopeId,input.kind,input.alias,canonical,ts),
   q(env,'UPDATE memory_key_aliases SET canonical=? WHERE scope_id=? AND kind=? AND canonical=?',canonical,a.scopeId,input.kind,input.alias)]);
  return {kind:input.kind,alias:input.alias,canonical};
+}
+
+export const memoryLineageInput=z.object({direction:z.enum(['origins','derived']),afterId:z.string().uuid().optional(),limit:z.number().int().min(1).max(50).default(20)}).strict();
+/** Direct lineage only. Descendant traversal is deliberate, never on the recall path. */
+export async function memoryLineage(env:Env,a:MemoryAccess,id:string,raw:unknown){
+ const x=memoryLineageInput.parse(raw);await requireScope(env,a);
+ const root=await q(env,'SELECT status FROM memory_entries WHERE scope_id=? AND id=?',a.scopeId,id).first<{status:string}>();
+ const origins=x.direction==='origins';
+ // An authorized management client may follow a known, ID-only forgotten root
+ // to surviving descendants. No forgotten title, body or evidence is restored.
+ if(!root){
+  if(origins||!canManageMemory(a)||!await q(env,"SELECT 1 FROM memory_tombstones WHERE scope_id=? AND kind='entry' AND id=?",a.scopeId,id).first())throw new MemoryError('MEMORY_NOT_FOUND');
+ }else if(root.status==='withdrawn'&&!canManageMemory(a))throw new MemoryError('MEMORY_NOT_FOUND');
+ const from=origins?'derived_id':'original_id',to=origins?'original_id':'derived_id';
+ const rows=(await q(env,`SELECT l.${to} AS id,max(l.original_revision) AS originalRevision,e.status,e.title,e.freshness,e.state_revision AS stateRevision
+ FROM memory_derivations l LEFT JOIN memory_entries e ON e.scope_id=l.scope_id AND e.id=l.${to}
+ WHERE l.scope_id=? AND l.${from}=? AND l.${to}>? AND (?=1 OR (e.id IS NOT NULL AND e.status<>'withdrawn'))
+ GROUP BY l.${to} ORDER BY l.${to} LIMIT ?`,a.scopeId,id,x.afterId??'',Number(canManageMemory(a)),x.limit+1).all<{id:string;originalRevision:number;status:string|null;title:string|null;freshness:string|null;stateRevision:number|null}>()).results;
+ await requireScope(env,a);
+ const items=rows.slice(0,x.limit).map(r=>({...r,missing:r.status===null}));
+ return {id,rootMissing:!root,direction:x.direction,items,nextAfterId:rows.length>x.limit?items.at(-1)!.id:null};
 }

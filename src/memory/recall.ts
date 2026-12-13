@@ -261,7 +261,7 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
  const applicable=constraints.filter(r=>r.normative_force==='must_not'||r.normative_force==='must'||!vectorBacked||(scores.get(r.id)??0)>=gates.constraintFloor);
  // Constraints a resumed scene's checkpoint points at are applicable regardless of similarity.
  fill(sceneData.refRows,'scene',SHARES.scene);
- const sceneBlock=renderScenes(sceneData.scenes,Math.min(200,Math.floor(budget*0.1)));used+=estimateTokens(sceneBlock);carry=Math.max(0,carry-estimateTokens(sceneBlock));
+ const sceneBlock=renderScenes(sceneData.scenes,Math.min(200,Math.floor(budget*0.1)),options.knowledge?Math.min(80,Math.floor(budget*0.04)):0);used+=estimateTokens(sceneBlock);carry=Math.max(0,carry-estimateTokens(sceneBlock));
  // Constraints: hard rules first, then those relevant to this turn, then recency.
  fill([...applicable].sort((x,y)=>(FORCE_ORDER[x.normative_force]!-FORCE_ORDER[y.normative_force]!)||((scores.get(y.id)??0)-(scores.get(x.id)??0))),'constraint',SHARES.constraint);
  fill(core,'core',SHARES.core);
@@ -295,8 +295,8 @@ export function trustLabel(t:RecallTrust){
 /** Neutralize the block delimiters and line structure inside stored text. */
 const safe=(text:string)=>text.replace(/<(\/?)recalloom-memory/gi,'＜$1recalloom-memory').replace(/\s*\n\s*/g,' ').replace(/^#+\s*/,'');
 /** Where each resumed scene stands. Approval is not permission; proposals are marked. */
-export function renderScenes(scenes:SceneSummary[],reportedBudget=200){
- let remainingReports=reportedBudget;
+export function renderScenes(scenes:SceneSummary[],reportedBudget=200,resourceBudget=0){
+ let remainingReports=reportedBudget,remainingResources=resourceBudget,resourceCount=0;
  return scenes.map(s=>{
   const cp=s.checkpoint,lines=[`## Scene: ${safe(s.name)}${s.kind==='goal'?' (goal: '+(s.goalStatus??'active')+')':''} (${s.id})`];
   if(s.externalRef)lines.push('- Task system: '+safe(s.externalRef)+' (the task system is authoritative for progress)');
@@ -307,6 +307,12 @@ export function renderScenes(scenes:SceneSummary[],reportedBudget=200){
   for(const v of reports){const line='- Agent-reported progress (unverified; check before relying): '+safe(v.text),cost=estimateTokens(line)+1;if(cost>remainingReports){skipped++;continue;}lines.push(line);remainingReports-=cost;}
   if(skipped){const hint='- Additional unverified reports omitted; read the scene for details.';const cost=estimateTokens(hint)+1;if(cost<=remainingReports){lines.push(hint);remainingReports-=cost;}}
   for(const n of cp?.next??[])lines.push((n.status==='confirmed'?'- Next step (user-confirmed): ':'- Next step (proposal only): ')+safe(n.text));
+  for(const ref of cp?.resourceRefs??[]){
+   if(resourceCount>=3||remainingResources<=0)break;
+   if(!/^record:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ref))continue;
+   const line='- Linked knowledge record (read current record by ID; pointer may be stale): '+ref.slice(7),cost=estimateTokens(line)+1;
+   if(cost<=remainingResources){lines.push(line);remainingResources-=cost;resourceCount++;}
+  }
   return lines.join('\n');
  }).join('\n');
 }

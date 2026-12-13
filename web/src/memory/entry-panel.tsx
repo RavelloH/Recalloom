@@ -10,7 +10,7 @@ import {Selector} from '@astryxdesign/core/Selector';
 import {SegmentedControl,SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {ErrorText,fmt} from '../pages/shared';
 import {useConfirmDialog} from '../confirm-dialog';
-import {memoryEntry,memoryHistory,memoryEvidence,changeMemory,editMemory,changeTrust,setWithdrawn,forgetMemory,validityText,TYPE_LABELS,FORCE_LABELS,DISPOSITION_LABELS,BASIS_LABELS,FRESHNESS_LABELS,CORE_LABELS,restructureMemory,editIdentity,repairArchive,requestId,type IdentityInput,type RestructureInput,type MemoryEntry,type CorePolicy,type MemoryType,type NormativeForce,type MemoryRevision} from './data';
+import {memoryEntry,memoryHistory,memoryEvidence,changeMemory,editMemory,changeTrust,setWithdrawn,forgetMemory,validityText,TYPE_LABELS,FORCE_LABELS,DISPOSITION_LABELS,BASIS_LABELS,FRESHNESS_LABELS,CORE_LABELS,restructureMemory,editIdentity,repairArchive,readLineage,evidenceCandidates,confirmEvidence,requestId,type IdentityInput,type RestructureInput,type MemoryEntry,type CorePolicy,type MemoryType,type NormativeForce,type MemoryRevision} from './data';
 
 type ChangeKind='correct'|'supersede'|'refine';
 const CHANGE_HELP:Record<ChangeKind,string>={correct:'原内容一直是错的；旧版本保留为审计，不再作为历史事实。',supersede:'现实发生了变化；旧内容保留为曾经有效的历史。',refine:'说法更准确，现实没有变化。'};
@@ -49,8 +49,12 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
  const [propertyReason,setPropertyReason]=useState('');
  const [restructuring,setRestructuring]=useState(false),[identityEditing,setIdentityEditing]=useState(false);
  const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>(null),[reviewNote,setReviewNote]=useState<string|null>(null);
+ const [lineageOpen,setLineageOpen]=useState(false),[lineageDirection,setLineageDirection]=useState<'origins'|'derived'>('origins'),[lineageAfter,setLineageAfter]=useState<string|undefined>();
+ const [evidenceOpen,setEvidenceOpen]=useState(false);
+ const lineage=useQuery({queryKey:['memory-lineage',id,lineageDirection,lineageAfter],queryFn:()=>readLineage(id,lineageDirection,lineageAfter),enabled:lineageOpen,retry:false});
+ const candidates=useQuery({queryKey:['memory-evidence-candidates',id],queryFn:()=>evidenceCandidates(id),enabled:evidenceOpen&&!withdrawn,retry:false});
  const refresh=async()=>{await Promise.all([client.invalidateQueries({queryKey:['memory-entry',id]}),client.invalidateQueries({queryKey:['memory-history',id]}),
-  client.invalidateQueries({queryKey:['memory-list']}),client.invalidateQueries({queryKey:['memory-diagnostics']})]);};
+  client.invalidateQueries({queryKey:['memory-list']}),client.invalidateQueries({queryKey:['memory-diagnostics']}),client.invalidateQueries({queryKey:['memory-lineage']}),client.invalidateQueries({queryKey:['memory-evidence-candidates',id]})]);};
  const run=async(work:()=>Promise<unknown>,close=false)=>{setBusy(true);setError(null);try{await work();await refresh();if(close)onClose();}catch(e){setError(e);}finally{setBusy(false);}};
  const current=entry.data;
  const revision=current?.state_revision??listRevision;
@@ -117,6 +121,10 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
       <p className="muted small">首次创建版本不在本次历史返回范围内。</p>;
     })()}
    </section>
+   <h3>派生关系</h3>
+   <Button label={lineageOpen?'收起派生关系':'查询派生关系'} size="sm" onClick={()=>setLineageOpen(!lineageOpen)}/>
+   {lineageOpen&&<><Selector label="方向" value={lineageDirection} onChange={v=>{setLineageDirection(v as typeof lineageDirection);setLineageAfter(undefined);}} options={[{value:'origins',label:'原始记忆'},{value:'derived',label:'直接派生记忆'}]}/>{lineage.isPending&&<p className="muted small">正在读取…</p>}{lineage.isError&&<ErrorText error={lineage.error}/>}{lineage.data?.items.map(l=><p key={l.id} className="small">{l.missing?'原条目已不存在':l.title} · {l.status??'missing'} · 来源版本 {l.originalRevision}<br/>{l.id}</p>)}{lineage.data?.items.length===0&&<p className="muted small">无直接关系。</p>}<div className="memory-actions"><Button label="首页" size="sm" isDisabled={!lineageAfter} onClick={()=>setLineageAfter(undefined)}/><Button label="下一页" size="sm" isDisabled={!lineage.data?.nextAfterId} onClick={()=>setLineageAfter(lineage.data?.nextAfterId??undefined)}/></div></>}
+   {current?.status==='disputed'&&!withdrawn&&<><h3>争议解决</h3><p className="muted small">只有新入库且与原正文完全匹配的用户证据可恢复为当前有效事实，仍会检查身份与历史冲突。</p><Button label={evidenceOpen?'收起候选证据':'查找匹配证据'} size="sm" onClick={()=>setEvidenceOpen(!evidenceOpen)}/>{evidenceOpen&&<>{candidates.isPending&&<p className="muted small">正在查询…</p>}{candidates.isError&&<ErrorText error={candidates.error}/>}{candidates.data?.items.length===0&&<p className="muted small">暂无新的精确匹配证据。</p>}{candidates.data?.items.map(c=><div className="memory-row-head" key={c.id}><span className="small">{BASIS_LABELS[c.basis]??c.basis} · {fmt(c.observedAt??c.recordedAt)}</span><Button label="确认并解决争议" size="sm" isDisabled={busy} onClick={()=>void run(async()=>{if(await confirm({title:'确认这条记忆并解决争议？',description:'将引用匹配的用户证据，将条目恢复为当前有效事实；发生身份或时间冲突时拒绝。',actionLabel:'确认'})){await confirmEvidence(id,{requestId:requestId(),expectedStateRevision:candidates.data!.expectedStateRevision,sourceId:c.id,reason:'使用匹配用户证据解决争议',resolveDispute:true});setEvidenceOpen(false);}})}/></div>)}</>}</>}
    <h3>版本与证据</h3>
    {history.isError&&<ErrorText error={history.error}/>}
    <ol className="memory-history">{history.data?.revisions.map(r=><li key={r.semanticRevision}>
@@ -137,7 +145,7 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
     <Button size="sm" variant="destructive" isDisabled={busy} label="永久遗忘" onClick={()=>void run(async()=>{
      const preview=await forgetMemory(id,revision,true);
      const ok=await confirm({title:'永久遗忘这条记忆？',destructive:true,actionLabel:'永久遗忘',
-      description:`正文、全部历史和 ${preview.exclusiveSources} 条仅它使用的证据会被永久删除；${preview.sharedSourcesKept} 条被其他记忆引用的证据保留；将清理 ${preview.affectedCheckpoints} 个检查点及 ${preview.sceneMemberships} 个场景关系。已经发送给模型的上下文和外部备份无法撤回。`});
+      description:`正文、全部历史和 ${preview.exclusiveSources} 条仅它使用的证据会被永久删除；${preview.sharedSourcesKept} 条被其他记忆引用的证据保留；将清理 ${preview.affectedCheckpoints} 个检查点及 ${preview.sceneMemberships} 个场景关系。保留 ${preview.directDerivedEntriesKept} 条直接派生记忆，需要单独检查。已经发送给模型的上下文和外部备份无法撤回。`});
      if(ok){await forgetMemory(id,revision,false,preview.previewToken);await client.cancelQueries({queryKey:['memory-evidence',id]});client.removeQueries({queryKey:['memory-evidence',id]});}
     },true)}/>
    </div>

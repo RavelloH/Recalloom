@@ -165,11 +165,11 @@ function SceneCreateDialog({onClose,onSaved}:{onClose:()=>void;onSaved:(id:strin
 }
 function SceneDetailDialog({id,onClose}:{id:string;onClose:()=>void}){
  const client=useQueryClient(),detail=useQuery({queryKey:['memory-scene',id],queryFn:()=>readScene(id)}),s=detail.data;
- const [name,setName]=useState(''),[description,setDescription]=useState(''),[aliases,setAliases]=useState(''),[member,setMember]=useState(''),[reported,setReported]=useState(''),[next,setNext]=useState(''),[status,setStatus]=useState('active');
+ const [name,setName]=useState(''),[description,setDescription]=useState(''),[aliases,setAliases]=useState(''),[member,setMember]=useState(''),[resourceIds,setResourceIds]=useState(''),[reported,setReported]=useState(''),[next,setNext]=useState(''),[status,setStatus]=useState('active');
  const [error,setError]=useState<unknown>(null),[busy,setBusy]=useState(false);
  const [historyOpen,setHistoryOpen]=useState(false),[historyStream,setHistoryStream]=useState<'scene'|'checkpoint'>('scene'),[historyBefore,setHistoryBefore]=useState<number|undefined>();
  const history=useQuery({queryKey:['memory-scene-history',id,historyStream,historyBefore],queryFn:()=>readSceneHistory(id,historyStream,historyBefore),enabled:historyOpen});
- useEffect(()=>{if(s){setName(s.name);setDescription(s.description);setAliases((s.aliases??[]).join('、'));setStatus(s.status);setReported((s.checkpoint?.reported??[]).map(n=>n.text).join('\n'));setNext((s.checkpoint?.next??[]).filter(n=>n.status==='proposed').map(n=>n.text).join('\n'));}},[s]);
+ useEffect(()=>{if(s){setName(s.name);setDescription(s.description);setAliases((s.aliases??[]).join('、'));setStatus(s.status);setResourceIds((s.checkpoint?.resourceRefs??[]).filter(v=>v.startsWith('record:')).map(v=>v.slice(7)).join('\n'));setReported((s.checkpoint?.reported??[]).map(n=>n.text).join('\n'));setNext((s.checkpoint?.next??[]).filter(n=>n.status==='proposed').map(n=>n.text).join('\n'));}},[s]);
  const act=async(work:()=>Promise<unknown>)=>{setBusy(true);setError(null);try{await work();await Promise.all([client.invalidateQueries({queryKey:['memory-scene',id]}),client.invalidateQueries({queryKey:['memory-scenes']}),client.invalidateQueries({queryKey:['memory-scene-history',id]})]);}catch(e){setError(e);}finally{setBusy(false);}};
  const patch=(fields:Parameters<typeof editCheckpoint>[1])=>editCheckpoint(id,fields);
  const base=()=>({expectedStateRevision:s!.stateRevision,expectedCheckpointRevision:s!.checkpoint?.stateRevision??null});
@@ -195,6 +195,10 @@ function SceneDetailDialog({id,onClose}:{id:string;onClose:()=>void}){
     <TextArea label="建议的下一步（每行一项）" value={next} onChange={setNext} width="100%"/>
     <Button label="保存建议" size="sm" isDisabled={busy||s.status==='archived'} onClick={()=>void act(()=>patch({...base(),next:[...(s.checkpoint?.next??[]).filter(n=>n.status==='confirmed'),...next.split('\n').map(t=>t.trim()).filter(Boolean).map(text=>s.checkpoint?.next.find(n=>n.status==='proposed'&&n.text===text)??({text,sourceIds:[],status:'proposed' as const}))]}))}/>
     {(s.checkpoint?.constraintRefs.length??0)>0&&<Button label="清除约束引用" size="sm" isDisabled={busy||s.status==='archived'} onClick={()=>void act(()=>patch({...base(),constraintRefs:[]}))}/>}
+    <h3>关联知识库记录</h3>
+    <TextArea label="完整记录 ID（每行一个）" value={resourceIds} onChange={setResourceIds} width="100%"/>
+    <Button label="保存知识库关联" size="sm" isDisabled={busy||s.status==='archived'} onClick={()=>void act(()=>patch({...base(),resourceRecordIds:resourceIds.split('\n').map(v=>v.trim()).filter(Boolean)}))}/>
+    {(s.checkpoint?.resourceRefs??[]).filter(v=>!v.startsWith('record:')).map(v=><p key={v} className="muted small">旧资源引用：{v}</p>)}
     {(s.checkpoint?.resourceRefs.length??0)>0&&<Button label="清除资源引用" size="sm" isDisabled={busy||s.status==='archived'} onClick={()=>void act(()=>patch({...base(),resourceRefs:[]}))}/>}
     <h3>版本审计</h3>
     <Button label={historyOpen?'收起历史':'查看历史'} size="sm" onClick={()=>setHistoryOpen(!historyOpen)}/>
