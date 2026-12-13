@@ -9,10 +9,10 @@ import {REPORT_TYPES,isReportEntry,containsCredential} from './evidence-policy.j
  * maps handles to real IDs and revisions, converts time, checks evidence, and turns
  * anything it cannot apply safely into a deferred item instead of failing the batch. */
 
-export const CURATOR_PROMPT_VERSION='curator-v9';
+export const CURATOR_PROMPT_VERSION='curator-v10';
 
 export type CuratorSource={id:string;role:'user'|'assistant'|'observed'|'external'|'inferred';text:string;at:string;timeZone:string};
-export type CuratorScene={handle:string;id:string;name:string;kind:'persistent'|'goal';goalStatus:string|null;checkpointRevision:number|null;
+export type CuratorScene={handle:string;id:string;name:string;kind:'persistent'|'goal';goalStatus:string|null;checkpointRevision:number|null;stateRevision?:number;
  checkpoint:{approval:string|null;verified:string[];next:string[]}|null};
 export type CuratorCandidate={handle:string;id:string;stateRevision:number;type:string;title:string;content:string;
  subjectId:string|null;attributeKey:string|null;cardinality:string;normativeForce:string;validity:Interval;
@@ -42,7 +42,7 @@ Operations (one per target per batch; cite sourceIds from messages):
 - defer: unresolved evidence/conflict; short reason. Do not defer a reported incident merely because it violates a rule. Nothing worthwhile: {"ops":[]}.
 - time: expression as stated; from/to YYYY-MM-DD relative to message date; toInclusive is a JSON boolean, only with to. For an event without an explicit date, omit time. Never invent.
 
-Scenes: attach only when messages explicitly concern the scene; create only a named user project/goal. Never guess the active scene. Checkpoints contain explicit user approval with limits (not a request or instruction), verified user/observed results, next steps (assistant suggestions = proposals), and constraint refs. Never widen approval without explicit user authorization; conflicting requests leave it unchanged. Reported work is an episode, not verified. Omit unchanged fields.
+Scenes: actively create or reuse a scene for a clearly identified ongoing user project or durable goal, even when the user did not ask to create a scene and there are no new memory operations. Cite the user's words identifying it. Reuse matching existing names; do not create scenes for isolated questions, generic topics or ambiguous continuations. Attach only relevant memories. Never guess the active scene. Checkpoints contain explicit user approval with limits (not a request or instruction), verified user/observed results, next steps (assistant suggestions = proposals), and constraint refs. Never widen approval without explicit user authorization; conflicting requests leave it unchanged. Reported work is an episode, not verified. Omit unchanged fields.
 {"scenes":[{"scene":"s1","memories":["#0","c2"]},{"scene":"new","name":"...","kind":"goal"|"persistent","memories":["#1"],"sourceIds":["m1"]}],"checkpoints":[{"scene":"s1","approval":{"text":"...","sourceIds":["m1"]},"verified":[{"text":"...","sourceIds":["m3"]}],"next":[{"text":"...","by":"user"|"assistant","sourceIds":["m4"]}],"constraints":["#2","c3"]}],"ops":[{"op":"create","type":"fact","title":"...","content":"...","reason":"...","subject":"...","attribute":"...","cardinality":"single","sourceIds":["m1"],"time":{"expression":"...","from":"2026-12-01"}},{"op":"create","type":"episode","title":"...","content":"The agent reported: ...","sourceIds":["m2"]},{"op":"supersede","target":"c1","content":"...","reason":"...","sourceIds":["m3"]},{"op":"reinforce","target":"c2","sourceIds":["m4"]},{"op":"defer","sourceIds":["m5"],"reason":"..."}]}
 "#0" is the first ops item; "new:<name>" references a newly created scene.`;
 

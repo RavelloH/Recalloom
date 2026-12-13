@@ -9,7 +9,7 @@ import {memoryTypes,normativeForces,memoryKeySchema,memoryIdSchema} from './mode
 import {intervalSchema} from './time.js';
 import {MemoryError} from './access.js';
 import {exportMemorySnapshot,importMemorySnapshot} from './snapshot.js';
-import {listScenes,readScene,updateScene,forgetScene} from './scenes.js';
+import {listScenes,readScene,updateScene,forgetScene,createScene,editScene,manageSceneMembers,editSceneCheckpoint} from './scenes.js';
 import {memoryDiagnostics} from './diagnostics.js';
 
 /* Owner Web API for Memory, mounted under /api/memory. The parent Web API middleware has
@@ -86,7 +86,7 @@ export function memoryErrorStatus(code:string):400|401|403|404|409|413|422{
  if(code==='OWNER_REQUIRED'||code==='INSUFFICIENT_SCOPE'||code==='MEMORY_RECONSENT_REQUIRED')return 403;
  if(code==='PAYLOAD_TOO_LARGE')return 413;
  if(['STALE_REVISION','IDEMPOTENCY_CONFLICT','IDENTITY_CONFLICT','HISTORY_CONFLICT','SOURCE_ID_CONFLICT','SOURCE_FORGOTTEN',
-  'PREVIEW_CHANGED','ARCHIVE_REQUIRED','PREVIEW_REQUIRED','ARCHIVE_STATUS_UNKNOWN','MEMORY_ALREADY_WITHDRAWN','MEMORY_NOT_WITHDRAWN','MEMORY_NOT_ACTIVE','MEMORY_TRUST_UNCHANGED','ALIAS_CYCLE','SNAPSHOT_CONFLICT','SNAPSHOT_CHANGED','STALE_CANDIDATES'].includes(code))return 409;
+  'SCENE_NAME_CONFLICT','SCENE_ARCHIVED','PREVIEW_CHANGED','ARCHIVE_REQUIRED','PREVIEW_REQUIRED','ARCHIVE_STATUS_UNKNOWN','MEMORY_ALREADY_WITHDRAWN','MEMORY_NOT_WITHDRAWN','MEMORY_NOT_ACTIVE','MEMORY_TRUST_UNCHANGED','ALIAS_CYCLE','SNAPSHOT_CONFLICT','SNAPSHOT_CHANGED','STALE_CANDIDATES'].includes(code))return 409;
  if(code==='CANDIDATES_NOT_FOUND'||code==='MUTATION_NOT_FOUND'||code==='SCENE_NOT_FOUND')return 404;
  if(code==='CURATOR_OUTPUT_INVALID')return 422;
  if(code==='SNAPSHOT_TOO_LARGE')return 413;
@@ -99,6 +99,10 @@ memoryWebApi.get('/scenes',async c=>{
  return json(await listScenes(c.env,await access(c),{status:p.get('status')??undefined,limit:p.has('limit')?Number(p.get('limit')):undefined}));
 });
 memoryWebApi.get('/scenes/:id',async c=>json(await readScene(c.env,await access(c),entryId(c.req.param('id')))));
+memoryWebApi.post('/scenes',async c=>json(await createScene(c.env,await access(c),await body(c.req.raw,z.unknown()))));
+memoryWebApi.post('/scenes/:id/edit',async c=>json(await editScene(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,z.unknown()))));
+memoryWebApi.post('/scenes/:id/members',async c=>json(await manageSceneMembers(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,z.unknown()))));
+memoryWebApi.post('/scenes/:id/checkpoint',async c=>json(await editSceneCheckpoint(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,z.unknown()))));
 memoryWebApi.post('/scenes/:id',async c=>json(await updateScene(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,z.unknown()))));
 memoryWebApi.post('/scenes/:id/forget',async c=>json(await forgetScene(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,z.unknown()))));
 /** Owner backup. The response may contain sensitive personal memory; never cache it. */

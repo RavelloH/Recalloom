@@ -24,7 +24,7 @@ test('restore drill: export then import into an empty instance reproduces entrie
  const {f,atlas,pref,secret}=await populated();
  await forgetMemoryEntry(f.env,f.owner,secret,{expectedStateRevision:1,confirm:'FORGET',dryRun:false});
  const snapshot=await exportMemorySnapshot(f.env,f.owner);
- assert.equal(snapshot.format,'recalloom-memory-snapshot-v2');
+ assert.equal(snapshot.format,'recalloom-memory-snapshot-v3');
  assert.equal(snapshot.watermark.entries,2);
  assert.doesNotMatch(JSON.stringify(snapshot),/secret thing|"Secret"/,'forgotten content is not exported');
  const target=fixture();

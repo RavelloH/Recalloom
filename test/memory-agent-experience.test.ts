@@ -171,7 +171,7 @@ test('candidates: a balanced query keeps the user floor and still finds reported
  assert.equal(set.candidates,1);
  const user=JSON.parse(String(set.prompt![1]!.content));
  assert.equal(user.memories[0].trust,'agent-reported');
- assert.equal(set.promptVersion,'curator-v9');
+ assert.equal(set.promptVersion,'curator-v10');
  f.sql.close();
 });
 

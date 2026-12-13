@@ -156,7 +156,7 @@ export async function requestCandidates(env:Env,a:MemoryAccess,raw:unknown){
  const batchText=sources.map(s=>s.content).join('\n').toLowerCase();
  const chosen=[...active.filter(s=>s.id===current?.current_scene_id),...active.filter(s=>batchText.includes(s.name.toLowerCase())),...active.filter(s=>s.status==='active').slice(0,3)]
   .filter((s,i,list)=>list.findIndex(x=>x.id===s.id)===i).slice(0,6);
- const sceneHandles:CuratorScene[]=chosen.map((s,i)=>({handle:'s'+(i+1),id:s.id,name:s.name,kind:s.kind,goalStatus:s.goalStatus,checkpointRevision:s.checkpoint?.stateRevision??null,
+ const sceneHandles:CuratorScene[]=chosen.map((s,i)=>({handle:'s'+(i+1),id:s.id,name:s.name,kind:s.kind,goalStatus:s.goalStatus,stateRevision:s.stateRevision,checkpointRevision:s.checkpoint?.stateRevision??null,
   checkpoint:s.checkpoint?{approval:s.checkpoint.approval?.text??null,verified:s.checkpoint.verified.map(v=>v.text),next:s.checkpoint.next.map(n=>n.text+(n.status==='proposed'?' (proposed)':''))}:null}));
  const curatorSources:CuratorSource[]=sources.map((s,i)=>({id:'m'+(i+1),role:BASIS_ROLE[s.basis]??'assistant',text:s.content,at:s.observed_at,timeZone:s.time_zone??'UTC'}));
  const handleOf=Object.fromEntries(sources.map((s,i)=>['m'+(i+1),s.id]));
@@ -165,7 +165,7 @@ export async function requestCandidates(env:Env,a:MemoryAccess,raw:unknown){
  await env.DB.batch([scopeGuard(env,a),q(env,`INSERT INTO memory_candidate_sets(scope_id,id,actor_id,grant_id,session_id,source_ids,handles,prompt_version,created_at,expires_at)
   VALUES(?,?,?,?,?,?,?,?,?,?)`,a.scopeId,id,a.actorId,a.grantId??null,session,JSON.stringify({batch:batch.map(s=>s.id),deferred:deferred.map(d=>d.id),messages:handleOf}),
   JSON.stringify({...Object.fromEntries(candidates.map(c=>[c.handle,{id:c.id,stateRevision:c.stateRevision}])),
-   scenes:Object.fromEntries(sceneHandles.map(s=>[s.handle,{id:s.id,name:s.name,kind:s.kind,checkpointRevision:s.checkpointRevision}]))}),CURATOR_PROMPT_VERSION,ts,new Date(Date.now()+CANDIDATE_TTL_MS).toISOString())]);
+   scenes:Object.fromEntries(sceneHandles.map(s=>[s.handle,{id:s.id,name:s.name,kind:s.kind,stateRevision:s.stateRevision,checkpointRevision:s.checkpointRevision}]))}),CURATOR_PROMPT_VERSION,ts,new Date(Date.now()+CANDIDATE_TTL_MS).toISOString())]);
  return {candidateSetId:id,promptVersion:CURATOR_PROMPT_VERSION,prompt:prompt.messages,messages:batch.length,reoffered:reoffered.length,candidates:candidates.length,scenes:sceneHandles.length,
   expiresAt:new Date(Date.now()+CANDIDATE_TTL_MS).toISOString()};
 }
@@ -189,13 +189,13 @@ export async function commitCandidates(env:Env,a:MemoryAccess,raw:unknown){
  // rules: the client rebuilds the batch (once) with the current prompt.
  if(set.prompt_version!==CURATOR_PROMPT_VERSION)throw new MemoryError('STALE_CANDIDATES');
  const meta=JSON.parse(set.source_ids) as {batch:string[];deferred:string[];messages:Record<string,string>};
- const {scenes:sceneMeta={},...handles}=JSON.parse(set.handles) as Record<string,{id:string;stateRevision:number}>&{scenes?:Record<string,{id:string;name:string;kind:'persistent'|'goal';checkpointRevision:number|null}>};
+ const {scenes:sceneMeta={},...handles}=JSON.parse(set.handles) as Record<string,{id:string;stateRevision:number}>&{scenes?:Record<string,{id:string;name:string;kind:'persistent'|'goal';stateRevision?:number;checkpointRevision:number|null}>};
  const offered:CuratorScene[]=Object.entries(sceneMeta).map(([handle,s])=>({handle,...s,goalStatus:null,checkpoint:null}));
  // Names of every live scene count as explicit references, so "create" never collides
  // with a scene the model was not shown. Unshown scenes get handles the model cannot use.
  const live=await loadScenes(env,a.scopeId,"AND s.status<>'archived' LIMIT 500");
  const sceneHandles:CuratorScene[]=[...offered,...live.filter(s=>!offered.some(o=>o.id===s.id)).map((s,i)=>({handle:'~'+i,id:s.id,name:s.name,kind:s.kind,
-  goalStatus:s.goalStatus,checkpointRevision:s.checkpoint?.stateRevision??null,checkpoint:null}))];
+  goalStatus:s.goalStatus,stateRevision:s.stateRevision,checkpointRevision:s.checkpoint?.stateRevision??null,checkpoint:null}))];
  const realSourceIds=Object.values(meta.messages),entryIds=Object.values(handles).map(h=>h.id);
  // One round trip: cited sources, and the real state of every offered memory. The model's
  // view of a candidate is never trusted to decide what evidence may change it.
@@ -243,7 +243,7 @@ export async function commitCandidates(env:Env,a:MemoryAccess,raw:unknown){
  const survivors=new Map(plan.operations.map((o,i)=>[i,operations.indexOf(o)]));
  const handled=new Set(operations.flatMap(o=>o.sourceIds));
  const sceneIds=new Map<string,string>();
- const scenesFor=(ts:string,items:ReceiptItem[])=>sceneStatements(env,a,set.session_id,scenePlan,survivors,items,sceneIds,real,ts);
+ const scenesFor=(ts:string,items:ReceiptItem[])=>sceneStatements(env,a,set.session_id,scenePlan,survivors,items,sceneIds,real,ts,sceneHandles);
  const extra=(ts:string,items:ReceiptItem[]=[])=>[...bookkeeping(env,a,set.session_id,input.candidateSetId,mutationId,meta,deferred,handled,ts),...scenesFor(ts,items)];
  try{
   if(operations.length){
@@ -347,7 +347,8 @@ export async function pruneProcessedInteractions(env:Env,days=30){
  const cutoff=new Date(Date.now()-days*86400_000).toISOString();
  const r=await q(env,`DELETE FROM memory_sources WHERE rowid IN (SELECT s.rowid FROM memory_sources s WHERE s.session_id IS NOT NULL AND s.processed_at IS NOT NULL AND s.processed_at<?
   AND NOT EXISTS(SELECT 1 FROM memory_evidence v WHERE v.scope_id=s.scope_id AND v.source_id=s.id)
-  AND NOT EXISTS(SELECT 1 FROM memory_deferred d,json_each(d.source_ids) j WHERE d.scope_id=s.scope_id AND d.state='open' AND j.value=s.id) LIMIT 500)`,cutoff).run();
+  AND NOT EXISTS(SELECT 1 FROM memory_deferred d,json_each(d.source_ids) j WHERE d.scope_id=s.scope_id AND d.state='open' AND j.value=s.id)
+  AND NOT EXISTS(SELECT 1 FROM memory_checkpoints c,json_each(c.source_ids) j WHERE c.scope_id=s.scope_id AND j.value=s.id) LIMIT 500)`,cutoff).run();
  await q(env,"DELETE FROM memory_candidate_sets WHERE expires_at<?",new Date(Date.now()-86400_000).toISOString()).run();
  return {pruned:r.meta.changes??0};
 }
@@ -355,8 +356,10 @@ export async function pruneProcessedInteractions(env:Env,days=30){
 /** Scene creation, membership and checkpoint patches for one commit. New memories are
  * referenced by plan position and resolved through the receipt items of the same batch. */
 function sceneStatements(env:Env,a:MemoryAccess,session:string,plan:ScenePlan,survivors:Map<number,number>,items:ReceiptItem[],ids:Map<string,string>,
- real:(ids:string[])=>string[],ts:string):D1PreparedStatement[]{
+ real:(ids:string[])=>string[],ts:string,sceneHandles:CuratorScene[]):D1PreparedStatement[]{
  const S=a.scopeId,out:D1PreparedStatement[]=[];
+ const existingIds=[...new Set([...plan.attach,...plan.checkpoints].flatMap(x=>'existing' in x.scene?[x.scene.existing]:[]))];
+ for(const id of existingIds){const scene=sceneHandles.find(s=>s.id===id);if(!scene||scene.stateRevision===undefined)throw new MemoryError('STALE_CANDIDATES');out.push(guard(env,"EXISTS(SELECT 1 FROM memory_scenes WHERE scope_id=? AND id=? AND state_revision=? AND status<>'archived')",S,id,scene.stateRevision));}
  for(const c of plan.creates){
   const key=c.name.toLowerCase();
   if(!ids.has(key)){ids.set(key,crypto.randomUUID());}
@@ -381,6 +384,7 @@ function sceneStatements(env:Env,a:MemoryAccess,session:string,plan:ScenePlan,su
   if(constraints.length)out.push(attachMembers(env,S,id,constraints,ts));
   last=id;
  }
+ for(const id of existingIds)out.push(q(env,'UPDATE memory_scenes SET state_revision=state_revision+1,updated_at=? WHERE scope_id=? AND id=?',ts,S,id));
  // The session remembers the scene it last worked on; it never assigns new memories by itself.
  if(last)out.push(q(env,'UPDATE memory_sessions SET current_scene_id=? WHERE scope_id=? AND id=?',last,S,session));
  return out;

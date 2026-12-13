@@ -31,7 +31,7 @@ for(const version of ['2025-06-18','2026-07-28']){
    const rpc=client(f,FULL,version),readOnly=client(f,['notes:read'],version);
    const list=(await rpc('tools/list')).result.tools;
    assert.deepEqual(new Set(list.map((t:any)=>t.name)),new Set(publicToolNames(FULL)));
-   assert.equal(list.length,12);
+   assert.equal(list.length,13);
    assert.ok(!list.some((t:any)=>t.name==='create_record'||t.name==='memory_list'));
    const group=list.find((t:any)=>t.name==='knowledge_manage');
    assert.deepEqual(Object.keys(group.inputSchema.properties),['operation','args']);

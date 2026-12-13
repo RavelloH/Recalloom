@@ -23,7 +23,7 @@ import {getHelp,listHelpResources,HELP_TOPICS,RMD_COMPONENT_NAMES,RMD_NODE_NAMES
 import {MemoryError,requireMemoryManagement,type MemoryAccess} from './memory/access.js';
 import {memoryEditInput,editMemoryEntry,readMemoryEntry} from './memory/store.js';
 import {contextSearch,contextSearchInput} from './memory/recall.js';
-import {listScenes,readScene} from './memory/scenes.js';
+import {listScenes,readScene,createScene,editScene,manageSceneMembers,editSceneCheckpoint,sceneCreateInput,sceneEditInput,sceneMembersInput,sceneCheckpointInput,sceneForgetInput,forgetScene} from './memory/scenes.js';
 import {commitMcpMemory,recordAgentMemory,memoryRecordInput,memoryCreateInput,memoryUpdateInput,memoryReinforceInput,memoryInvalidateInput,memorySceneListInput} from './memory/mcp-operations.js';
 import {collectionDescription,collectionDraftSchema,collectionInputSchema} from './collection-model.js';
 import {parseCollectionDescription} from './collection-parser.js';
@@ -210,6 +210,11 @@ const toolSchemas={
   memory_update:memoryUpdateInput,
   memory_reinforce:memoryReinforceInput,
   memory_invalidate:memoryInvalidateInput,
+  memory_scene_forget:sceneForgetInput.extend({id:uuid}),
+  memory_scene_create:sceneCreateInput,
+  memory_scene_edit:sceneEditInput.extend({id:uuid}),
+  memory_scene_members:sceneMembersInput.extend({id:uuid}),
+  memory_scene_checkpoint:sceneCheckpointInput.extend({id:uuid}),
   memory_scene_list:memorySceneListInput,
   memory_scene_read:z.object({id:uuid}).strict(),
   memory_list:listMemoryInput,
@@ -325,6 +330,11 @@ const toolDefinitions:Record<RecalloomToolName,ToolDefinition>={
   memory_update:{schema:toolSchemas.memory_update,write:true,area:'memory',action:async(env,actor,x,ctx)=>commitMcpMemory(env,await ctx.memory(true),'update',x)},
   memory_reinforce:{schema:toolSchemas.memory_reinforce,write:true,area:'memory',action:async(env,actor,x,ctx)=>commitMcpMemory(env,await ctx.memory(true),'reinforce',x)},
   memory_invalidate:{schema:toolSchemas.memory_invalidate,write:true,area:'memory',action:async(env,actor,x,ctx)=>commitMcpMemory(env,await ctx.memory(true),'invalidate',x)},
+  memory_scene_forget:{schema:toolSchemas.memory_scene_forget,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return forgetScene(env,await ctx.memory(true),id,input);}},
+  memory_scene_create:{schema:toolSchemas.memory_scene_create,write:true,area:'memory',action:async(env,actor,x,ctx)=>createScene(env,await ctx.memory(true),x)},
+  memory_scene_edit:{schema:toolSchemas.memory_scene_edit,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return editScene(env,await ctx.memory(true),id,input);}},
+  memory_scene_members:{schema:toolSchemas.memory_scene_members,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return manageSceneMembers(env,await ctx.memory(true),id,input);}},
+  memory_scene_checkpoint:{schema:toolSchemas.memory_scene_checkpoint,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return editSceneCheckpoint(env,await ctx.memory(true),id,input);}},
   memory_scene_list:{schema:toolSchemas.memory_scene_list,write:false,area:'memory',action:async(env,actor,x,ctx)=>listScenes(env,await ctx.memory(false),x)},
   memory_scene_read:{schema:toolSchemas.memory_scene_read,write:false,area:'memory',action:async(env,actor,x,ctx)=>readScene(env,await ctx.memory(false),x.id)},
   memory_list:{schema:toolSchemas.memory_list,write:false,area:'memory',action:async(env,actor,x,ctx)=>listMemoryEntries(env,await ctx.memory(false),x)},
@@ -356,7 +366,8 @@ const groups={
  knowledge_query:remaining.filter(n=>toolArea(n)==='notes'&&!toolDefinitions[n].write),
  knowledge_manage:remaining.filter(n=>toolArea(n)==='notes'&&toolDefinitions[n].write),
  memory_query:remaining.filter(n=>toolArea(n)==='memory'&&!toolDefinitions[n].write),
- memory_manage:remaining.filter(n=>toolArea(n)==='memory'&&toolDefinitions[n].write),
+ memory_manage:remaining.filter(n=>toolArea(n)==='memory'&&toolDefinitions[n].write&&!n.startsWith('memory_scene_')),
+ scene_manage:remaining.filter(n=>toolArea(n)==='memory'&&toolDefinitions[n].write&&n.startsWith('memory_scene_')),
  maintenance:[...maintenanceOperations]
 } as const;
 type GroupName=keyof typeof groups;
@@ -365,6 +376,7 @@ const groupGuidance:Record<GroupName,{title:string;description:string;readOnly:b
  knowledge_manage:{title:'Manage knowledge',description:'Create, organize and manage records, folders, tasks, tags, links, feeds and collections. Use get_help({tool:"knowledge_manage",operation:"create_record"}) for arguments.',readOnly:false,destructive:true},
  memory_query:{title:'Query Memory',description:'List memories, inspect history, and read scenes. Use get_help({tool:"memory_query"}) for operations.',readOnly:true,destructive:false},
  memory_manage:{title:'Manage Memory',description:'Record agent observations; create, update, reinforce, invalidate, archive and restore memories. Use get_help({tool:"memory_manage"}) for operations and exact arguments.',readOnly:false,destructive:true},
+ scene_manage:{title:'Manage scenes',description:'Create projects and goals, edit scene properties/lifecycle, manage member memories and edit checkpoints. Use get_help({tool:"scene_manage"}) for operations.',readOnly:false,destructive:true},
  maintenance:{title:'Maintenance',description:'Index diagnostics and maintenance, knowledge snapshot export/import. Use get_help({tool:"maintenance"}) for operations.',readOnly:false,destructive:true}
 };
 const isGroup=(name:string):name is GroupName=>Object.hasOwn(groups,name);
@@ -408,7 +420,7 @@ export async function runTool(env:Env,scopes:readonly string[],actor:string,name
     // Full UUIDs retain the original path (no extra lookup).
     let access:Awaited<ReturnType<ToolContext['memory']>>|undefined;
     const memory=async(w:boolean)=>access??=await ctx.memory(w);
-    const archiveLookup=name==='memory_restore'||name==='memory_forget'||name==='memory_history'||name==='memory_read'&&Boolean(raw&&typeof raw==='object'&&'includeArchived'in raw&&raw.includeArchived===true);
+    const archiveLookup=name==='memory_restore'||name==='memory_forget'||name==='memory_history'||name==='memory_scene_members'||name==='memory_read'&&Boolean(raw&&typeof raw==='object'&&'includeArchived'in raw&&raw.includeArchived===true);
     const expanded=schemaHasIds(strict)?await expandShortIds(env,area==='memory'?'memory':'knowledge',strict,raw,()=>memory(write),archiveLookup):raw;
     const data=definition.schema.parse(expanded);
     const helpInput=name==='get_help'?data as z.infer<typeof toolSchemas.get_help>:undefined;

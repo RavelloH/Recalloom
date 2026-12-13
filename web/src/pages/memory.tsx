@@ -15,7 +15,7 @@ import {useConfirmDialog} from '../confirm-dialog';
 import {WorkspaceToolbar,WorkspaceSearch} from '../workspace-toolbar';
 import {PageTitle,ErrorText,LoadingRows,Empty,fmt} from './shared';
 import {MemoryEntryPanel} from '../memory/entry-panel';
-import {memoryList,createMemory,sceneList,updateScene,forgetScene,diagnostics,importSnapshot,TYPE_LABELS,FORCE_LABELS,FRESHNESS_LABELS,
+import {memoryList,createMemory,sceneList,readScene,createScene,editScene,editSceneMembers,editCheckpoint,updateScene,forgetScene,diagnostics,importSnapshot,TYPE_LABELS,FORCE_LABELS,FRESHNESS_LABELS,
  type MemoryType,type NormativeForce,type MemoryListItem,type Scene} from '../memory/data';
 import '../styles/features/memory.css';
 
@@ -79,26 +79,31 @@ function CreateMemoryDialog({onClose}:{onClose:()=>void}){
 
 function ScenesView(){
  const client=useQueryClient(),{confirm,confirmation}=useConfirmDialog();
- const [status,setStatus]=useState('active'),[error,setError]=useState<unknown>(null);
+ const [status,setStatus]=useState('active'),[error,setError]=useState<unknown>(null),[selected,setSelected]=useState<string|null>(null),[creating,setCreating]=useState(false);
  const scenes=useQuery({queryKey:['memory-scenes',status],queryFn:()=>sceneList(status)});
  const act=async(work:()=>Promise<unknown>)=>{setError(null);try{await work();await client.invalidateQueries({queryKey:['memory-scenes']});}catch(e){setError(e);}};
  return <>{confirmation}
   <div className="memory-actions"><Selector label="状态" isLabelHidden size="sm" variant="secondary" value={status} onChange={setStatus}
-   options={[{value:'active',label:'活跃'},{value:'dormant',label:'休眠'},{value:'archived',label:'已归档'},{value:'all',label:'全部'}]}/></div>
+   options={[{value:'active',label:'活跃'},{value:'dormant',label:'休眠'},{value:'archived',label:'已归档'},{value:'all',label:'全部'}]}/><Button label="创建场景" size="sm" variant="primary" onClick={()=>setCreating(true)}/></div>
+  {creating&&<SceneCreateDialog onClose={()=>setCreating(false)} onSaved={async id=>{setCreating(false);setSelected(id);await client.invalidateQueries({queryKey:['memory-scenes']});}}/>}
+  {selected&&<SceneDetailDialog id={selected} onClose={()=>setSelected(null)}/>}
   {error!==null&&<ErrorText error={error}/>}{scenes.isError&&<ErrorText error={scenes.error}/>}
-  {scenes.isPending?<LoadingRows kind="compact"/>:!scenes.data?.items.length?<Empty page icon="bulb" title="没有场景" description="对话中明确提到的项目和目标会自动成为场景。"/>:
+  {scenes.isPending?<LoadingRows kind="compact"/>:!scenes.data?.items.length?<Empty page icon="bulb" title="没有场景" description="主动创建场景，或由 Agent 在对话中识别长期项目和目标。"/>:
    <div className="memory-list">{scenes.data.items.map((s:Scene)=><div key={s.id} className="memory-scene">
     <div className="memory-row-head"><strong>{s.name}</strong><span className="memory-badges"><Badge label={s.kind==='goal'?'目标':'场景'}/>
      {s.goalStatus&&<Badge label={{proposed:'提议',active:'进行中',paused:'暂停',completed:'已完成',cancelled:'已取消'}[s.goalStatus]??s.goalStatus}/>}<span className="muted small">{s.memories??0} 条记忆</span></span></div>
+    {s.description&&<p className="small">{s.description}</p>}
     {s.checkpoint?.approval&&<p className="small">已批准：{s.checkpoint.approval.text}</p>}
     {s.checkpoint?.verified.map((v,i)=><p key={'v'+i} className="small">已验证：{v.text}</p>)}
     {s.checkpoint?.next.map((n,i)=><p key={'n'+i} className="small">{n.status==='confirmed'?'下一步：':'建议：'}{n.text}</p>)}
     <div className="memory-actions">
+     <Button size="sm" variant="secondary" label="管理" onClick={()=>setSelected(s.id)}/>
      {s.kind==='goal'&&s.goalStatus!=='completed'&&<Button size="sm" variant="secondary" label="标记完成" onClick={()=>void act(()=>updateScene(s.id,{expectedStateRevision:s.stateRevision,goalStatus:'completed'}))}/>}
-     <Button size="sm" variant="secondary" label={s.status==='archived'?'恢复':'归档'} onClick={()=>void act(()=>updateScene(s.id,{expectedStateRevision:s.stateRevision,status:s.status==='archived'?'active':'archived'}))}/>
+     <Button size="sm" variant="secondary" label={s.status==='archived'?'恢复':'归档'} onClick={()=>void act(()=>editScene(s.id,{expectedStateRevision:s.stateRevision,...(s.status==='archived'&&s.archivedFrom?{restore:true as const}:{status:s.status==='archived'?'active':'archived'})}))}/>
      <Button size="sm" variant="destructive" label="永久删除" onClick={()=>void act(async()=>{
-      if(await confirm({title:'永久删除这个场景？',destructive:true,actionLabel:'永久删除',description:'场景和它的检查点（可能引用对话内容）会被删除；其中的记忆保留。'}))
-       await forgetScene(s.id,s.stateRevision);})}/>
+      const preview=await forgetScene(s.id,s.stateRevision,true);
+      if(await confirm({title:'永久删除这个场景？',destructive:true,actionLabel:'永久删除',description:'场景及检查点会被删除，保留 '+preview.memberMemoriesKept+' 条成员记忆。'}))
+       await forgetScene(s.id,s.stateRevision,false,preview.previewToken);})}/>
     </div>
    </div>)}</div>}
  </>;
@@ -141,4 +146,52 @@ function StatusView(){
   <div className="memory-actions"><Button label="预览并导入" variant="secondary" isDisabled={!file||busy} isLoading={busy} onClick={()=>void restore()}/></div>
   {message&&<p className="small" role="status">{message}</p>}{error!==null&&<ErrorText error={error}/>}
  </>;
+}
+
+function SceneCreateDialog({onClose,onSaved}:{onClose:()=>void;onSaved:(id:string)=>Promise<void>}){
+ const [name,setName]=useState(''),[description,setDescription]=useState(''),[kind,setKind]=useState<'persistent'|'goal'>('persistent'),[busy,setBusy]=useState(false),[error,setError]=useState<unknown>(null);
+ const save=async()=>{setBusy(true);setError(null);try{const x=await createScene({name,description,kind});await onSaved(x.id);}catch(e){setError(e);}finally{setBusy(false);}};
+ return <Dialog isOpen onOpenChange={v=>{if(!v&&!busy)onClose();}} purpose="form" width={520} padding={4} aria-label="创建场景">
+  <div className="memory-edit"><h2>创建场景</h2>
+   <Selector label="类型" value={kind} onChange={v=>setKind(v as typeof kind)} options={[{value:'persistent',label:'长期场景'},{value:'goal',label:'目标'}]}/>
+   <TextInput label="名称" value={name} onChange={setName} width="100%"/>
+   <TextArea label="描述" value={description} onChange={setDescription} width="100%"/>
+   {error!==null&&<ErrorText error={error}/>}
+   <div className="memory-actions"><Button label="创建" variant="primary" isDisabled={busy||!name.trim()} isLoading={busy} onClick={()=>void save()}/><Button label="取消" isDisabled={busy} onClick={onClose}/></div>
+  </div>
+ </Dialog>;
+}
+function SceneDetailDialog({id,onClose}:{id:string;onClose:()=>void}){
+ const client=useQueryClient(),detail=useQuery({queryKey:['memory-scene',id],queryFn:()=>readScene(id)}),s=detail.data;
+ const [name,setName]=useState(''),[description,setDescription]=useState(''),[member,setMember]=useState(''),[next,setNext]=useState(''),[status,setStatus]=useState('active');
+ const [error,setError]=useState<unknown>(null),[busy,setBusy]=useState(false);
+ useEffect(()=>{if(s){setName(s.name);setDescription(s.description);setStatus(s.status);setNext((s.checkpoint?.next??[]).filter(n=>n.status==='proposed').map(n=>n.text).join('\n'));}},[s]);
+ const act=async(work:()=>Promise<unknown>)=>{setBusy(true);setError(null);try{await work();await Promise.all([client.invalidateQueries({queryKey:['memory-scene',id]}),client.invalidateQueries({queryKey:['memory-scenes']})]);}catch(e){setError(e);}finally{setBusy(false);}};
+ const patch=(fields:Parameters<typeof editCheckpoint>[1])=>editCheckpoint(id,fields);
+ const base=()=>({expectedStateRevision:s!.stateRevision,expectedCheckpointRevision:s!.checkpoint?.stateRevision??null});
+ return <Dialog isOpen onOpenChange={v=>{if(!v&&!busy)onClose();}} purpose="form" width={640} padding={4} aria-label="场景管理">
+  <div className="memory-edit"><h2>场景管理</h2>
+   {detail.isPending&&<LoadingRows kind="compact"/>}{detail.isError&&<ErrorText error={detail.error}/>}
+   {s&&<>
+    <TextInput label="名称" value={name} onChange={setName} width="100%"/>
+    <TextArea label="描述" value={description} onChange={setDescription} width="100%"/>
+    <Selector label="生命周期" value={status} onChange={setStatus} options={[{value:'active',label:'活跃'},{value:'dormant',label:'休眠'},{value:'archived',label:'归档'}]}/>
+    <Button label="保存属性" variant="primary" isDisabled={busy||!name.trim()} onClick={()=>void act(()=>editScene(id,{expectedStateRevision:s.stateRevision,name,description,status}))}/>
+    <h3>成员记忆</h3>
+    {(s.members??[]).map(m=><div className="memory-row-head" key={m.id}><span>{m.title} · {TYPE_LABELS[m.type]}</span><Button label="移除" size="sm" isDisabled={busy||s.status==='archived'} onClick={()=>void act(()=>editSceneMembers(id,{expectedStateRevision:s.stateRevision,mode:'remove',entryIds:[m.id]}))}/></div>)}
+    <TextInput label="添加成员（完整记忆 ID）" value={member} onChange={setMember} width="100%"/>
+    <Button label="添加" size="sm" isDisabled={busy||s.status==='archived'||!member.trim()} onClick={()=>void act(async()=>{await editSceneMembers(id,{expectedStateRevision:s.stateRevision,mode:'add',entryIds:[member.trim()]});setMember('');})}/>
+    <h3>检查点</h3>
+    {s.checkpoint?.approval&&<div className="memory-row-head"><span>既有批准：{s.checkpoint.approval.text}</span><Button label="清除" size="sm" isDisabled={busy||s.status==='archived'} onClick={()=>void act(()=>patch({...base(),approval:null}))}/></div>}
+    {s.checkpoint?.verified.map((v,i)=><div className="memory-row-head" key={'v'+i}><span>已验证：{v.text}</span><Button label="移除" size="sm" isDisabled={busy||s.status==='archived'} onClick={()=>void act(()=>patch({...base(),verified:s.checkpoint!.verified.filter((_,j)=>j!==i)}))}/></div>)}
+    {s.checkpoint?.next.filter(n=>n.status==='confirmed').map((n,i)=><div className="memory-row-head" key={'c'+i}><span>用户确认的下一步：{n.text}</span><Button label="移除" size="sm" isDisabled={busy||s.status==='archived'} onClick={()=>void act(()=>patch({...base(),next:s.checkpoint!.next.filter(x=>x!==n)}))}/></div>)}
+    <TextArea label="建议的下一步（每行一项）" value={next} onChange={setNext} width="100%"/>
+    <Button label="保存建议" size="sm" isDisabled={busy||s.status==='archived'} onClick={()=>void act(()=>patch({...base(),next:[...(s.checkpoint?.next??[]).filter(n=>n.status==='confirmed'),...next.split('\n').map(t=>t.trim()).filter(Boolean).map(text=>s.checkpoint?.next.find(n=>n.status==='proposed'&&n.text===text)??({text,sourceIds:[],status:'proposed' as const}))]}))}/>
+    {(s.checkpoint?.constraintRefs.length??0)>0&&<Button label="清除约束引用" size="sm" isDisabled={busy||s.status==='archived'} onClick={()=>void act(()=>patch({...base(),constraintRefs:[]}))}/>}
+    {(s.checkpoint?.resourceRefs.length??0)>0&&<Button label="清除资源引用" size="sm" isDisabled={busy||s.status==='archived'} onClick={()=>void act(()=>patch({...base(),resourceRefs:[]}))}/>}
+   </>}
+   {error!==null&&<ErrorText error={error}/>}
+   <Button label="关闭" isDisabled={busy} onClick={onClose}/>
+  </div>
+ </Dialog>;
 }

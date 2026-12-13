@@ -16,9 +16,10 @@ export type MemoryRevision={semanticRevision:number;changeKind:string;dispositio
  evidence:{id:string;sourceKind:string;basis:string;observedAt:string|null}[]};
 export type MemoryEvidence={id:string;sourceKind:string;basis:string;content:string;observedAt:string|null;recordedAt:string;timeZone:string|null;sessionId:string|null;sequence:number|null};
 export type MemoryHistory={id:string;status:string;revisions:MemoryRevision[];events:{kind:string;reason:string;recordedAt:string}[]};
-export type Checkpoint={approval:{text:string}|null;verified:{text:string}[];next:{text:string;status:'proposed'|'confirmed'}[];stateRevision:number;updatedAt:string};
-export type Scene={id:string;kind:'persistent'|'goal';name:string;status:string;goalStatus:string|null;externalRef:string|null;stateRevision:number;updatedAt:string;
- checkpoint:Checkpoint|null;memories?:number};
+export type CheckpointItem={text:string;sourceIds:string[]};
+export type Checkpoint={approval:CheckpointItem|null;verified:CheckpointItem[];next:(CheckpointItem&{status:'proposed'|'confirmed'})[];constraintRefs:string[];resourceRefs:string[];stateRevision:number;updatedAt:string};
+export type Scene={id:string;kind:'persistent'|'goal';name:string;description:string;status:string;archivedFrom?:string|null;goalStatus:string|null;externalRef:string|null;stateRevision:number;updatedAt:string;
+ checkpoint:Checkpoint|null;memories?:number;members?:{id:string;title:string;type:MemoryType;status:string}[]};
 export type Diagnostics={entries:Record<string,number>;constraints:Record<string,number>;
  index:{bound:boolean;jobs:Record<string,number>;garbage:number;recentFailures:{attempts:number;error:string;at:string}[]};
  curation:{deferred:Record<string,number>;sessions:number;unprocessedMessages:number;lastActivity:string|null;commits:number;lastCommit:string|null};
@@ -49,8 +50,13 @@ export const setWithdrawn=(id:string,withdraw:boolean,expectedStateRevision:numb
 export const forgetMemory=(id:string,expectedStateRevision:number,dryRun:boolean,previewToken?:string)=>
  mutate<{exclusiveSources:number;sharedSourcesKept:number;previewToken:string;affectedCheckpoints:number;sceneMemberships:number;deferredItems:number}>('/memory/entries/'+id+'/forget',{expectedStateRevision,confirm:'FORGET',dryRun,previewToken});
 export const sceneList=(status:string)=>api<{items:Scene[]}>('/memory/scenes?'+queryString({status}));
+export const readScene=(id:string)=>api<Scene>('/memory/scenes/'+id);
+export const createScene=(input:{name:string;description:string;kind:'persistent'|'goal'})=>mutate<Scene>('/memory/scenes',{requestId:requestId(),...input});
+export const editScene=(id:string,input:{expectedStateRevision:number;name?:string;description?:string;restore?:true;status?:string;goalStatus?:string})=>mutate<Scene>('/memory/scenes/'+id+'/edit',input);
+export const editSceneMembers=(id:string,input:{expectedStateRevision:number;mode:'add'|'remove'|'replace';entryIds:string[]})=>mutate<Scene>('/memory/scenes/'+id+'/members',input);
+export const editCheckpoint=(id:string,input:{expectedStateRevision:number;expectedCheckpointRevision:number|null;approval?:CheckpointItem|null;verified?:CheckpointItem[];next?:Checkpoint['next'];constraintRefs?:string[];resourceRefs?:string[]})=>mutate<Scene>('/memory/scenes/'+id+'/checkpoint',input);
 export const updateScene=(id:string,input:{expectedStateRevision:number;status?:string;goalStatus?:string})=>mutate<Scene>('/memory/scenes/'+id,input);
-export const forgetScene=(id:string,expectedStateRevision:number)=>mutate('/memory/scenes/'+id+'/forget',{expectedStateRevision,confirm:'FORGET'});
+export const forgetScene=(id:string,expectedStateRevision:number,dryRun=true,previewToken?:string)=>mutate<{previewToken:string;memberMemoriesKept:number;checkpointDeleted:boolean}>('/memory/scenes/'+id+'/forget',{expectedStateRevision,confirm:'FORGET',dryRun,previewToken});
 export const diagnostics=()=>api<Diagnostics>('/memory/diagnostics');
 export const importSnapshot=(bundle:unknown,dryRun:boolean)=>mutate<{entries:number;sources:number;skippedIdentical:number;skippedForgotten:{entries:number;sources:number};conflictCount:number}>(
  '/memory/snapshot/import',{bundle,dryRun});

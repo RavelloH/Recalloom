@@ -113,7 +113,7 @@ test('v1 snapshots still verify and recover legacy archive state; v2 carries exa
   await archiveMemoryEntry(f.env,f.owner,id,state(1));
   await archiveMemoryEntry(f.env,f.owner,disputed,state(1));
   const modern=await exportMemorySnapshot(f.env,f.owner);
-  assert.equal(modern.format,'recalloom-memory-snapshot-v2');
+  assert.equal(modern.format,'recalloom-memory-snapshot-v3');
   await importMemorySnapshot(target.env,target.owner,modern,false);
   assert.equal((await restoreMemoryEntry(target.env,target.owner,disputed,state(2))).status,'disputed');
   const old=structuredClone(modern);old.format='recalloom-memory-snapshot-v1';
