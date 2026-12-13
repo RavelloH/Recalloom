@@ -8,6 +8,7 @@ import {listMemoryEntries,memoryEntryHistory,memoryEntryEvidence,withdrawMemoryE
 import {memoryTypes,normativeForces,memoryKeySchema,memoryIdSchema} from './model.js';
 import {intervalSchema} from './time.js';
 import {MemoryError} from './access.js';
+import {memoryRestructureInput,restructureMemory} from './restructure.js';
 import {exportMemorySnapshot,importMemorySnapshot} from './snapshot.js';
 import {listScenes,readScene,updateScene,forgetScene,createScene,editScene,manageSceneMembers,editSceneCheckpoint,sceneHistory} from './scenes.js';
 import {memoryDiagnostics} from './diagnostics.js';
@@ -33,6 +34,7 @@ const entryId=(raw:string)=>z.string().uuid().parse(raw);
 const requestId=z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).describe('Client idempotency key; retries with the same key return the original receipt.');
 const memoryContent=z.string().min(1).max(16384);
 
+memoryWebApi.post('/entries/restructure',async c=>json(await restructureMemory(c.env,await access(c),await body(c.req.raw,memoryRestructureInput))));
 memoryWebApi.get('/entries',async c=>{
  const p=new URL(c.req.url).searchParams;
  return json(await listMemoryEntries(c.env,await access(c),{

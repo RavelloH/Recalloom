@@ -22,6 +22,7 @@ import {publishFeed,listFeed,getFeedItem,listFeedFeedback} from './feed.js';
 import {getHelp,listHelpResources,HELP_TOPICS,RMD_COMPONENT_NAMES,RMD_NODE_NAMES,type HelpTopic} from './help/index.js';
 import {MemoryError,requireMemoryManagement,type MemoryAccess} from './memory/access.js';
 import {memoryEditInput,editMemoryEntry,readMemoryEntry} from './memory/store.js';
+import {memoryRestructureInput,restructureMemory} from './memory/restructure.js';
 import {contextSearch,contextSearchInput} from './memory/recall.js';
 import {listScenes,readScene,createScene,editScene,manageSceneMembers,editSceneCheckpoint,sceneCreateInput,sceneEditInput,sceneMembersInput,sceneCheckpointInput,sceneForgetInput,forgetScene,sceneHistoryInput,sceneHistory} from './memory/scenes.js';
 import {commitMcpMemory,recordAgentMemory,memoryRecordInput,memoryCreateInput,memoryUpdateInput,memoryReinforceInput,memoryInvalidateInput,memorySceneListInput} from './memory/mcp-operations.js';
@@ -203,6 +204,7 @@ const toolSchemas={
   memory_search:contextSearchInput,
   memory_forget:memoryForgetInput.extend({id:uuid}),
   memory_edit:memoryEditInput.extend({id:uuid}),
+  memory_restructure:memoryRestructureInput,
   memory_record:memoryRecordInput,
   memory_archive:memoryArchiveStateInput.extend({id:uuid}),
   memory_restore:memoryArchiveStateInput.extend({id:uuid}),
@@ -325,6 +327,7 @@ const toolDefinitions:Record<RecalloomToolName,ToolDefinition>={
   memory_archive:{schema:toolSchemas.memory_archive,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const a=await ctx.memory(true);requireMemoryManagement(a);const {id,...input}=x;return archiveMemoryEntry(env,a,id,input);}},
   memory_restore:{schema:toolSchemas.memory_restore,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const a=await ctx.memory(true);requireMemoryManagement(a);const {id,...input}=x;return restoreMemoryEntry(env,a,id,input);}},
   memory_forget:{schema:toolSchemas.memory_forget,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return forgetMemoryEntry(env,await ctx.memory(true),id,input);}},
+  memory_restructure:{schema:toolSchemas.memory_restructure,write:true,area:'memory',action:async(env,actor,x,ctx)=>restructureMemory(env,await ctx.memory(true),x)},
   memory_edit:{schema:toolSchemas.memory_edit,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return editMemoryEntry(env,await ctx.memory(true),id,input);}},
   memory_record:{schema:toolSchemas.memory_record,write:true,area:'memory',action:async(env,actor,x,ctx)=>recordAgentMemory(env,await ctx.memory(true),x)},
   memory_create:{schema:toolSchemas.memory_create,write:true,area:'memory',action:async(env,actor,x,ctx)=>commitMcpMemory(env,await ctx.memory(true),'create',x)},
@@ -422,7 +425,7 @@ export async function runTool(env:Env,scopes:readonly string[],actor:string,name
     // Full UUIDs retain the original path (no extra lookup).
     let access:Awaited<ReturnType<ToolContext['memory']>>|undefined;
     const memory=async(w:boolean)=>access??=await ctx.memory(w);
-    const archiveLookup=name==='memory_restore'||name==='memory_forget'||name==='memory_history'||name==='memory_scene_members'||name==='memory_read'&&Boolean(raw&&typeof raw==='object'&&'includeArchived'in raw&&raw.includeArchived===true);
+    const archiveLookup=name==='memory_restore'||name==='memory_restructure'||name==='memory_forget'||name==='memory_history'||name==='memory_scene_members'||name==='memory_read'&&Boolean(raw&&typeof raw==='object'&&'includeArchived'in raw&&raw.includeArchived===true);
     const expanded=schemaHasIds(strict)?await expandShortIds(env,area==='memory'?'memory':'knowledge',strict,raw,()=>memory(write),archiveLookup):raw;
     const data=definition.schema.parse(expanded);
     const helpInput=name==='get_help'?data as z.infer<typeof toolSchemas.get_help>:undefined;

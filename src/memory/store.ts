@@ -11,7 +11,7 @@ export {MemoryError,type MemoryAccess} from './access.js';
 type Row={
  disposition:string;
  id:string;type:string;title:string;subject_id:string|null;attribute_key:string|null;qualifier_key:string|null;
- identity_key:string|null;cardinality:string;status:string;archived_from:string|null;freshness:string;core_policy:string;normative_force:NormativeForce;
+ identity_key:string|null;cardinality:string;origin:'source'|'derived';status:string;archived_from:string|null;freshness:string;core_policy:string;normative_force:NormativeForce;
  body_revision:number;semantic_revision:number;state_revision:number;
  content:string;content_sha256:string;time_json:string;
 };

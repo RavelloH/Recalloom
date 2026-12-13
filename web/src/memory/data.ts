@@ -8,11 +8,11 @@ export type Endpoint={kind:'known';at:string}|{kind:'unknown'}|{kind:'unbounded'
 export type Validity={start:Endpoint;end:Endpoint;precision:string;timeZone?:string;expression?:string};
 export type MemoryListItem={id:string;type:MemoryType;title:string;subjectId:string|null;attributeKey:string|null;status:string;freshness:string;
  normativeForce:NormativeForce;stateRevision:number;semanticRevision:number;updatedAt:string;lastVerifiedAt:string|null;excerpt:string};
-export type MemoryEntry={id:string;type:MemoryType;title:string;subject_id:string|null;attribute_key:string|null;status:string;assertionStatus:string|null;lifecycle:'normal'|'archived';freshness:string;normative_force:NormativeForce;core_policy:CorePolicy;
+export type MemoryEntry={id:string;type:MemoryType;title:string;subject_id:string|null;attribute_key:string|null;status:string;assertionStatus:string|null;lifecycle:'normal'|'archived';freshness:string;normative_force:NormativeForce;core_policy:CorePolicy;cardinality:string;origin:'source'|'derived';
  state_revision:number;semantic_revision:number;content:string;time:Validity;updated_at:string;last_verified_at:string|null};
 export type MemoryRevision={semanticRevision:number;changeKind:string;disposition:string;time:Validity;reason:string;recordedAt:string;content:string;
  /** Older revisions predate trust tracking and carry no freshness. */
- snapshot?:{freshness?:string;trust?:'confirm'|'review'};
+ snapshot?:{freshness?:string;trust?:'confirm'|'review';management?:string;derivedFrom?:{id:string;semanticRevision:number}[]};
  evidence:{id:string;sourceKind:string;basis:string;observedAt:string|null}[]};
 export type MemoryEvidence={id:string;sourceKind:string;basis:string;content:string;observedAt:string|null;recordedAt:string;timeZone:string|null;sessionId:string|null;sequence:number|null};
 export type MemoryHistory={id:string;status:string;revisions:MemoryRevision[];events:{kind:string;reason:string;recordedAt:string}[]};
@@ -41,6 +41,8 @@ export const memoryHistory=(id:string)=>api<MemoryHistory>('/memory/entries/'+id
 export const memoryEvidence=(id:string,revision:number,sourceId:string,signal?:AbortSignal)=>api<MemoryEvidence>(
  '/memory/entries/'+encodeURIComponent(id)+'/history/'+revision+'/evidence/'+encodeURIComponent(sourceId),{signal});
 export const createMemory=(input:{type:MemoryType;title:string;content:string;normativeForce:NormativeForce})=>mutate('/memory/entries',{requestId:requestId(),...input});
+export type RestructureInput={requestId:string;mode:'merge'|'split';originals:{id:string;expectedStateRevision:number}[];outputs:{type:MemoryType;title:string;content:string}[];reason:string;dryRun:boolean;previewToken?:string};
+export const restructureMemory=(input:RestructureInput)=>mutate<{previewToken?:string;sourceReferences?:number;sceneIds?:string[];created?:string[];archived?:string[]}>('/memory/entries/restructure',input);
 export const editMemory=(id:string,input:{expectedStateRevision:number;reason:string;changes:{type?:MemoryType;normativeForce?:NormativeForce;corePolicy?:CorePolicy;review?:true}})=>mutate('/memory/entries/'+id+'/edit',{requestId:requestId(),...input});
 export const changeMemory=(id:string,input:{kind:'correct'|'supersede'|'refine';expectedStateRevision:number;content:string;reason:string})=>mutate('/memory/entries/'+id+'/change',{requestId:requestId(),...input});
 /** Owner only. confirm attests the statement exactly as written; review flags it as doubtful. */

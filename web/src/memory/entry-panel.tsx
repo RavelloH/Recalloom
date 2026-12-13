@@ -10,7 +10,7 @@ import {Selector} from '@astryxdesign/core/Selector';
 import {SegmentedControl,SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {ErrorText,fmt} from '../pages/shared';
 import {useConfirmDialog} from '../confirm-dialog';
-import {memoryEntry,memoryHistory,memoryEvidence,changeMemory,editMemory,changeTrust,setWithdrawn,forgetMemory,validityText,TYPE_LABELS,FORCE_LABELS,DISPOSITION_LABELS,BASIS_LABELS,FRESHNESS_LABELS,CORE_LABELS,type CorePolicy,type MemoryType,type NormativeForce,type MemoryRevision} from './data';
+import {memoryEntry,memoryHistory,memoryEvidence,changeMemory,editMemory,changeTrust,setWithdrawn,forgetMemory,validityText,TYPE_LABELS,FORCE_LABELS,DISPOSITION_LABELS,BASIS_LABELS,FRESHNESS_LABELS,CORE_LABELS,restructureMemory,requestId,type RestructureInput,type MemoryEntry,type CorePolicy,type MemoryType,type NormativeForce,type MemoryRevision} from './data';
 
 type ChangeKind='correct'|'supersede'|'refine';
 const CHANGE_HELP:Record<ChangeKind,string>={correct:'原内容一直是错的；旧版本保留为审计，不再作为历史事实。',supersede:'现实发生了变化；旧内容保留为曾经有效的历史。',refine:'说法更准确，现实没有变化。'};
@@ -47,6 +47,7 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
  const [editing,setEditing]=useState<ChangeKind|null>(null),[content,setContent]=useState(''),[reason,setReason]=useState('');
  const [properties,setProperties]=useState<{type:MemoryType;normativeForce:NormativeForce;corePolicy:CorePolicy}|null>(null);
  const [propertyReason,setPropertyReason]=useState('');
+ const [restructuring,setRestructuring]=useState(false);
  const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>(null),[reviewNote,setReviewNote]=useState<string|null>(null);
  const refresh=async()=>{await Promise.all([client.invalidateQueries({queryKey:['memory-entry',id]}),client.invalidateQueries({queryKey:['memory-history',id]}),
   client.invalidateQueries({queryKey:['memory-list']}),client.invalidateQueries({queryKey:['memory-diagnostics']})]);};
@@ -60,14 +61,16 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
     <h2>{current.title}</h2>
     <div className="memory-badges"><Badge label={TYPE_LABELS[current.type]}/>
      {current.freshness!=='verified'&&<Badge variant={current.freshness==='needs_review'?'error':'info'} label={FRESHNESS_LABELS[current.freshness]??current.freshness}/>}{current.normative_force!=='none'&&<Badge variant="warning" label={FORCE_LABELS[current.normative_force]}/>}
-     {current.core_policy!=='none'&&<Badge label={CORE_LABELS[current.core_policy]}/>}{current.subject_id&&<Badge label={current.subject_id+(current.attribute_key?' / '+current.attribute_key:'')}/>}</div>
+     {current.origin==='derived'&&<Badge label="派生记忆"/>}{current.core_policy!=='none'&&<Badge label={CORE_LABELS[current.core_policy]}/>}{current.subject_id&&<Badge label={current.subject_id+(current.attribute_key?' / '+current.attribute_key:'')}/>}</div>
     <p className="memory-content">{current.content}</p>
     <p className="muted small">有效期：{validityText(current.time)} · 可信度：{FRESHNESS_LABELS[current.freshness]??current.freshness} · 最近确认：{current.last_verified_at?fmt(current.last_verified_at):'从未确认'} · 版本 {current.semantic_revision}</p>
     {current.freshness==='unverified'&&<p className="muted small">未经确认：这条记忆可能来自 Agent 的观察、报告、推断或外部资料，召回时会标注为未验证。</p>}
    </>}
    {withdrawn&&<Banner status="info" container="section" title="已归档" description={current?.assertionStatus===null?"旧记录的归档前状态未知，暂不可直接恢复。": "正文和历史保留，不参与自动召回；恢复后保留原事实状态。"}/>}
    {error!==null&&<ErrorText error={error}/>}
-   {current&&!withdrawn&&!editing&&reviewNote===null&&!properties&&<Button label="编辑属性" size="sm" variant="secondary" isDisabled={busy} onClick={()=>{setProperties({type:current.type,normativeForce:current.normative_force,corePolicy:current.core_policy});setPropertyReason('');}}/>}
+   {current?.status==='active'&&!withdrawn&&!editing&&reviewNote===null&&!properties&&!restructuring&&current.cardinality!=='single'&&current.normative_force==='none'&&current.core_policy!=='pinned'&&current.type!=='constraint'&&<Button label="合并 / 拆分" size="sm" variant="secondary" isDisabled={busy} onClick={()=>setRestructuring(true)}/>}
+   {restructuring&&current&&<RestructureEditor current={current} onCancel={()=>setRestructuring(false)} onComplete={async()=>{await refresh();await client.invalidateQueries({queryKey:['memory-scenes']});onClose();}}/>}
+   {current&&!withdrawn&&!editing&&reviewNote===null&&!properties&&!restructuring&&<Button label="编辑属性" size="sm" variant="secondary" isDisabled={busy} onClick={()=>{setProperties({type:current.type,normativeForce:current.normative_force,corePolicy:current.core_policy});setPropertyReason('');}}/>}
    {properties&&current&&!withdrawn&&<div className="memory-edit">
     <Selector label="类型" value={properties.type} onChange={v=>setProperties({...properties,type:v as MemoryType})} options={(Object.keys(TYPE_LABELS) as MemoryType[]).map(t=>({value:t,label:TYPE_LABELS[t]}))}/>
     <Selector label="约束力" value={properties.normativeForce} onChange={v=>setProperties({...properties,normativeForce:v as NormativeForce})} options={(Object.keys(FORCE_LABELS) as NormativeForce[]).filter(f=>current.freshness==='verified'||f==='none').map(f=>({value:f,label:FORCE_LABELS[f]}))}/>
@@ -75,7 +78,7 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
     <TextInput label="修改原因" value={propertyReason} onChange={setPropertyReason} width="100%"/>
     <div className="memory-actions"><Button label="保存属性" size="sm" variant="primary" isDisabled={busy||!propertyReason.trim()} onClick={()=>void run(async()=>{await editMemory(id,{expectedStateRevision:current.state_revision,reason:propertyReason,changes:{type:properties.type,...(current.freshness==='verified'?{normativeForce:properties.normativeForce}:{}),corePolicy:properties.corePolicy}});setProperties(null);})}/><Button label="取消" size="sm" isDisabled={busy} onClick={()=>setProperties(null)}/></div>
    </div>}
-   {current?.status==='active'&&!withdrawn&&!editing&&reviewNote===null&&!properties&&<div className="memory-actions">
+   {current?.status==='active'&&!withdrawn&&!editing&&reviewNote===null&&!properties&&!restructuring&&<div className="memory-actions">
     {(['correct','supersede','refine'] as ChangeKind[]).map(kind=><Button key={kind} size="sm" variant="secondary" isDisabled={busy}
      label={{correct:'纠正',supersede:'已变化',refine:'细化'}[kind]} onClick={()=>{setEditing(kind);setContent(current.content);setReason('');}}/>)}
     {current.status==='active'&&current.freshness!=='verified'&&<Button size="sm" variant="secondary" isDisabled={busy} label="确认属实" onClick={()=>void run(async()=>{
@@ -120,6 +123,7 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
     <span className="muted small">{fmt(r.recordedAt)} · {validityText(r.time)}</span>
     <p className="memory-content">{r.content}</p>
     {r.reason&&<p className="muted small">原因：{r.reason}</p>}
+    {!!r.snapshot?.derivedFrom?.length&&<p className="muted small">派生来源：{r.snapshot.derivedFrom.map(o=>o.id+'@'+o.semanticRevision).join('、')}</p>}
     <p className="muted small">关联证据（{r.evidence.length}）</p>
     {r.evidence.map(e=><EvidenceItem key={e.id} id={id} revision={r.semanticRevision} evidence={e}/>)}
    </li>)}</ol>
@@ -136,4 +140,53 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
    </div>
   </div>
  </Drawer>;
+}
+
+function RestructureEditor({current,onCancel,onComplete}:{current:MemoryEntry;onCancel:()=>void;onComplete:()=>Promise<void>}){
+ const {confirm,confirmation}=useConfirmDialog();
+ const [mode,setMode]=useState<'merge'|'split'>('merge'),[otherIds,setOtherIds]=useState(''),[reason,setReason]=useState('');
+ const [outputs,setOutputs]=useState<RestructureInput['outputs']>([{type:current.type,title:current.title,content:current.content}]);
+ const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>(null);
+ const [pending,setPending]=useState<RestructureInput|null>(null);
+ const setKind=(m:'merge'|'split')=>{setMode(m);setOutputs(m==='merge'?[{type:current.type,title:current.title,content:current.content}]:[{type:current.type,title:current.title+' · 1',content:current.content},{type:current.type,title:current.title+' · 2',content:''}]);setPending(null);};
+ const change=(i:number,patch:Partial<RestructureInput['outputs'][number]>)=>{setOutputs(v=>v.map((o,j)=>j===i?{...o,...patch}:o));setPending(null);};
+ const submit=async()=>{
+  setBusy(true);setError(null);
+  try{
+   let input=pending;
+   if(!input){
+    const ids=mode==='merge'?[...new Set(otherIds.split(/[\s,，、]+/).filter(Boolean))]:[];
+    if(ids.includes(current.id)||ids.length>4||mode==='merge'&&!ids.length)throw new Error('合并需要 1–4 个其他记忆的完整 ID。');
+    const others=await Promise.all(ids.map(id=>memoryEntry(id)));
+    const draft:RestructureInput={requestId:requestId(),mode,originals:[{id:current.id,expectedStateRevision:current.state_revision},...others.map(o=>({id:o.id,expectedStateRevision:o.state_revision}))],outputs,reason,dryRun:true};
+    const preview=await restructureMemory(draft);
+    if(!preview.previewToken)throw new Error('未返回整理预览。');
+    const ok=await confirm({title:mode==='merge'?'确认合并记忆？':'确认拆分记忆？',actionLabel:'执行整理',description:'将归档 '+draft.originals.length+' 条原记忆（正文、时间轴和历史保留），新建 '+outputs.length+' 条未验证记忆，共享 '+preview.sourceReferences+' 条来源并关联 '+(preview.sceneIds?.length??0)+' 个场景。不会删除旧记忆，也不会自动继承权威、有效期或固定召回策略。'});
+    if(!ok)return;
+    input={...draft,dryRun:false,previewToken:preview.previewToken};setPending(input);
+   }
+   const result=await restructureMemory(input);
+   if(!result.created?.length)throw new Error('未收到整理完成回执。');
+   setPending(null);await onComplete();
+  }catch(e){setError(e);}finally{setBusy(false);}
+ };
+ return <div className="memory-edit">
+  {confirmation}
+  <h3>合并 / 拆分记忆</h3>
+  <p className="muted small">原条目将被归档而不是删除，结果为未验证派生条目。合并前请阅读其他条目的正文，明确填写合并结果；原始证据与有效期不会被改写。</p>
+  <Selector label="整理方式" value={mode} onChange={v=>setKind(v as typeof mode)} options={[{value:'merge',label:'合并'},{value:'split',label:'拆分'}]}/>
+  {mode==='merge'&&<TextArea label="其他记忆的完整 ID（每行一个）" value={otherIds} onChange={v=>{setOtherIds(v);setPending(null);}} width="100%"/>}
+  {outputs.map((o,i)=><div className="memory-edit" key={i}>
+   <strong>新记忆 {i+1}</strong>
+   <Selector label="类型" value={o.type} onChange={v=>change(i,{type:v as MemoryType})} options={(Object.keys(TYPE_LABELS) as MemoryType[]).filter(t=>t!=='constraint').map(t=>({value:t,label:TYPE_LABELS[t]}))}/>
+   <TextInput label="标题" value={o.title} onChange={v=>change(i,{title:v})} width="100%"/>
+   <TextArea label="正文" value={o.content} onChange={v=>change(i,{content:v})} width="100%"/>
+   {mode==='split'&&outputs.length>2&&<Button label="移除该结果" size="sm" isDisabled={busy} onClick={()=>{setOutputs(v=>v.filter((_,j)=>j!==i));setPending(null);}}/>}
+  </div>)}
+  {mode==='split'&&outputs.length<5&&<Button label="增加拆分条目" size="sm" isDisabled={busy} onClick={()=>{setOutputs(v=>[...v,{type:current.type,title:'',content:''}]);setPending(null);}}/>}
+  <TextInput label="整理原因" value={reason} onChange={v=>{setReason(v);setPending(null);}} width="100%"/>
+  {error!==null&&<ErrorText error={error}/>}
+  {pending&&<p className="muted small">尚未确认执行结果。重新提交将使用同一请求 ID；若预览已过期，请修改参数重新预览。</p>}
+  <div className="memory-actions"><Button label={pending?'重试同一请求':'预览并整理'} variant="primary" size="sm" isDisabled={busy||!reason.trim()||outputs.some(o=>!o.title.trim()||!o.content.trim())||mode==='merge'&&!otherIds.trim()} onClick={()=>void submit()}/><Button label="取消" size="sm" isDisabled={busy} onClick={onCancel}/></div>
+ </div>;
 }
