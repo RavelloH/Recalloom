@@ -377,10 +377,10 @@ function sceneStatements(env:Env,a:MemoryAccess,session:string,plan:ScenePlan,su
   if('entry' in ref)return ref.entry;
   const at=survivors.get(ref.op);return at===undefined||at<0?undefined:items[at]?.id;
  };
- let last:string|undefined;
+ const touched=new Set<string>(plan.creates.map(c=>ids.get(c.name.toLowerCase())!));
  for(const x of plan.attach){
   const entries=x.memories.map(entryOf).filter((e):e is string=>Boolean(e));
-  if(entries.length){out.push(attachMembers(env,S,sceneId(x.scene),entries,ts));last=sceneId(x.scene);}
+  if(entries.length){out.push(attachMembers(env,S,sceneId(x.scene),entries,ts));touched.add(sceneId(x.scene));}
  }
  for(const c of plan.checkpoints){
   const id=sceneId(c.scene),constraints=c.constraintRefs.map(entryOf).filter((e):e is string=>Boolean(e));
@@ -389,10 +389,11 @@ function sceneStatements(env:Env,a:MemoryAccess,session:string,plan:ScenePlan,su
    ...(c.approval!==undefined?{approval:c.approval?mapItem(c.approval):null}:{}),...(c.verified?{verified:c.verified.map(mapItem)}:{}),
    ...(c.next?{next:c.next.map(mapItem)}:{}),constraintRefs:constraints,sourceIds:real(c.sourceIds)},ts));
   if(constraints.length)out.push(attachMembers(env,S,id,constraints,ts));
-  last=id;
+  touched.add(id);
  }
  for(const id of new Set([...existingIds,...plan.attach.map(x=>sceneId(x.scene)),...plan.checkpoints.map(x=>sceneId(x.scene))]))out.push(q(env,'UPDATE memory_scenes SET state_revision=state_revision+1,updated_at=? WHERE scope_id=? AND id=?',ts,S,id));
- // The session remembers the scene it last worked on; it never assigns new memories by itself.
- if(last)out.push(q(env,'UPDATE memory_sessions SET current_scene_id=? WHERE scope_id=? AND id=?',last,S,session));
+ // A single explicitly handled scene can become the session target (including
+ // a newly created empty scene). Multiple targets are ambiguous, not last-wins.
+ if(touched.size)out.push(q(env,'UPDATE memory_sessions SET current_scene_id=? WHERE scope_id=? AND id=?',touched.size===1?[...touched][0]:null,S,session));
  return out;
 }

@@ -102,3 +102,41 @@ test('scenes survive backup and restore; forgetting a scene removes its checkpoi
  assert.equal(f.count('memory_entries'),1,'member memories are kept');
  f.sql.close();target.sql.close();
 });
+
+test('Curator rejects credential-like scene/checkpoint proposals and does not clear previous next steps',async()=>{
+ const f=memoryFixture();seq=0;
+ try{
+  const first=await batch(f,'guarded',[msg('user','新项目：Quartz。下一步检查查询计划。')]);
+  await commitCandidates(f.env,f.owner,{candidateSetId:first.candidateSetId!,reply:reply({scenes:[{scene:'new',name:'Quartz',kind:'persistent',sourceIds:['m1']}],checkpoints:[{scene:'new:Quartz',next:[{text:'检查查询计划',by:'user',sourceIds:['m1']}]}]})});
+  const original=(await listScenes(f.env,f.owner,{})).items[0]!;
+  const second=await batch(f,'guarded',[msg('user','Quartz 的第一轮检查已经完成。')]);
+  const fake='token: synthetic-placeholder-only';
+  await commitCandidates(f.env,f.owner,{candidateSetId:second.candidateSetId!,reply:reply({scenes:[{scene:'new',name:fake,sourceIds:['m1']},{scene:'new:'+'x'.repeat(121),sourceIds:['m1']}],checkpoints:[{scene:'s1',approval:{text:fake,sourceIds:['m1']},verified:[{text:fake,sourceIds:['m1']},{text:'第一轮检查完成',sourceIds:['m1']}],next:[{text:fake,sourceIds:['m1'],by:'user'},{text:'未知来源的下一步',sourceIds:['missing'],by:'user'}]}]})});
+  const after=await readScene(f.env,f.owner,original.id);
+  assert.equal((await listScenes(f.env,f.owner,{})).items.length,1);
+  assert.equal(after.checkpoint?.approval,null);
+  assert.deepEqual(after.checkpoint?.verified.map(v=>v.text),['第一轮检查完成']);
+  assert.deepEqual(after.checkpoint?.next.map(v=>v.text),['检查查询计划']);
+  const snapshot=await exportMemorySnapshot(f.env,f.owner);
+  assert.ok(!JSON.stringify(snapshot).includes(fake),'rejected proposal must not persist');
+  const third=await batch(f,'guarded',[msg('user','Quartz 的结果记录已经完成。')]);
+  await commitCandidates(f.env,f.owner,{candidateSetId:third.candidateSetId!,reply:reply({checkpoints:[{scene:'s1',next:[]}]})});
+  assert.deepEqual((await readScene(f.env,f.owner,original.id)).checkpoint?.next.map(v=>v.text),['检查查询计划']);
+ }finally{f.sql.close();}
+});
+test('empty project scene supports continuation; multi-scene batch clears ambiguous session target',async()=>{
+ const f=memoryFixture();seq=0;
+ try{
+  const first=await batch(f,'multi',[msg('user','Quartz 是我长期维护的项目，今天先读代码。')]);
+  await commitCandidates(f.env,f.owner,{candidateSetId:first.candidateSetId!,reply:reply({scenes:[{scene:'new',name:'Quartz',kind:'persistent',sourceIds:['m1']}]})});
+  const q=(await listScenes(f.env,f.owner,{})).items[0]!;
+  assert.equal(q.memories,0);assert.equal(q.checkpoint,null);
+  assert.equal(f.sql.prepare('SELECT current_scene_id FROM memory_sessions').get()?.current_scene_id,q.id);
+  assert.equal((await contextSearch(f.env,f.owner,{query:'继续',sessionId:'multi'},{knowledge:false})).scenes[0]?.id,q.id);
+  const second=await batch(f,'multi',[msg('user','Quartz 的检查完成；同时开启长期项目 Lumen，后续做索引研究。')]);
+  await commitCandidates(f.env,f.owner,{candidateSetId:second.candidateSetId!,reply:reply({scenes:[{scene:'new',name:'Lumen',kind:'persistent',sourceIds:['m1']}],checkpoints:[{scene:'s1',verified:[{text:'Quartz 的检查完成',sourceIds:['m1']}]}]})});
+  assert.equal((await listScenes(f.env,f.owner,{})).items.length,2);
+  assert.equal(f.sql.prepare('SELECT current_scene_id FROM memory_sessions').get()?.current_scene_id,null);
+  assert.equal((await contextSearch(f.env,f.owner,{query:'继续',sessionId:'multi'},{knowledge:false})).scenes.length,0);
+ }finally{f.sql.close();}
+});
