@@ -3,7 +3,7 @@ import {z} from 'zod';
 import type {Env} from '../types.js';
 import type {WebSession} from '../web-auth.js';
 import {ownerWebAccess} from './auth.js';
-import {commitMemoryMutation,readMemoryEntry,registerMemorySource,changeMemoryTrust} from './store.js';
+import {editMemoryEntry,memoryEditInput,commitMemoryMutation,readMemoryEntry,registerMemorySource,changeMemoryTrust} from './store.js';
 import {listMemoryEntries,memoryEntryHistory,memoryEntryEvidence,withdrawMemoryEntry,restoreMemoryEntry,forgetMemoryEntry,registerKeyAlias} from './manage.js';
 import {memoryTypes,normativeForces,memoryKeySchema,memoryIdSchema} from './model.js';
 import {intervalSchema} from './time.js';
@@ -62,6 +62,7 @@ const changeInput=z.object({
  expectedStateRevision:z.number().int().min(1),content:memoryContent,title:z.string().trim().min(1).max(200).optional(),
  reason:z.string().trim().min(1).max(500),normativeForce:z.enum(normativeForces).optional(),time:intervalSchema.optional()
 }).strict().refine(x=>x.kind!=='refine'||!x.time,'refine cannot change validity');
+memoryWebApi.post('/entries/:id/edit',async c=>json(await editMemoryEntry(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,memoryEditInput))));
 memoryWebApi.post('/entries/:id/change',async c=>{
  const id=entryId(c.req.param('id')),input=await body(c.req.raw,changeInput),a=await access(c),sourceId='web:'+input.requestId;
  await registerMemorySource(c.env,a,{id:sourceId,sourceKind:'manual',basis:input.kind==='correct'?'user-corrected':'user-stated',content:input.content});
@@ -73,7 +74,7 @@ memoryWebApi.post('/entries/:id/archive',async c=>json(await withdrawMemoryEntry
 memoryWebApi.post('/entries/:id/withdraw',async c=>json(await withdrawMemoryEntry(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,stateInput))));
 memoryWebApi.post('/entries/:id/restore',async c=>json(await restoreMemoryEntry(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,stateInput))));
 memoryWebApi.post('/entries/:id/forget',async c=>json(await forgetMemoryEntry(c.env,await access(c),entryId(c.req.param('id')),
- await body(c.req.raw,z.object({expectedStateRevision:z.number().int().min(1),confirm:z.string(),dryRun:z.boolean().optional()}).strict()))));
+ await body(c.req.raw,z.object({expectedStateRevision:z.number().int().min(1),confirm:z.string(),dryRun:z.boolean().optional(),previewToken:z.string().optional()}).strict()))));
 /** Owner confirms an entry as written, or flags it for review. Never reachable from agents. */
 memoryWebApi.post('/entries/:id/trust',async c=>json(await changeMemoryTrust(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,z.unknown()))));
 memoryWebApi.post('/aliases',async c=>json(await registerKeyAlias(c.env,await access(c),await body(c.req.raw,z.unknown()))));
@@ -85,7 +86,7 @@ export function memoryErrorStatus(code:string):400|401|403|404|409|413|422{
  if(code==='OWNER_REQUIRED'||code==='INSUFFICIENT_SCOPE'||code==='MEMORY_RECONSENT_REQUIRED')return 403;
  if(code==='PAYLOAD_TOO_LARGE')return 413;
  if(['STALE_REVISION','IDEMPOTENCY_CONFLICT','IDENTITY_CONFLICT','HISTORY_CONFLICT','SOURCE_ID_CONFLICT','SOURCE_FORGOTTEN',
-  'ARCHIVE_STATUS_UNKNOWN','MEMORY_ALREADY_WITHDRAWN','MEMORY_NOT_WITHDRAWN','MEMORY_NOT_ACTIVE','MEMORY_TRUST_UNCHANGED','ALIAS_CYCLE','SNAPSHOT_CONFLICT','SNAPSHOT_CHANGED','STALE_CANDIDATES'].includes(code))return 409;
+  'PREVIEW_CHANGED','ARCHIVE_REQUIRED','PREVIEW_REQUIRED','ARCHIVE_STATUS_UNKNOWN','MEMORY_ALREADY_WITHDRAWN','MEMORY_NOT_WITHDRAWN','MEMORY_NOT_ACTIVE','MEMORY_TRUST_UNCHANGED','ALIAS_CYCLE','SNAPSHOT_CONFLICT','SNAPSHOT_CHANGED','STALE_CANDIDATES'].includes(code))return 409;
  if(code==='CANDIDATES_NOT_FOUND'||code==='MUTATION_NOT_FOUND'||code==='SCENE_NOT_FOUND')return 404;
  if(code==='CURATOR_OUTPUT_INVALID')return 422;
  if(code==='SNAPSHOT_TOO_LARGE')return 413;

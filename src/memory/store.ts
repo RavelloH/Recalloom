@@ -1,14 +1,15 @@
 import {z} from 'zod';
 import type {Env} from '../types.js';
 import {sha256} from '../version.js';
-import {memoryIdSchema,memoryPlanSchema,effectiveNormativeForce,type MemoryOperation,type MemoryPlan,type NormativeForce} from './model.js';
+import {memoryIdSchema,memoryPlanSchema,memoryTypes,normativeForces,effectiveNormativeForce,type MemoryOperation,type MemoryPlan,type NormativeForce} from './model.js';
 import {instantSchema,intervalSchema,unknownInterval,type Interval} from './time.js';
-import {MemoryError,now,q,guard,requireScope,scopeGuard,requireMemoryManagement,canManageMemory,type MemoryAccess} from './access.js';
+import {MemoryError,now,q,guard,requireScope,scopeGuard,batchOrExplain,requireMemoryManagement,canManageMemory,type MemoryAccess} from './access.js';
 import {enqueueMemoryIndex} from './indexing.js';
 import {attributedReport,evaluateOperation,containsCredential,type PolicyTarget} from './evidence-policy.js';
 export {MemoryError,type MemoryAccess} from './access.js';
 
 type Row={
+ disposition:string;
  id:string;type:string;title:string;subject_id:string|null;attribute_key:string|null;qualifier_key:string|null;
  identity_key:string|null;cardinality:string;status:string;archived_from:string|null;freshness:string;core_policy:string;normative_force:NormativeForce;
  body_revision:number;semantic_revision:number;state_revision:number;
@@ -18,7 +19,7 @@ type SourceRow={id:string;actor_id:string;source_kind:string;basis:string;conten
 export type ReceiptItem={id:string;op:MemoryOperation['op'];stateRevision:number;semanticRevision:number;bodyRevision:number;changed:boolean};
 export type Receipt={mutationId:string;items:ReceiptItem[]};
 // The current body is the body of the current semantic revision.
-const SELECT_ENTRY=`SELECT e.*,r.content,r.content_sha256,a.time_json
+const SELECT_ENTRY=`SELECT e.*,r.content,r.content_sha256,a.time_json,a.disposition
  FROM memory_entries e
  JOIN memory_revisions r ON r.scope_id=e.scope_id AND r.entry_id=e.id AND r.semantic_revision=e.semantic_revision
  JOIN memory_assertions a ON a.scope_id=e.scope_id AND a.entry_id=e.id AND a.semantic_revision=e.semantic_revision`;
@@ -217,7 +218,7 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown,
   }
   const nextHash=contentChanged?await sha256(nextContent):row.content_sha256;
   const snapshot={type:row.type,title:nextTitle,subjectId:row.subject_id,attributeKey:row.attribute_key,
-   qualifierKey:row.qualifier_key,cardinality:row.cardinality,normativeForce:nextForce,status,time:nextInterval,freshness:nextFreshness,evidence:decision.route};
+   qualifierKey:row.qualifier_key,cardinality:row.cardinality,normativeForce:nextForce,corePolicy:row.core_policy,status,time:nextInterval,freshness:nextFreshness,evidence:decision.route};
   statements.push(updateAssertion(env,a.scopeId,id,row.semantic_revision,oldDisposition,oldInterval),
    ...(newDisposition==='current'?historyGuard(env,a.scopeId,row.identity_key,nextInterval):[]),
    q(env,`UPDATE memory_entries SET title=?,status=?,normative_force=?,body_revision=?,semantic_revision=?,state_revision=?,freshness=?,
@@ -319,7 +320,7 @@ export async function changeMemoryTrust(env:Env,a:MemoryAccess,id:string,raw:unk
   `Owner confirmed this memory as written:\n${row.title}\n\n${row.content}${input.note?'\n\n'+input.note:''}`:`Owner flagged this memory for review: ${input.note}`});
  const ts=now(),sem=row.semantic_revision+1,state=row.state_revision+1,time=intervalSchema.parse(JSON.parse(row.time_json));
  const snapshot={type:row.type,title:row.title,subjectId:row.subject_id,attributeKey:row.attribute_key,qualifierKey:row.qualifier_key,
-  cardinality:row.cardinality,normativeForce:row.normative_force,status:row.status,time,freshness:next,evidence:'owner',trust:input.action};
+  cardinality:row.cardinality,normativeForce:row.normative_force,corePolicy:row.core_policy,status:row.status,time,freshness:next,evidence:'owner',trust:input.action};
  const result:Receipt={mutationId,items:[{id,op:'refine',stateRevision:state,semanticRevision:sem,bodyRevision:row.body_revision,changed:true}]};
  const reason=input.note??(input.action==='confirm'?'Owner confirmed':'Owner flagged for review');
  try{
@@ -341,5 +342,72 @@ export async function changeMemoryTrust(env:Env,a:MemoryAccess,id:string,raw:unk
   if(/memory_write_conflict|memory_write_guard/i.test(String(error instanceof Error?error.message:error)))throw new MemoryError('STALE_REVISION');
   throw error;
  }
+ return result;
+}
+
+// Deliberate management is separate from the Curator plan protocol.
+export const memoryEditInput=z.object({
+ requestId:z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),expectedStateRevision:z.number().int().positive(),
+ reason:z.string().trim().min(1).max(500),
+ changes:z.object({
+  title:z.string().trim().min(1).max(200).optional(),type:z.enum(memoryTypes).optional(),
+  normativeForce:z.enum(normativeForces).optional(),corePolicy:z.enum(['none','relevant','pinned']).optional(),
+  review:z.literal(true).optional(),
+  content:z.string().trim().min(1).refine(x=>!x.includes('\u0000')&&new TextEncoder().encode(x).length<=16384).optional()
+ }).strict(),
+ kind:z.enum(['correct','supersede','refine']).optional(),time:intervalSchema.optional()
+}).strict();
+const editForceRank:Record<NormativeForce,number>={none:0,prefer:1,should:2,must:3,must_not:3};
+export async function editMemoryEntry(env:Env,a:MemoryAccess,id:string,raw:unknown){
+ requireMemoryManagement(a);
+ const input=memoryEditInput.parse(raw),c=input.changes;
+ if(!Object.keys(c).length||Boolean(c.content)!==Boolean(input.kind)||input.time&&input.kind!=='correct'&&input.kind!=='supersede')throw new MemoryError('INVALID_ARGUMENT','Provide changes; content requires a semantic kind and only correct/supersede accepts time.');
+ await requireScope(env,a);
+ const mutationId='edit:'+await sha256(JSON.stringify([a.grantId??'owner',a.actorId,input.requestId]));
+ const digest=await sha256(JSON.stringify([id,input]));
+ const plan={mutationId,operations:[]} as unknown as MemoryPlan;
+ const saved=await receipt(env,a,plan,digest);if(saved)return saved;
+ const row=await q(env,SELECT_ENTRY+' WHERE e.scope_id=? AND e.id=?',a.scopeId,id).first<Row>();
+ if(!row||row.status==='withdrawn')throw new MemoryError('MEMORY_NOT_FOUND');
+ if(row.state_revision!==input.expectedStateRevision)throw new MemoryError('STALE_REVISION');
+ const title=c.title??row.title,body=c.content??row.content,type=c.type??row.type;
+ const textChanged=body!==row.content||title!==row.title,bodyChanged=body!==row.content;
+ if(containsCredential(input.reason+'\n'+title+'\n'+body))throw new MemoryError('INVALID_AGENT_MEMORY');
+ if(input.kind&&(!bodyChanged||row.status!=='active'))throw new MemoryError('MEMORY_NOT_ACTIVE','A semantic edit requires changed content and an active entry.');
+ if(textChanged&&row.cardinality==='single')throw new MemoryError('EVIDENCE_REQUIRED','Use an evidence-based update for a single-valued identity.');
+ const freshness=textChanged?'unverified':c.review?'needs_review':row.freshness;
+ let force=c.normativeForce??row.normative_force,core=c.corePolicy??row.core_policy;
+ if(a.grantId&&c.normativeForce!==undefined&&(editForceRank[force]>editForceRank[row.normative_force]||editForceRank[force]===3&&force!==row.normative_force))
+  throw new MemoryError('EVIDENCE_REQUIRED','Increasing normative authority requires explicit user evidence.');
+ if(freshness!=='verified'){
+  if(c.normativeForce!==undefined&&force!=='none'||c.corePolicy==='pinned')throw new MemoryError('EVIDENCE_REQUIRED','Only verified statements may be pinned or assigned normative authority.');
+  force='none';if(core==='pinned')core='none';
+ }
+ if(core==='pinned'&&row.status!=='active')throw new MemoryError('MEMORY_NOT_ACTIVE');
+ const changed=textChanged||type!==row.type||force!==row.normative_force||core!==row.core_policy||freshness!==row.freshness;
+ const sem=row.semantic_revision+Number(changed),state=row.state_revision+Number(changed),bodyRev=row.body_revision+Number(bodyChanged);
+ const ts=now(),result:Receipt={mutationId,items:[{id,op:input.kind??'refine',stateRevision:state,semanticRevision:sem,bodyRevision:bodyRev,changed}]};
+ const oldTime=intervalSchema.parse(JSON.parse(row.time_json));
+ let oldInterval=oldTime,nextInterval=oldTime,oldDisposition='refined';
+ if(input.kind==='correct'){oldDisposition='disputed';nextInterval=input.time??oldTime;}
+ if(input.kind==='supersede'){nextInterval=input.time??unknownInterval();oldDisposition='disputed';}
+ // An unverified edit cannot establish that an earlier assertion was false or that its validity ended at a particular time.
+ const statements=[scopeGuard(env,a),guard(env,'EXISTS(SELECT 1 FROM memory_entries WHERE scope_id=? AND id=? AND state_revision=?)',a.scopeId,id,input.expectedStateRevision)];
+ if(changed){
+  const snapshot={type,title,subjectId:row.subject_id,attributeKey:row.attribute_key,qualifierKey:row.qualifier_key,cardinality:row.cardinality,normativeForce:force,corePolicy:core,status:row.status,time:nextInterval,freshness,writeMode:a.grantId?'agent':'owner',management:'edit',...(input.kind?{proposedChange:input.kind}:{}),evidence:textChanged?'agent':'retained'};
+  const hash=bodyChanged?await sha256(body):row.content_sha256;
+  statements.push(updateAssertion(env,a.scopeId,id,row.semantic_revision,oldDisposition,oldInterval),
+   revision(env,a,id,sem,bodyRev,body,hash,input.kind??'refine',snapshot,input.reason,mutationId,ts),
+   assertion(env,a.scopeId,id,sem,row.disposition,nextInterval));
+  if(textChanged){
+   const sourceId=mutationId,sourceHash=await sha256(body);
+   statements.push(guard(env,"NOT EXISTS(SELECT 1 FROM memory_tombstones WHERE scope_id=? AND kind='source' AND id=?)",a.scopeId,sourceId),
+    q(env,"INSERT INTO memory_sources(scope_id,id,actor_id,source_kind,basis,content,content_sha256,recorded_at) VALUES(?,?,?,'interaction','assistant-reported',?,?,?)",a.scopeId,sourceId,a.actorId,body,sourceHash,ts),
+    evidence(env,a,id,sem,[sourceId],ts),enqueueMemoryIndex(env,a.scopeId,id,ts));
+  }else statements.push(q(env,"INSERT INTO memory_evidence(scope_id,entry_id,semantic_revision,source_id,recorded_at) SELECT scope_id,entry_id,?,source_id,recorded_at FROM memory_evidence WHERE scope_id=? AND entry_id=? AND semantic_revision=?",sem,a.scopeId,id,row.semantic_revision));
+  statements.push(q(env,"UPDATE memory_entries SET title=?,type=?,normative_force=?,core_policy=?,freshness=?,body_revision=?,semantic_revision=?,state_revision=?,updated_at=?,last_verified_at=CASE WHEN ? THEN NULL ELSE last_verified_at END WHERE scope_id=? AND id=?",title,type,force,core,freshness,bodyRev,sem,state,ts,Number(textChanged),a.scopeId,id));
+ }
+ statements.push(q(env,'INSERT INTO memory_mutations(scope_id,mutation_id,actor_id,payload_hash,receipt_json,committed_at) VALUES(?,?,?,?,?,?)',a.scopeId,mutationId,a.actorId,digest,JSON.stringify(result),ts));
+ try{await batchOrExplain(env,a,statements);}catch(error){await requireScope(env,a);const replay=await receipt(env,a,plan,digest);if(replay)return replay;throw error;}
  return result;
 }

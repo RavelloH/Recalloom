@@ -6,10 +6,11 @@ import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {TextInput} from '@astryxdesign/core/TextInput';
+import {Selector} from '@astryxdesign/core/Selector';
 import {SegmentedControl,SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {ErrorText,fmt} from '../pages/shared';
 import {useConfirmDialog} from '../confirm-dialog';
-import {memoryEntry,memoryHistory,memoryEvidence,changeMemory,changeTrust,setWithdrawn,forgetMemory,validityText,TYPE_LABELS,FORCE_LABELS,DISPOSITION_LABELS,BASIS_LABELS,FRESHNESS_LABELS,type MemoryRevision} from './data';
+import {memoryEntry,memoryHistory,memoryEvidence,changeMemory,editMemory,changeTrust,setWithdrawn,forgetMemory,validityText,TYPE_LABELS,FORCE_LABELS,DISPOSITION_LABELS,BASIS_LABELS,FRESHNESS_LABELS,CORE_LABELS,type CorePolicy,type MemoryType,type NormativeForce,type MemoryRevision} from './data';
 
 type ChangeKind='correct'|'supersede'|'refine';
 const CHANGE_HELP:Record<ChangeKind,string>={correct:'原内容一直是错的；旧版本保留为审计，不再作为历史事实。',supersede:'现实发生了变化；旧内容保留为曾经有效的历史。',refine:'说法更准确，现实没有变化。'};
@@ -44,6 +45,8 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
  const entry=useQuery({queryKey:['memory-entry',id],queryFn:()=>memoryEntry(id),retry:false});
  const history=useQuery({queryKey:['memory-history',id],queryFn:()=>memoryHistory(id),retry:false});
  const [editing,setEditing]=useState<ChangeKind|null>(null),[content,setContent]=useState(''),[reason,setReason]=useState('');
+ const [properties,setProperties]=useState<{type:MemoryType;normativeForce:NormativeForce;corePolicy:CorePolicy}|null>(null);
+ const [propertyReason,setPropertyReason]=useState('');
  const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>(null),[reviewNote,setReviewNote]=useState<string|null>(null);
  const refresh=async()=>{await Promise.all([client.invalidateQueries({queryKey:['memory-entry',id]}),client.invalidateQueries({queryKey:['memory-history',id]}),
   client.invalidateQueries({queryKey:['memory-list']}),client.invalidateQueries({queryKey:['memory-diagnostics']})]);};
@@ -57,14 +60,22 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
     <h2>{current.title}</h2>
     <div className="memory-badges"><Badge label={TYPE_LABELS[current.type]}/>
      {current.freshness!=='verified'&&<Badge variant={current.freshness==='needs_review'?'error':'info'} label={FRESHNESS_LABELS[current.freshness]??current.freshness}/>}{current.normative_force!=='none'&&<Badge variant="warning" label={FORCE_LABELS[current.normative_force]}/>}
-     {current.subject_id&&<Badge label={current.subject_id+(current.attribute_key?' / '+current.attribute_key:'')}/>}</div>
+     {current.core_policy!=='none'&&<Badge label={CORE_LABELS[current.core_policy]}/>}{current.subject_id&&<Badge label={current.subject_id+(current.attribute_key?' / '+current.attribute_key:'')}/>}</div>
     <p className="memory-content">{current.content}</p>
     <p className="muted small">有效期：{validityText(current.time)} · 可信度：{FRESHNESS_LABELS[current.freshness]??current.freshness} · 最近确认：{current.last_verified_at?fmt(current.last_verified_at):'从未确认'} · 版本 {current.semantic_revision}</p>
     {current.freshness==='unverified'&&<p className="muted small">未经确认：这条记忆可能来自 Agent 的观察、报告、推断或外部资料，召回时会标注为未验证。</p>}
    </>}
    {withdrawn&&<Banner status="info" container="section" title="已归档" description={current?.assertionStatus===null?"旧记录的归档前状态未知，暂不可直接恢复。": "正文和历史保留，不参与自动召回；恢复后保留原事实状态。"}/>}
    {error!==null&&<ErrorText error={error}/>}
-   {current?.status==='active'&&!withdrawn&&!editing&&reviewNote===null&&<div className="memory-actions">
+   {current&&!withdrawn&&!editing&&reviewNote===null&&!properties&&<Button label="编辑属性" size="sm" variant="secondary" isDisabled={busy} onClick={()=>{setProperties({type:current.type,normativeForce:current.normative_force,corePolicy:current.core_policy});setPropertyReason('');}}/>}
+   {properties&&current&&!withdrawn&&<div className="memory-edit">
+    <Selector label="类型" value={properties.type} onChange={v=>setProperties({...properties,type:v as MemoryType})} options={(Object.keys(TYPE_LABELS) as MemoryType[]).map(t=>({value:t,label:TYPE_LABELS[t]}))}/>
+    <Selector label="约束力" value={properties.normativeForce} onChange={v=>setProperties({...properties,normativeForce:v as NormativeForce})} options={(Object.keys(FORCE_LABELS) as NormativeForce[]).filter(f=>current.freshness==='verified'||f==='none').map(f=>({value:f,label:FORCE_LABELS[f]}))}/>
+    <Selector label="召回策略" value={properties.corePolicy} onChange={v=>setProperties({...properties,corePolicy:v as CorePolicy})} options={(Object.keys(CORE_LABELS) as CorePolicy[]).filter(p=>p!=='pinned'||current.freshness==='verified'&&current.status==='active').map(p=>({value:p,label:CORE_LABELS[p]}))}/>
+    <TextInput label="修改原因" value={propertyReason} onChange={setPropertyReason} width="100%"/>
+    <div className="memory-actions"><Button label="保存属性" size="sm" variant="primary" isDisabled={busy||!propertyReason.trim()} onClick={()=>void run(async()=>{await editMemory(id,{expectedStateRevision:current.state_revision,reason:propertyReason,changes:{type:properties.type,...(current.freshness==='verified'?{normativeForce:properties.normativeForce}:{}),corePolicy:properties.corePolicy}});setProperties(null);})}/><Button label="取消" size="sm" isDisabled={busy} onClick={()=>setProperties(null)}/></div>
+   </div>}
+   {current?.status==='active'&&!withdrawn&&!editing&&reviewNote===null&&!properties&&<div className="memory-actions">
     {(['correct','supersede','refine'] as ChangeKind[]).map(kind=><Button key={kind} size="sm" variant="secondary" isDisabled={busy}
      label={{correct:'纠正',supersede:'已变化',refine:'细化'}[kind]} onClick={()=>{setEditing(kind);setContent(current.content);setReason('');}}/>)}
     {current.status==='active'&&current.freshness!=='verified'&&<Button size="sm" variant="secondary" isDisabled={busy} label="确认属实" onClick={()=>void run(async()=>{
@@ -119,8 +130,8 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
     <Button size="sm" variant="destructive" isDisabled={busy} label="永久遗忘" onClick={()=>void run(async()=>{
      const preview=await forgetMemory(id,revision,true);
      const ok=await confirm({title:'永久遗忘这条记忆？',destructive:true,actionLabel:'永久遗忘',
-      description:`正文、全部历史和 ${preview.exclusiveSources} 条仅它使用的证据会被永久删除；${preview.sharedSourcesKept} 条被其他记忆引用的证据保留。已经发送给模型的上下文和外部备份无法撤回。`});
-     if(ok){await forgetMemory(id,revision,false);await client.cancelQueries({queryKey:['memory-evidence',id]});client.removeQueries({queryKey:['memory-evidence',id]});}
+      description:`正文、全部历史和 ${preview.exclusiveSources} 条仅它使用的证据会被永久删除；${preview.sharedSourcesKept} 条被其他记忆引用的证据保留；将清理 ${preview.affectedCheckpoints} 个检查点及 ${preview.sceneMemberships} 个场景关系。已经发送给模型的上下文和外部备份无法撤回。`});
+     if(ok){await forgetMemory(id,revision,false,preview.previewToken);await client.cancelQueries({queryKey:['memory-evidence',id]});client.removeQueries({queryKey:['memory-evidence',id]});}
     },true)}/>
    </div>
   </div>

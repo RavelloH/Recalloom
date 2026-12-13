@@ -250,7 +250,7 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
  // Constraints: hard rules first, then those relevant to this turn, then recency.
  fill([...applicable].sort((x,y)=>(FORCE_ORDER[x.normative_force]!-FORCE_ORDER[y.normative_force]!)||((scores.get(y.id)??0)-(scores.get(x.id)??0))),'constraint',SHARES.constraint);
  fill(core,'core',SHARES.core);
- fill(memoryRows.sort((x,y)=>Number(literalIds.has(y.id))-Number(literalIds.has(x.id))||(scores.get(y.id)??0)-(scores.get(x.id)??0)),'memory',SHARES.memory);
+ fill(memoryRows.sort((x,y)=>Number(literalIds.has(y.id))-Number(literalIds.has(x.id))||Number(y.core_policy==='relevant')-Number(x.core_policy==='relevant')||(scores.get(y.id)??0)-(scores.get(x.id)??0)),'memory',SHARES.memory);
  if(used>budget)degraded.push('required_constraints_over_budget');
  // Display IDs are computed locally: no extra D1 round trip on the recall path.
  const ids=shortIdMap([...items.map(i=>i.id),...knowledgeCandidates.map(k=>k.id)]);

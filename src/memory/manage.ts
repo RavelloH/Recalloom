@@ -3,11 +3,10 @@ import type {Env} from '../types.js';
 import {sha256} from '../version.js';
 import {intervalSchema} from './time.js';
 import {memoryKeySchema,memoryTypes,normativeForces} from './model.js';
-import {MemoryError,now,q,guard,requireScope,scopeGuard,batchOrExplain,canManageMemory,type MemoryAccess} from './access.js';
+import {MemoryError,now,q,guard,requireScope,scopeGuard,batchOrExplain,canManageMemory,requireMemoryManagement,type MemoryAccess} from './access.js';
 import {retireMemoryVectors} from './indexing.js';
 
-/* Owner-facing management. Withdrawal is reversible and keeps content; forgetting is
- * permanent, owner-only, and never reachable from Curator plans or Provider clients. */
+/* Explicit management. Archive is reversible; permanent deletion requires owner or renewed agent authorization and is never a Curator operation. */
 
 const cursorSchema=z.object({u:z.string(),i:z.string()}).strict();
 const encodeCursor=(u:string,i:string)=>btoa(JSON.stringify({u,i}));
@@ -131,25 +130,21 @@ export const withdrawMemoryEntry=(env:Env,a:MemoryAccess,id:string,raw:unknown)=
 export const archiveMemoryEntry=withdrawMemoryEntry;
 export const restoreMemoryEntry=(env:Env,a:MemoryAccess,id:string,raw:unknown)=>setWithdrawn(env,a,id,raw,false);
 
-const forgetInput=z.object({expectedStateRevision:z.number().int().min(1),confirm:z.literal('FORGET'),dryRun:z.boolean().default(true)}).strict();
-/** Permanent forgetting, owner only. Synchronously deletes body, text-version history,
+export const memoryForgetInput=z.object({expectedStateRevision:z.number().int().min(1),confirm:z.literal('FORGET'),dryRun:z.boolean().default(true),previewToken:z.string().regex(/^[0-9a-f]{64}$/).optional()}).strict();
+/** Permanent forgetting, with a bound preview for agents. Synchronously deletes body, text-version history,
  * revisions, assertions and evidence, plus sources no other entry depends on. Shared
  * sources stay because other memories rely on them. Tombstones (IDs only) stop replay
  * and snapshot import from resurrecting the entry or its exclusive sources.
  * Context already injected into a model and external backups cannot be recalled. */
 export async function forgetMemoryEntry(env:Env,a:MemoryAccess,id:string,raw:unknown){
- const input=forgetInput.parse(raw);await requireScope(env,a);
- if(a.grantId)throw new MemoryError('OWNER_REQUIRED');
- const row=await q(env,'SELECT state_revision FROM memory_entries WHERE scope_id=? AND id=?',a.scopeId,id).first<{state_revision:number}>();
+ const input=memoryForgetInput.parse(raw);await requireScope(env,a);
+ if(a.grantId)requireMemoryManagement(a);
+ const row=await q(env,'SELECT state_revision,status FROM memory_entries WHERE scope_id=? AND id=?',a.scopeId,id).first<{state_revision:number;status:string}>();
  if(!row)throw new MemoryError('MEMORY_NOT_FOUND');
  if(row.state_revision!==input.expectedStateRevision)throw new MemoryError('STALE_REVISION');
  const sources=(await q(env,`SELECT v.source_id AS id,EXISTS(SELECT 1 FROM memory_evidence o WHERE o.scope_id=v.scope_id AND o.source_id=v.source_id AND o.entry_id<>v.entry_id) AS shared
   FROM memory_evidence v WHERE v.scope_id=? AND v.entry_id=? GROUP BY v.source_id`,a.scopeId,id).all<{id:string;shared:number}>()).results;
- const exclusive=sources.filter(s=>!s.shared).map(s=>s.id),shared=sources.filter(s=>s.shared).map(s=>s.id);
- const preview={id,exclusiveSources:exclusive.length,sharedSourcesKept:shared.length,irreversible:true,
-  limits:['Content already sent to a model context cannot be withdrawn.','External or earlier backups are not modified.']};
- if(input.dryRun)return {dryRun:true,...preview};
- const ts=now();
+ const exclusive=sources.filter(s=>!s.shared).map(s=>s.id).sort(),shared=sources.filter(s=>s.shared).map(s=>s.id).sort();
  // Checkpoints may quote the forgotten evidence: drop items citing exclusive sources and
  // references to this entry, under CAS on each checkpoint's revision.
  const gone=new Set(exclusive);
@@ -157,6 +152,17 @@ export async function forgetMemoryEntry(env:Env,a:MemoryAccess,id:string,raw:unk
   WHERE c.scope_id=? AND (EXISTS(SELECT 1 FROM json_each(c.source_ids) j WHERE j.value IN (SELECT value FROM json_each(?)))
    OR EXISTS(SELECT 1 FROM json_each(c.constraint_refs) j WHERE j.value=?))`,a.scopeId,JSON.stringify(exclusive),id)
   .all<{scene_id:string;approval_json:string|null;verified_json:string;next_json:string;constraint_refs:string;source_ids:string;state_revision:number}>()).results;
+ const members=(await q(env,'SELECT scene_id FROM memory_scene_members WHERE scope_id=? AND entry_id=? ORDER BY scene_id',a.scopeId,id).all<{scene_id:string}>()).results.map(x=>x.scene_id);
+ const deferred=(await q(env,"SELECT id FROM memory_deferred WHERE scope_id=? AND EXISTS(SELECT 1 FROM json_each(source_ids) j WHERE j.value IN (SELECT value FROM json_each(?))) ORDER BY id",a.scopeId,JSON.stringify(exclusive)).all<{id:string}>()).results.map(x=>x.id);
+ const cpVersions=checkpoints.map(c=>[c.scene_id,c.state_revision]).sort((x,y)=>String(x[0]).localeCompare(String(y[0])));
+ const previewToken=await sha256(JSON.stringify([a.scopeId,a.scopeEpoch,a.grantId??null,a.actorId,id,row.state_revision,row.status,exclusive,shared,members,deferred,cpVersions]));
+ const preview={id,exclusiveSources:exclusive.length,sharedSourcesKept:shared.length,affectedCheckpoints:checkpoints.length,sceneMemberships:members.length,deferredItems:deferred.length,irreversible:true,previewToken,
+  limits:['Content already sent to a model context cannot be withdrawn.','External or earlier backups are not modified.']};
+ if(input.dryRun)return {dryRun:true,...preview};
+ if(a.grantId&&row.status!=='withdrawn')throw new MemoryError('ARCHIVE_REQUIRED','Archive the entry before permanent deletion.');
+ if(a.grantId&&!input.previewToken)throw new MemoryError('PREVIEW_REQUIRED','Obtain a fresh preview and explicit user authorization before executing.');
+ if(input.previewToken&&input.previewToken!==previewToken)throw new MemoryError('PREVIEW_CHANGED','Deletion impact changed; request a new preview.');
+ const ts=now();
  const clean=<T extends {sourceIds?:string[]}>(items:T[])=>items.filter(i=>!(i.sourceIds??[]).some(s=>gone.has(s)));
  const scrub=checkpoints.flatMap(c=>{
   const approval=c.approval_json?JSON.parse(c.approval_json) as {sourceIds?:string[]}:null;
@@ -168,6 +174,11 @@ export async function forgetMemoryEntry(env:Env,a:MemoryAccess,id:string,raw:unk
  });
  await batchOrExplain(env,a,[scopeGuard(env,a),
   guard(env,'EXISTS(SELECT 1 FROM memory_entries WHERE scope_id=? AND id=? AND state_revision=?)',a.scopeId,id,input.expectedStateRevision),
+  guard(env,"(SELECT count(DISTINCT source_id) FROM memory_evidence WHERE scope_id=? AND entry_id=?)=? AND NOT EXISTS(SELECT 1 FROM memory_evidence v WHERE v.scope_id=? AND v.entry_id=? AND v.source_id NOT IN (SELECT value FROM json_each(?)))",a.scopeId,id,exclusive.length+shared.length,a.scopeId,id,JSON.stringify([...exclusive,...shared])),
+  guard(env,"NOT EXISTS(SELECT 1 FROM memory_evidence WHERE scope_id=? AND entry_id<>? AND source_id IN (SELECT value FROM json_each(?))) AND NOT EXISTS(SELECT 1 FROM json_each(?) j WHERE NOT EXISTS(SELECT 1 FROM memory_evidence v WHERE v.scope_id=? AND v.entry_id<>? AND v.source_id=j.value))",a.scopeId,id,JSON.stringify(exclusive),JSON.stringify(shared),a.scopeId,id),
+  guard(env,"(SELECT count(*) FROM memory_scene_members WHERE scope_id=? AND entry_id=?)=? AND NOT EXISTS(SELECT 1 FROM memory_scene_members WHERE scope_id=? AND entry_id=? AND scene_id NOT IN (SELECT value FROM json_each(?)))",a.scopeId,id,members.length,a.scopeId,id,JSON.stringify(members)),
+  guard(env,"NOT EXISTS(SELECT 1 FROM memory_checkpoints c WHERE c.scope_id=? AND (EXISTS(SELECT 1 FROM json_each(c.source_ids) j WHERE j.value IN (SELECT value FROM json_each(?))) OR EXISTS(SELECT 1 FROM json_each(c.constraint_refs) j WHERE j.value=?)) AND c.scene_id NOT IN (SELECT value FROM json_each(?)))",a.scopeId,JSON.stringify(exclusive),id,JSON.stringify(checkpoints.map(c=>c.scene_id))),
+  guard(env,"(SELECT count(*) FROM memory_deferred WHERE scope_id=? AND EXISTS(SELECT 1 FROM json_each(source_ids) j WHERE j.value IN (SELECT value FROM json_each(?))))=? AND NOT EXISTS(SELECT 1 FROM memory_deferred WHERE scope_id=? AND EXISTS(SELECT 1 FROM json_each(source_ids) j WHERE j.value IN (SELECT value FROM json_each(?))) AND id NOT IN (SELECT value FROM json_each(?)))",a.scopeId,JSON.stringify(exclusive),deferred.length,a.scopeId,JSON.stringify(exclusive),JSON.stringify(deferred)),
   ...scrub,
   // Earlier withdraw/restore reasons are free text; deferred items quote the evidence.
   q(env,'DELETE FROM memory_events WHERE scope_id=? AND entry_id=?',a.scopeId,id),
