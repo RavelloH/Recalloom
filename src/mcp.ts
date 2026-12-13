@@ -102,6 +102,8 @@ function mappedEdit(input:z.infer<typeof editSchema>, original:string):EditInput
 // Schemas are immutable and shared. Auth, actors and handlers remain request-scoped.
 const toolSchemas={
   get_help:z.object({
+    tool:z.string().min(1).max(64).optional().describe('Tool or operation group; lists its available operations.'),
+    operation:z.string().min(1).max(64).optional().describe('Operation within the selected group; returns its exact argument schema.'),
     topic:z.enum(HELP_TOPICS as [HelpTopic,...HelpTopic[]]).optional()
       .describe('Help topic; omit for topic index.'),
     component:z.enum(RMD_COMPONENT_NAMES as [string,...string[]]).optional()
@@ -111,6 +113,8 @@ const toolSchemas={
     node:z.enum(RMD_NODE_NAMES as [string,...string[]]).optional()
       .describe('Markdown node for @ attrs: heading, paragraph, image, math, table, code.')
   }).strict().superRefine((input,ctx)=>{
+    if(input.operation&&!input.tool)ctx.addIssue({code:'custom',message:'operation requires tool',path:['operation']});
+    if(input.tool&&(input.topic||input.component||input.node||input.kind))ctx.addIssue({code:'custom',message:'Choose tool/operation or a help topic',path:['tool']});
     if((input.component||input.node)&&input.topic&&input.topic!=='markdown')
       ctx.addIssue({code:'custom',message:'component/node requires topic markdown',path:['topic']});
     if(input.component&&input.node)
@@ -214,7 +218,8 @@ const toolSchemas={
 // Schemas with UUID fields advertise a widened pattern that also admits short ID prefixes
 // and skip SDK-side validation; the handler expands prefixes and then applies the strict
 // schema itself, so validation is never weakened.
-const strictJson=new Map<z.ZodTypeAny,Record<string,any>>([...Object.values(toolSchemas),editSchema].map(schema=>
+const compactSchema=z.object({operation:z.string().min(1).max(64).describe('Operation name; call get_help with this tool name to discover operations.'),args:z.record(z.string(),z.unknown()).default({}).describe('Arguments for the selected operation; get_help provides its exact schema.')}).strict();
+const strictJson=new Map<z.ZodTypeAny,Record<string,any>>([...Object.values(toolSchemas),editSchema,compactSchema].map(schema=>
   [schema,z.toJSONSchema(schema,{io:'input',target:'draft-2020-12'}) as Record<string,any>]));
 const advertisedJson=new Map<z.ZodTypeAny,Record<string,any>>([...strictJson].map(([schema,json])=>[schema,schemaHasIds(json)?widenIdSchema(json):json]));
 const inputSchemas=new Map<z.ZodTypeAny,unknown>([...strictJson.keys()].map(schema=>{
@@ -332,6 +337,53 @@ export function toolInfo(name:RecalloomToolName){
 }
 export const TOOL_NAMES=Object.keys(toolDefinitions) as RecalloomToolName[];
 
+// Public discovery is deliberately independent of the complete operation registry.
+const HIGH_FREQUENCY=['get_help','search','browse','read_record','edit_record','memory_search','memory_read'] as const satisfies readonly RecalloomToolName[];
+const maintenanceOperations=['index_diagnostics','index_pending','export_snapshot','import_snapshot'] as const satisfies readonly RecalloomToolName[];
+const highFrequency=new Set<string>(HIGH_FREQUENCY),maintenanceSet=new Set<string>(maintenanceOperations);
+const remaining=TOOL_NAMES.filter(n=>!highFrequency.has(n)&&!maintenanceSet.has(n));
+const groups={
+ knowledge_query:remaining.filter(n=>toolArea(n)==='notes'&&!toolDefinitions[n].write),
+ knowledge_manage:remaining.filter(n=>toolArea(n)==='notes'&&toolDefinitions[n].write),
+ memory_query:remaining.filter(n=>toolArea(n)==='memory'&&!toolDefinitions[n].write),
+ memory_manage:remaining.filter(n=>toolArea(n)==='memory'&&toolDefinitions[n].write),
+ maintenance:[...maintenanceOperations]
+} as const;
+type GroupName=keyof typeof groups;
+const groupGuidance:Record<GroupName,{title:string;description:string;readOnly:boolean;destructive:boolean}>={
+ knowledge_query:{title:'Query knowledge',description:'Query paths, versions, tasks, tags, links, feeds, collections and archives. Use get_help({tool:"knowledge_query"}) for operations.',readOnly:true,destructive:false},
+ knowledge_manage:{title:'Manage knowledge',description:'Create, organize and manage records, folders, tasks, tags, links, feeds and collections. Use get_help({tool:"knowledge_manage",operation:"create_record"}) for arguments.',readOnly:false,destructive:true},
+ memory_query:{title:'Query Memory',description:'List memories, inspect history, and read scenes. Use get_help({tool:"memory_query"}) for operations.',readOnly:true,destructive:false},
+ memory_manage:{title:'Manage Memory',description:'Create, update, reinforce and invalidate memories. Use get_help({tool:"memory_manage"}) for operations and exact arguments.',readOnly:false,destructive:true},
+ maintenance:{title:'Maintenance',description:'Index diagnostics and maintenance, knowledge snapshot export/import. Use get_help({tool:"maintenance"}) for operations.',readOnly:false,destructive:true}
+};
+const isGroup=(name:string):name is GroupName=>Object.hasOwn(groups,name);
+export const isMcpTool=(name:string):boolean=>Object.hasOwn(toolDefinitions,name)||isGroup(name);
+const allowedOperation=(scopes:readonly string[],name:RecalloomToolName)=>canUse(scopes,toolArea(name),toolDefinitions[name].write);
+export function publicToolNames(scopes:readonly string[]):string[]{
+ return [...HIGH_FREQUENCY.filter(n=>allowedOperation(scopes,n)),...Object.keys(groups).filter(n=>groups[n as GroupName].some(op=>allowedOperation(scopes,op)))];
+}
+function operationHelp(scopes:readonly string[],tool:string,operation?:string){
+ const available=isGroup(tool)?groups[tool].filter(n=>allowedOperation(scopes,n)):Object.hasOwn(toolDefinitions,tool)&&allowedOperation(scopes,tool as RecalloomToolName)?[tool as RecalloomToolName]:[];
+ if(!available.length)throw new StorageError('UNKNOWN_OPERATION','Unknown or unauthorized tool; call get_help for help.');
+ const selected=operation??(!isGroup(tool)?tool:undefined);
+ if(selected){
+  const name=available.find(n=>n===selected);
+  if(!name)throw new StorageError('UNKNOWN_OPERATION','Unknown or unauthorized operation; call get_help with the tool name.');
+  return {tool,operation:name,...toolInfo(name)};
+ }
+ return {tool,operations:available.map(n=>{const info=toolInfo(n);return {name:n,title:info.title,write:info.write,destructive:info.destructive};}),
+  note:'Call get_help with tool and operation for the exact argument schema.'};
+}
+export async function runGroupedOperation(env:Env,scopes:readonly string[],actor:string,group:GroupName,raw:unknown,ctx:ToolContext&{onWrite?:()=>void}):Promise<ToolOutcome>{
+ const parsed=compactSchema.safeParse(raw);
+ if(!parsed.success)return {ok:false,error:{code:'INVALID_ARGUMENT',message:'Expected operation and args',retryable:false,details:parsed.error.issues.map(i=>({path:i.path.join('.'),message:i.message}))}};
+ const name=groups[group].find(n=>n===parsed.data.operation);
+ if(!name)return {ok:false,error:{code:'UNKNOWN_OPERATION',message:'Unknown operation for '+group+'; call get_help with this tool name.',retryable:false}};
+ return runTool(env,scopes,actor,name,parsed.data.args,ctx);
+}
+
+
 /** One authorized tool call: scope check, short-ID expansion, strict validation, action and
  * error mapping. Used by every MCP tool and by the Provider knowledge proxy. */
 export async function runTool(env:Env,scopes:readonly string[],actor:string,name:RecalloomToolName,raw:unknown,ctx:ToolContext&{onWrite?:()=>void}):Promise<ToolOutcome>{
@@ -348,7 +400,8 @@ export async function runTool(env:Env,scopes:readonly string[],actor:string,name
     const memory=async(w:boolean)=>access??=await ctx.memory(w);
     const expanded=schemaHasIds(strict)?await expandShortIds(env,area==='memory'?'memory':'knowledge',strict,raw,()=>memory(write)):raw;
     const data=definition.schema.parse(expanded);
-    const value=await definition.action(env,actor,data,{...ctx,memory});
+    const helpInput=name==='get_help'?data as z.infer<typeof toolSchemas.get_help>:undefined;
+    const value=helpInput?.tool?operationHelp(scopes,helpInput.tool,helpInput.operation):await definition.action(env,actor,data,{...ctx,memory});
     if(write)ctx.onWrite?.();
     return {ok:true,value};
   }catch(error) {
@@ -363,7 +416,7 @@ export async function runTool(env:Env,scopes:readonly string[],actor:string,name
 /** `memory` builds a trusted MemoryAccess from the verified OAuth token; it is absent
  * for callers that cannot hold Memory scopes. Tools outside the caller's read scopes are
  * neither listed nor callable. */
-export function createRecalloomServer(env:Env,scopes:string[],actor='oauth-client',onWrite?:()=>void,requestedTool?:RecalloomToolName,memory:ToolContext['memory']=noMemory) {
+export function createRecalloomServer(env:Env,scopes:string[],actor='oauth-client',onWrite?:()=>void,requestedTool?:string,memory:ToolContext['memory']=noMemory,compact=false) {
   const mcp=new McpServer({name:'recalloom',version:'0.1.0'}, {instructions:SERVER_INSTRUCTIONS,capabilities:{tools:{},resources:{}}});
   // Same canonical Markdown as get_help: MCP clients may discover/read these
   // static resources without accessing D1, Vectorize, or user records.
@@ -376,10 +429,25 @@ export function createRecalloomServer(env:Env,scopes:string[],actor='oauth-clien
       return {contents:[{uri:uri.href,mimeType:'text/markdown',text:doc.content}]};
     });
   }
-  for(const name of requestedTool?[requestedTool]:TOOL_NAMES){
-    const definition=toolDefinitions[name],area=toolArea(name),write=definition.write;
+  const result=(outcome:ToolOutcome)=>{
+    if(outcome.ok)return {content:[{type:'text' as const,text:JSON.stringify(outcome.value)}],structuredContent:{result:outcome.value} as any};
+    return {content:[{type:'text' as const,text:JSON.stringify(outcome.error)}],structuredContent:outcome.error as any,isError:true};
+  };
+  const names=requestedTool?[requestedTool]:compact?publicToolNames(scopes):TOOL_NAMES;
+  for(const name of names){
+    if(isGroup(name)){
+      if(!groups[name].some(op=>canRead(scopes,toolArea(op))))continue;
+      const guidance=groupGuidance[name];
+      mcp.registerTool(name,{title:guidance.title,description:guidance.description,inputSchema:inputSchemas.get(compactSchema) as any,
+        annotations:{readOnlyHint:guidance.readOnly,destructiveHint:guidance.destructive,idempotentHint:guidance.readOnly}},async(raw:any)=>
+        result(await runGroupedOperation(env,scopes,actor,name,raw,{memory,onWrite})));
+      continue;
+    }
+    if(!Object.hasOwn(toolDefinitions,name))continue;
+    const operation=name as RecalloomToolName;
+    const definition=toolDefinitions[operation],area=toolArea(operation),write=definition.write;
     if(!canRead(scopes,area))continue;
-    const guidance=TOOL_GUIDANCE[name];
+    const guidance=TOOL_GUIDANCE[operation];
     mcp.registerTool(name,{
       title:guidance.title,
       description:guidance.description,
@@ -387,9 +455,7 @@ export function createRecalloomServer(env:Env,scopes:string[],actor='oauth-clien
       // Tool annotations are advisory. Auth scope checks and revision controls remain authoritative.
       annotations:{readOnlyHint:!write,destructiveHint:write&&guidance.destructive,idempotentHint:!write||name==='mutate_tasks'}
     },async (raw:any)=>{
-      const outcome=await runTool(env,scopes,actor,name,raw,{memory,onWrite});
-      if(outcome.ok)return {content:[{type:'text' as const,text:JSON.stringify(outcome.value)}],structuredContent:{result:outcome.value} as any};
-      return {content:[{type:'text' as const,text:JSON.stringify(outcome.error)}],structuredContent:outcome.error as any,isError:true};
+      return result(await runTool(env,scopes,actor,operation,raw,{memory,onWrite}));
     });
   }
   return mcp;

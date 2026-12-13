@@ -3,13 +3,13 @@ export const SERVER_INSTRUCTIONS=[
  'Write only within user intent. Read the latest version before writing: expectedRevision for content, expectedMetadataRevision for metadata. Reread and reconcile conflicts. Preview irreversible operations and obtain explicit authorization before permanent deletion.',
  'Formal Memory is separate from Markdown records. Use memory_search/read/history before editing; cite actual user statements, never invent quotes. Read current stateRevision before updates. Preserve original source language. freshness unverified means an agent reported it and nobody confirmed it; needs_review means disputed. Never present either as confirmed fact.',
  'IDs accept a full UUID or a unique prefix of 8+ hex characters; write full UUIDs in durable document references.',
- 'Call get_help() for concise guides. Look up unfamiliar syntax with get_help({topic:"markdown"}). For a new or unorganized library, see get_help({topic:"organization"}).'
+ 'Compact tool groups accept operation and args. Call get_help({tool:"knowledge_manage"}) for operations or add operation for the exact schema. Call get_help() for concise guides. Look up unfamiliar syntax with get_help({topic:"markdown"}). For a new or unorganized library, see get_help({topic:"organization"}).'
 ].join('\n');
 
 export const TOOL_GUIDANCE={
  get_help:{
   title:'Read Recalloom help and Markdown syntax',
-  description:'Read concise English help. Omit topic for the index. Use topic=markdown with component and optional kind, or node for @ attrs. Use rmd_reference only for the full syntax reference.',
+  description:'Read concise English help. Use tool and optional operation for on-demand operation schemas; omit topic for the index. Use topic=markdown with component and optional kind, or node for @ attrs. Use rmd_reference only for the full syntax reference.',
   destructive:false
  },
  browse:{

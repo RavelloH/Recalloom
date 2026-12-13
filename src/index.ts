@@ -1,7 +1,7 @@
 import {mainSecret,hasMainSecret} from './auth-secret.js';
 import OAuthProvider, { AuthorizationError, CimdFetchError } from '@cloudflare/workers-oauth-provider';
 import { createMcpHandler } from '@modelcontextprotocol/server';
-import { createRecalloomServer } from './mcp.js';
+import { createRecalloomServer,isMcpTool } from './mcp.js';
 import {handleMcpRequest,MCP_MAX_REQUEST_BODY_SIZE} from './mcp-http.js';
 import { processIndexJobs } from './search.js';
 import {cleanupIndexVectors} from './indexing.js';
@@ -11,7 +11,6 @@ import {processVectorDeleteJobs} from './lifecycle.js';
 import { webApi } from './web-api.js';
 import { cleanupWebAuth,checkOrigin,oauthProofContext,consumeCapProof,allowOAuthApproval } from './web-auth.js';
 import { rememberOAuthActor } from './web-activity.js';
-import {TOOL_GUIDANCE,type RecalloomToolName} from './mcp-guidance.js';
 import type { Env } from './types.js';
 import {webHmacHex} from './web-keys.js';
 import { page, escapeHtml, consentPage, consentRedirect } from './auth-page.js';
@@ -148,14 +147,9 @@ function provider(env:Env,request:Request){
         if(!scopes.includes('notes:read')&&!scopes.includes('memory:read'))return Response.json({error:'insufficient_scope'},{status:403});
         const props=ctx.props&&typeof ctx.props==='object'?ctx.props as {actorId?:string;clientName?:string}:{};
         if(props.actorId)ctx.waitUntil(rememberOAuthActor(requestEnv,props.actorId,ctx.auth?.clientId,props.clientName).catch(e=>console.error('Agent name sync failed',e)));
-        // The modern SDK validates Mcp-Method/Mcp-Name against the body before
-        // invoking this factory. Discovery and legacy clients keep the full catalog.
-        const name=mcpRequest.headers.get('Mcp-Name');
-        const requestedTool=mcpRequest.headers.get('MCP-Protocol-Version')==='2026-07-28'&&mcpRequest.headers.get('Mcp-Method')==='tools/call'&&name&&Object.hasOwn(TOOL_GUIDANCE,name)?name as RecalloomToolName:undefined;
         const actor='grant:'+String(props.actorId??'unknown');
         const memory=(write:boolean)=>oauthMemoryAccess(requestEnv,ctx.auth??{},actor,write);
-        const handler=createMcpHandler(()=>createRecalloomServer(requestEnv,scopes,actor,()=>ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('MCP indexing failed',e))),requestedTool,memory),{legacy:'stateless',maxRequestBodySize:MCP_MAX_REQUEST_BODY_SIZE});
-        return handleMcpRequest(handler,mcpRequest);
+        return handleMcpRequest(name=>createMcpHandler(()=>createRecalloomServer(requestEnv,scopes,actor,()=>ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('MCP indexing failed',e))),name&&isMcpTool(name)?name:undefined,memory,true),{legacy:'stateless',maxRequestBodySize:MCP_MAX_REQUEST_BODY_SIZE}),mcpRequest);
       }
     },
     defaultHandler:{
