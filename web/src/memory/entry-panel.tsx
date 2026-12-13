@@ -10,7 +10,7 @@ import {Selector} from '@astryxdesign/core/Selector';
 import {SegmentedControl,SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {ErrorText,fmt} from '../pages/shared';
 import {useConfirmDialog} from '../confirm-dialog';
-import {memoryEntry,memoryHistory,memoryEvidence,changeMemory,editMemory,changeTrust,setWithdrawn,forgetMemory,validityText,TYPE_LABELS,FORCE_LABELS,DISPOSITION_LABELS,BASIS_LABELS,FRESHNESS_LABELS,CORE_LABELS,restructureMemory,requestId,type RestructureInput,type MemoryEntry,type CorePolicy,type MemoryType,type NormativeForce,type MemoryRevision} from './data';
+import {memoryEntry,memoryHistory,memoryEvidence,changeMemory,editMemory,changeTrust,setWithdrawn,forgetMemory,validityText,TYPE_LABELS,FORCE_LABELS,DISPOSITION_LABELS,BASIS_LABELS,FRESHNESS_LABELS,CORE_LABELS,restructureMemory,editIdentity,repairArchive,requestId,type IdentityInput,type RestructureInput,type MemoryEntry,type CorePolicy,type MemoryType,type NormativeForce,type MemoryRevision} from './data';
 
 type ChangeKind='correct'|'supersede'|'refine';
 const CHANGE_HELP:Record<ChangeKind,string>={correct:'原内容一直是错的；旧版本保留为审计，不再作为历史事实。',supersede:'现实发生了变化；旧内容保留为曾经有效的历史。',refine:'说法更准确，现实没有变化。'};
@@ -47,7 +47,7 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
  const [editing,setEditing]=useState<ChangeKind|null>(null),[content,setContent]=useState(''),[reason,setReason]=useState('');
  const [properties,setProperties]=useState<{type:MemoryType;normativeForce:NormativeForce;corePolicy:CorePolicy}|null>(null);
  const [propertyReason,setPropertyReason]=useState('');
- const [restructuring,setRestructuring]=useState(false);
+ const [restructuring,setRestructuring]=useState(false),[identityEditing,setIdentityEditing]=useState(false);
  const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>(null),[reviewNote,setReviewNote]=useState<string|null>(null);
  const refresh=async()=>{await Promise.all([client.invalidateQueries({queryKey:['memory-entry',id]}),client.invalidateQueries({queryKey:['memory-history',id]}),
   client.invalidateQueries({queryKey:['memory-list']}),client.invalidateQueries({queryKey:['memory-diagnostics']})]);};
@@ -61,16 +61,18 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
     <h2>{current.title}</h2>
     <div className="memory-badges"><Badge label={TYPE_LABELS[current.type]}/>
      {current.freshness!=='verified'&&<Badge variant={current.freshness==='needs_review'?'error':'info'} label={FRESHNESS_LABELS[current.freshness]??current.freshness}/>}{current.normative_force!=='none'&&<Badge variant="warning" label={FORCE_LABELS[current.normative_force]}/>}
-     {current.origin==='derived'&&<Badge label="派生记忆"/>}{current.core_policy!=='none'&&<Badge label={CORE_LABELS[current.core_policy]}/>}{current.subject_id&&<Badge label={current.subject_id+(current.attribute_key?' / '+current.attribute_key:'')}/>}</div>
+     {current.origin==='derived'&&<Badge label="派生记忆"/>}{current.core_policy!=='none'&&<Badge label={CORE_LABELS[current.core_policy]}/>}{current.subject_id&&<Badge label={current.subject_id+(current.attribute_key?' / '+current.attribute_key:'')+(current.qualifier_key?' / '+current.qualifier_key:'')}/>}</div>
     <p className="memory-content">{current.content}</p>
     <p className="muted small">有效期：{validityText(current.time)} · 可信度：{FRESHNESS_LABELS[current.freshness]??current.freshness} · 最近确认：{current.last_verified_at?fmt(current.last_verified_at):'从未确认'} · 版本 {current.semantic_revision}</p>
     {current.freshness==='unverified'&&<p className="muted small">未经确认：这条记忆可能来自 Agent 的观察、报告、推断或外部资料，召回时会标注为未验证。</p>}
    </>}
    {withdrawn&&<Banner status="info" container="section" title="已归档" description={current?.assertionStatus===null?"旧记录的归档前状态未知，暂不可直接恢复。": "正文和历史保留，不参与自动召回；恢复后保留原事实状态。"}/>}
    {error!==null&&<ErrorText error={error}/>}
-   {current?.status==='active'&&!withdrawn&&!editing&&reviewNote===null&&!properties&&!restructuring&&current.cardinality!=='single'&&current.normative_force==='none'&&current.core_policy!=='pinned'&&current.type!=='constraint'&&<Button label="合并 / 拆分" size="sm" variant="secondary" isDisabled={busy} onClick={()=>setRestructuring(true)}/>}
+   {current?.status==='active'&&!withdrawn&&!editing&&reviewNote===null&&!properties&&!restructuring&&!identityEditing&&!identityEditing&&current.normative_force==='none'&&current.core_policy!=='pinned'&&current.type!=='constraint'&&<Button label="编辑身份键" size="sm" variant="secondary" isDisabled={busy} onClick={()=>setIdentityEditing(true)}/>}
+   {identityEditing&&current&&<IdentityEditor current={current} onCancel={()=>setIdentityEditing(false)} onComplete={async()=>{await refresh();setIdentityEditing(false);}}/>}
+   {current?.status==='active'&&!withdrawn&&!editing&&reviewNote===null&&!properties&&!restructuring&&!identityEditing&&!identityEditing&&current.cardinality!=='single'&&current.normative_force==='none'&&current.core_policy!=='pinned'&&current.type!=='constraint'&&<Button label="合并 / 拆分" size="sm" variant="secondary" isDisabled={busy} onClick={()=>setRestructuring(true)}/>}
    {restructuring&&current&&<RestructureEditor current={current} onCancel={()=>setRestructuring(false)} onComplete={async()=>{await refresh();await client.invalidateQueries({queryKey:['memory-scenes']});onClose();}}/>}
-   {current&&!withdrawn&&!editing&&reviewNote===null&&!properties&&!restructuring&&<Button label="编辑属性" size="sm" variant="secondary" isDisabled={busy} onClick={()=>{setProperties({type:current.type,normativeForce:current.normative_force,corePolicy:current.core_policy});setPropertyReason('');}}/>}
+   {current&&!withdrawn&&!editing&&reviewNote===null&&!properties&&!restructuring&&!identityEditing&&<Button label="编辑属性" size="sm" variant="secondary" isDisabled={busy} onClick={()=>{setProperties({type:current.type,normativeForce:current.normative_force,corePolicy:current.core_policy});setPropertyReason('');}}/>}
    {properties&&current&&!withdrawn&&<div className="memory-edit">
     <Selector label="类型" value={properties.type} onChange={v=>setProperties({...properties,type:v as MemoryType})} options={(Object.keys(TYPE_LABELS) as MemoryType[]).map(t=>({value:t,label:TYPE_LABELS[t]}))}/>
     <Selector label="约束力" value={properties.normativeForce} onChange={v=>setProperties({...properties,normativeForce:v as NormativeForce})} options={(Object.keys(FORCE_LABELS) as NormativeForce[]).filter(f=>current.freshness==='verified'||f==='none').map(f=>({value:f,label:FORCE_LABELS[f]}))}/>
@@ -78,7 +80,7 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
     <TextInput label="修改原因" value={propertyReason} onChange={setPropertyReason} width="100%"/>
     <div className="memory-actions"><Button label="保存属性" size="sm" variant="primary" isDisabled={busy||!propertyReason.trim()} onClick={()=>void run(async()=>{await editMemory(id,{expectedStateRevision:current.state_revision,reason:propertyReason,changes:{type:properties.type,...(current.freshness==='verified'?{normativeForce:properties.normativeForce}:{}),corePolicy:properties.corePolicy}});setProperties(null);})}/><Button label="取消" size="sm" isDisabled={busy} onClick={()=>setProperties(null)}/></div>
    </div>}
-   {current?.status==='active'&&!withdrawn&&!editing&&reviewNote===null&&!properties&&!restructuring&&<div className="memory-actions">
+   {current?.status==='active'&&!withdrawn&&!editing&&reviewNote===null&&!properties&&!restructuring&&!identityEditing&&<div className="memory-actions">
     {(['correct','supersede','refine'] as ChangeKind[]).map(kind=><Button key={kind} size="sm" variant="secondary" isDisabled={busy}
      label={{correct:'纠正',supersede:'已变化',refine:'细化'}[kind]} onClick={()=>{setEditing(kind);setContent(current.content);setReason('');}}/>)}
     {current.status==='active'&&current.freshness!=='verified'&&<Button size="sm" variant="secondary" isDisabled={busy} label="确认属实" onClick={()=>void run(async()=>{
@@ -129,6 +131,7 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
    </li>)}</ol>
    {!!history.data?.events.length&&<p className="muted small">{history.data.events.map(e=>({withdraw:'归档',restore:'恢复',forget:'遗忘'} as Record<string,string>)[e.kind]+' '+fmt(e.recordedAt)).join(' · ')}</p>}
    <div className="memory-actions memory-danger">
+    {withdrawn&&current?.assertionStatus===null&&<Button label="修复并恢复为待复核" size="sm" variant="secondary" isDisabled={busy} onClick={()=>void run(async()=>{if(await confirm({title:'恢复旧归档为有争议状态？',description:'原状态无法可靠确定。保留正文、证据和历史，取消规范力及固定核心，不将其恢复为当前有效事实。',actionLabel:'恢复待复核'}))await repairArchive(id,{requestId:requestId(),expectedStateRevision:current.state_revision,reason:'旧归档原状态不明，恢复待复核'});},true)}/>}
     <Button size="sm" variant="secondary" isDisabled={busy||withdrawn&&current?.assertionStatus===null} label={withdrawn?'恢复':'归档'}
      onClick={()=>void run(()=>setWithdrawn(id,!withdrawn,revision,withdrawn?'所有者恢复':'所有者归档'),true)}/>
     <Button size="sm" variant="destructive" isDisabled={busy} label="永久遗忘" onClick={()=>void run(async()=>{
@@ -188,5 +191,46 @@ function RestructureEditor({current,onCancel,onComplete}:{current:MemoryEntry;on
   {error!==null&&<ErrorText error={error}/>}
   {pending&&<p className="muted small">尚未确认执行结果。重新提交将使用同一请求 ID；若预览已过期，请修改参数重新预览。</p>}
   <div className="memory-actions"><Button label={pending?'重试同一请求':'预览并整理'} variant="primary" size="sm" isDisabled={busy||!reason.trim()||outputs.some(o=>!o.title.trim()||!o.content.trim())||mode==='merge'&&!otherIds.trim()} onClick={()=>void submit()}/><Button label="取消" size="sm" isDisabled={busy} onClick={onCancel}/></div>
+ </div>;
+}
+
+function IdentityEditor({current,onCancel,onComplete}:{current:MemoryEntry;onCancel:()=>void;onComplete:()=>Promise<void>}){
+ const {confirm,confirmation}=useConfirmDialog();
+ const [subject,setSubject]=useState(current.subject_id??''),[attribute,setAttribute]=useState(current.attribute_key??''),[qualifier,setQualifier]=useState(current.qualifier_key??'');
+ const [cardinality,setCardinality]=useState<IdentityInput['cardinality']>(current.cardinality as IdentityInput['cardinality']),[reason,setReason]=useState('');
+ const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>(null),[pending,setPending]=useState<IdentityInput|null>(null);
+ const [conflicts,setConflicts]=useState<string[]>([]);
+ const reset=()=>{setPending(null);setConflicts([]);};
+ const submit=async()=>{
+  setBusy(true);setError(null);setConflicts([]);
+  try{
+   let input=pending;
+   if(!input){
+    const draft:IdentityInput={requestId:requestId(),expectedStateRevision:current.state_revision,subjectId:subject.trim()||null,attributeKey:attribute.trim()||null,qualifierKey:qualifier.trim()||null,cardinality,reason,dryRun:true};
+    const p=await editIdentity(current.id,draft);
+    const clashes=[...(p.conflicts??[]).map(c=>c.title+' ('+c.id+')'),...(p.historicalConflicts??[]).map(c=>'历史有效期冲突：'+c.id)];
+    if(clashes.length){setConflicts(clashes);return;}
+    if(!p.previewToken)throw new Error('未返回身份预览');
+    const label=[p.subjectId,p.attributeKey,p.qualifierKey].filter(Boolean).join(' / ')||'无身份键';
+    if(!await confirm({title:'确认身份重分类？',description:'规范化后：'+label+'，'+cardinality+'。保留正文、证据、时间和可信度，不会覆盖其他身份值。',actionLabel:'保存身份'}))return;
+    input={...draft,dryRun:false,previewToken:p.previewToken};setPending(input);
+   }
+   const result=await editIdentity(current.id,input);
+   if(!result.items?.length)throw new Error('未收到身份修改回执');
+   setPending(null);await onComplete();
+  }catch(e){setError(e);}finally{setBusy(false);}
+ };
+ return <div className="memory-edit">
+  {confirmation}
+  <h3>身份键</h3>
+  <p className="muted small">主体、属性、限定词会进行规范化及别名解析；清空字段使用空值。具有既往有效时间轴的记忆暂不支持原地重分类。</p>
+  <TextInput label="主体" value={subject} onChange={v=>{setSubject(v);reset();}} width="100%"/>
+  <TextInput label="属性" value={attribute} onChange={v=>{setAttribute(v);reset();}} width="100%"/>
+  <TextInput label="限定词" value={qualifier} onChange={v=>{setQualifier(v);reset();}} width="100%"/>
+  <Selector label="基数" value={cardinality} onChange={v=>{setCardinality(v as typeof cardinality);reset();}} options={[{value:'none',label:'不限制身份'},{value:'multi',label:'多值'},...(current.freshness==='verified'?[{value:'single',label:'单值'}]:[])]}/>
+  <TextInput label="修改原因" value={reason} onChange={v=>{setReason(v);reset();}} width="100%"/>
+  {conflicts.length>0&&<div><strong>存在身份或历史冲突，未修改任何记忆</strong>{conflicts.map((c,i)=><p className="small" key={i}>{c}</p>)}</div>}
+  {error!==null&&<ErrorText error={error}/>}
+  <div className="memory-actions"><Button label={pending?'重试同一请求':'预览并保存'} size="sm" variant="primary" isDisabled={busy||!reason.trim()||cardinality==='single'&&(!subject.trim()||!attribute.trim())} onClick={()=>void submit()}/><Button label="取消" size="sm" isDisabled={busy} onClick={onCancel}/></div>
  </div>;
 }

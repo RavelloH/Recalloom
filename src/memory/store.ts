@@ -1,7 +1,7 @@
 import {z} from 'zod';
 import type {Env} from '../types.js';
 import {sha256} from '../version.js';
-import {memoryIdSchema,memoryPlanSchema,memoryTypes,normativeForces,effectiveNormativeForce,type MemoryOperation,type MemoryPlan,type NormativeForce} from './model.js';
+import {memoryIdSchema,memoryKeySchema,memoryPlanSchema,memoryTypes,normativeForces,effectiveNormativeForce,type MemoryOperation,type MemoryPlan,type NormativeForce} from './model.js';
 import {instantSchema,intervalSchema,unknownInterval,type Interval} from './time.js';
 import {MemoryError,now,q,guard,requireScope,scopeGuard,batchOrExplain,requireMemoryManagement,canManageMemory,type MemoryAccess} from './access.js';
 import {enqueueMemoryIndex} from './indexing.js';
@@ -409,5 +409,126 @@ export async function editMemoryEntry(env:Env,a:MemoryAccess,id:string,raw:unkno
  }
  statements.push(q(env,'INSERT INTO memory_mutations(scope_id,mutation_id,actor_id,payload_hash,receipt_json,committed_at) VALUES(?,?,?,?,?,?)',a.scopeId,mutationId,a.actorId,digest,JSON.stringify(result),ts));
  try{await batchOrExplain(env,a,statements);}catch(error){await requireScope(env,a);const replay=await receipt(env,a,plan,digest);if(replay)return replay;throw error;}
+ return result;
+}
+
+const identityKey=z.union([memoryKeySchema,z.null()]);
+export const memoryIdentityInput=z.object({
+ requestId:z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),expectedStateRevision:z.number().int().positive(),
+ subjectId:identityKey,attributeKey:identityKey,qualifierKey:identityKey,cardinality:z.enum(['none','multi','single']),
+ reason:z.string().trim().min(1).max(500),dryRun:z.boolean().default(true),previewToken:z.string().regex(/^[0-9a-f]{64}$/).optional()
+}).strict();
+export async function reclassifyMemoryIdentity(env:Env,a:MemoryAccess,id:string,raw:unknown){
+ requireMemoryManagement(a);await requireScope(env,a);
+ const x=memoryIdentityInput.parse(raw),S=a.scopeId;
+ if(containsCredential(x.reason+'\n'+[x.subjectId,x.attributeKey,x.qualifierKey].join('\n')))throw new MemoryError('INVALID_AGENT_MEMORY');
+ if(x.cardinality==='single'&&(!x.subjectId||!x.attributeKey))throw new MemoryError('INVALID_ARGUMENT','Single identity requires subject and attribute keys.');
+ const mutationId='identity:'+await sha256(JSON.stringify([a.grantId??'owner',a.actorId,x.requestId]));
+ const {dryRun,previewToken,...payload}=x,digest=await sha256(JSON.stringify([id,payload]));
+ const plan={mutationId,operations:[]} as unknown as MemoryPlan;
+ const saved=await receipt(env,a,plan,digest);if(saved)return saved;
+ const row=await q(env,SELECT_ENTRY+' WHERE e.scope_id=? AND e.id=?',S,id).first<Row>();
+ if(!row||row.status==='withdrawn')throw new MemoryError('MEMORY_NOT_FOUND');
+ if(row.state_revision!==x.expectedStateRevision)throw new MemoryError('STALE_REVISION');
+ if(row.status!=='active'||row.normative_force!=='none'||row.core_policy==='pinned'||row.type==='constraint')throw new MemoryError('IDENTITY_REQUIRES_REVIEW','Only active non-normative non-pinned entries can be reclassified.');
+ if(x.cardinality==='single'&&row.freshness!=='verified')throw new MemoryError('EVIDENCE_REQUIRED','Confirm the statement before assigning a single-valued identity.');
+ // findMemoryAt addresses history by the entry's current keys. Never silently move
+ // a previously valid historical assertion onto a different identity.
+ const hasHistory=await q(env,"SELECT 1 FROM memory_assertions WHERE scope_id=? AND entry_id=? AND disposition='valid_history' LIMIT 1",S,id).first();
+ if(hasHistory)throw new MemoryError('IDENTITY_HISTORY_REQUIRES_REVIEW','This entry has a historical timeline; do not reclassify it in place.');
+ const keys=[['subject',x.subjectId],['attribute',x.attributeKey],['qualifier',x.qualifierKey]] as const;
+ const aliases=(await q(env,"SELECT kind,alias,canonical FROM memory_key_aliases WHERE scope_id=? AND kind||char(0)||alias IN (SELECT value FROM json_each(?)) ORDER BY kind,alias",S,JSON.stringify(keys.filter(k=>k[1]!==null).map(k=>k[0]+'\u0000'+k[1]))).all<{kind:string;alias:string;canonical:string}>()).results;
+ const canonical=(kind:string,key:string|null)=>key===null?null:aliases.find(v=>v.kind===kind&&v.alias===key)?.canonical??key;
+ const subjectId=canonical('subject',x.subjectId),attributeKey=canonical('attribute',x.attributeKey),qualifierKey=canonical('qualifier',x.qualifierKey);
+ const identity=x.cardinality==='single'?await sha256(JSON.stringify([subjectId,attributeKey,qualifierKey])):null;
+ const time=intervalSchema.parse(JSON.parse(row.time_json));
+ const conflicts=identity?(await q(env,"SELECT id,state_revision,title FROM memory_entries WHERE scope_id=? AND identity_key=? AND status='active' AND id<>? LIMIT 2",S,identity,id).all<{id:string;state_revision:number;title:string}>()).results:[];
+ const historical=identity&&time.start.kind!=='unknown'&&time.end.kind!=='unknown'?(await q(env,`SELECT DISTINCT e.id FROM memory_entries e JOIN memory_assertions h ON h.scope_id=e.scope_id AND h.entry_id=e.id
+  WHERE e.scope_id=? AND e.identity_key=? AND e.id<>? AND e.status IN ('active','retired') AND h.disposition IN ('current','valid_history') AND h.start_kind<>'unknown' AND h.end_kind<>'unknown'
+  AND (h.end_kind='unbounded' OR ? IS NULL OR h.valid_until>?) AND (h.start_kind='unbounded' OR ? IS NULL OR h.valid_from<?) ORDER BY e.id LIMIT 20`,S,identity,id,time.start.kind==='known'?time.start.at:null,time.start.kind==='known'?time.start.at:null,time.end.kind==='known'?time.end.at:null,time.end.kind==='known'?time.end.at:null).all<{id:string}>()).results:[];
+ const token=await sha256(JSON.stringify([S,a.scopeEpoch,a.grantId??null,a.actorId,digest,aliases,conflicts,historical]));
+ if(dryRun)return {dryRun:true,id,subjectId,attributeKey,qualifierKey,cardinality:x.cardinality,identityKey:identity,conflicts,historicalConflicts:historical,previewToken:token};
+ if(!previewToken)throw new MemoryError('PREVIEW_REQUIRED');
+ if(previewToken!==token)throw new MemoryError('PREVIEW_CHANGED');
+ if(conflicts.length)throw new MemoryError('IDENTITY_CONFLICT','Resolve the other active value explicitly; no entry was changed.');
+ if(historical.length)throw new MemoryError('HISTORY_CONFLICT');
+ const changed=subjectId!==row.subject_id||attributeKey!==row.attribute_key||qualifierKey!==row.qualifier_key||identity!==row.identity_key||x.cardinality!==row.cardinality;
+ const sem=row.semantic_revision+Number(changed),state=row.state_revision+Number(changed),ts=now();
+ const result:Receipt={mutationId,items:[{id,op:'refine',stateRevision:state,semanticRevision:sem,bodyRevision:row.body_revision,changed}]};
+ const statements=[scopeGuard(env,a),guard(env,"EXISTS(SELECT 1 FROM memory_entries WHERE scope_id=? AND id=? AND state_revision=? AND status='active')",S,id,x.expectedStateRevision)];
+ for(const [kind,key] of keys)if(key!==null)statements.push(guard(env,"COALESCE((SELECT canonical FROM memory_key_aliases WHERE scope_id=? AND kind=? AND alias=?),?)=?",S,kind,key,key,canonical(kind,key)));
+ if(changed){
+  const snapshot={type:row.type,title:row.title,subjectId,attributeKey,qualifierKey,cardinality:x.cardinality,normativeForce:row.normative_force,corePolicy:row.core_policy,status:row.status,time,freshness:row.freshness,management:'identity',previousIdentity:{subjectId:row.subject_id,attributeKey:row.attribute_key,qualifierKey:row.qualifier_key,cardinality:row.cardinality},evidence:'retained'};
+  statements.push(updateAssertion(env,S,id,row.semantic_revision,'refined',time),...historyGuard(env,S,identity,time),
+   revision(env,a,id,sem,row.body_revision,row.content,row.content_sha256,'refine',snapshot,x.reason,mutationId,ts),assertion(env,S,id,sem,row.disposition,time),
+   q(env,"INSERT INTO memory_evidence(scope_id,entry_id,semantic_revision,source_id,recorded_at) SELECT scope_id,entry_id,?,source_id,recorded_at FROM memory_evidence WHERE scope_id=? AND entry_id=? AND semantic_revision=?",sem,S,id,row.semantic_revision),
+   q(env,"UPDATE memory_entries SET subject_id=?,attribute_key=?,qualifier_key=?,identity_key=?,cardinality=?,semantic_revision=?,state_revision=?,updated_at=? WHERE scope_id=? AND id=?",subjectId,attributeKey,qualifierKey,identity,x.cardinality,sem,state,ts,S,id));
+  if(subjectId!==row.subject_id)statements.push(enqueueMemoryIndex(env,S,id,ts));
+ }
+ statements.push(q(env,'INSERT INTO memory_mutations(scope_id,mutation_id,actor_id,payload_hash,receipt_json,committed_at) VALUES(?,?,?,?,?,?)',S,mutationId,a.actorId,digest,JSON.stringify(result),ts));
+ try{await batchOrExplain(env,a,statements);}catch(error){await requireScope(env,a);const replay=await receipt(env,a,plan,digest);if(replay)return replay;throw error;}
+ return result;
+}
+
+// An ambiguous legacy archive can be recovered for review, never asserted as true.
+export const memoryRepairArchiveInput=z.object({requestId:z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),expectedStateRevision:z.number().int().positive(),reason:z.string().trim().min(1).max(500)}).strict();
+export async function repairLegacyArchive(env:Env,a:MemoryAccess,id:string,raw:unknown){
+ requireMemoryManagement(a);await requireScope(env,a);
+ const x=memoryRepairArchiveInput.parse(raw),S=a.scopeId;
+ if(containsCredential(x.reason))throw new MemoryError('INVALID_AGENT_MEMORY');
+ const mutationId='archive-repair:'+await sha256(JSON.stringify([a.grantId??'owner',a.actorId,x.requestId])),digest=await sha256(JSON.stringify([id,x]));
+ const plan={mutationId,operations:[]} as unknown as MemoryPlan;
+ const saved=await receipt(env,a,plan,digest);if(saved)return saved;
+ const row=await q(env,SELECT_ENTRY+' WHERE e.scope_id=? AND e.id=?',S,id).first<Row>();
+ if(!row)throw new MemoryError('MEMORY_NOT_FOUND');
+ if(row.state_revision!==x.expectedStateRevision)throw new MemoryError('STALE_REVISION');
+ if(row.status!=='withdrawn'||row.archived_from!==null)throw new MemoryError('INVALID_ARGUMENT','Only an archive with unknown original status can use this repair.');
+ const sem=row.semantic_revision+1,state=row.state_revision+1,ts=now(),time=intervalSchema.parse(JSON.parse(row.time_json));
+ const snapshot={type:row.type,title:row.title,subjectId:row.subject_id,attributeKey:row.attribute_key,qualifierKey:row.qualifier_key,cardinality:row.cardinality,status:'disputed',freshness:'needs_review',normativeForce:'none',corePolicy:'none',time,management:'legacy_archive_repair',evidence:'retained'};
+ const result:Receipt={mutationId,items:[{id,op:'refine',stateRevision:state,semanticRevision:sem,bodyRevision:row.body_revision,changed:true}]};
+ try{await batchOrExplain(env,a,[scopeGuard(env,a),guard(env,"EXISTS(SELECT 1 FROM memory_entries WHERE scope_id=? AND id=? AND state_revision=? AND status='withdrawn' AND archived_from IS NULL)",S,id,x.expectedStateRevision),
+  revision(env,a,id,sem,row.body_revision,row.content,row.content_sha256,'refine',snapshot,x.reason,mutationId,ts),assertion(env,S,id,sem,'disputed',time),
+  q(env,"INSERT INTO memory_evidence(scope_id,entry_id,semantic_revision,source_id,recorded_at) SELECT scope_id,entry_id,?,source_id,recorded_at FROM memory_evidence WHERE scope_id=? AND entry_id=? AND semantic_revision=?",sem,S,id,row.semantic_revision),
+  q(env,"UPDATE memory_entries SET status='disputed',archived_from=NULL,freshness='needs_review',normative_force='none',core_policy='none',semantic_revision=?,state_revision=?,updated_at=? WHERE scope_id=? AND id=?",sem,state,ts,S,id),
+  q(env,"INSERT INTO memory_events(scope_id,entry_id,kind,actor_id,reason,recorded_at) VALUES(?,?,'restore',?,?,?)",S,id,a.actorId,x.reason,ts),
+  q(env,'INSERT INTO memory_mutations(scope_id,mutation_id,actor_id,payload_hash,receipt_json,committed_at) VALUES(?,?,?,?,?,?)',S,mutationId,a.actorId,digest,JSON.stringify(result),ts)]);
+ }catch(error){await requireScope(env,a);const replay=await receipt(env,a,plan,digest);if(replay)return replay;throw error;}
+ return result;
+}
+
+// Explicit trust upgrade from an already admitted user source, not arbitrary agent text.
+export const memoryConfirmEvidenceInput=z.object({
+ requestId:z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),expectedStateRevision:z.number().int().positive(),
+ sourceId:memoryIdSchema,reason:z.string().trim().min(1).max(500)
+}).strict();
+export async function confirmMemoryEvidence(env:Env,a:MemoryAccess,id:string,raw:unknown){
+ requireMemoryManagement(a);await requireScope(env,a);
+ const x=memoryConfirmEvidenceInput.parse(raw),S=a.scopeId;
+ if(containsCredential(x.reason))throw new MemoryError('INVALID_AGENT_MEMORY');
+ const mutationId='confirm-evidence:'+await sha256(JSON.stringify([a.grantId??'owner',a.actorId,x.requestId])),digest=await sha256(JSON.stringify([id,x]));
+ const plan={mutationId,operations:[]} as unknown as MemoryPlan;
+ const saved=await receipt(env,a,plan,digest);if(saved)return saved;
+ const row=await q(env,SELECT_ENTRY+' WHERE e.scope_id=? AND e.id=?',S,id).first<Row>();
+ if(!row||row.status==='withdrawn')throw new MemoryError('MEMORY_NOT_FOUND');
+ if(row.state_revision!==x.expectedStateRevision)throw new MemoryError('STALE_REVISION');
+ if(row.status!=='active')throw new MemoryError('MEMORY_NOT_ACTIVE');
+ if(row.freshness==='verified')throw new MemoryError('MEMORY_TRUST_UNCHANGED');
+ if(row.normative_force!=='none'||row.core_policy==='pinned')throw new MemoryError('EVIDENCE_REQUIRED','Use the owner review path for protected rules and pinned memories.');
+ const source=await q(env,"SELECT id,actor_id,basis,content,content_sha256,recorded_at,observed_at FROM memory_sources WHERE scope_id=? AND id=? AND basis IN ('user-stated','user-corrected')",S,x.sourceId).first<SourceRow&{content:string}>();
+ // Only an actual admitted statement by the same client, verbatim as written.
+ // The host's role attestation is not independent proof of human identity.
+ if(!source||a.grantId&&source.actor_id!==a.actorId||await sha256(source.content)!==source.content_sha256||![row.content.trim(),(row.title+'\n\n'+row.content).trim()].includes(source.content.trim()))throw new MemoryError('EVIDENCE_REQUIRED','Use a stored user statement matching the memory exactly. Weak, unrelated or another client’s sources cannot confirm it.');
+ if(await q(env,'SELECT 1 FROM memory_evidence WHERE scope_id=? AND entry_id=? AND source_id=? LIMIT 1',S,id,x.sourceId).first())throw new MemoryError('NO_NEW_EVIDENCE');
+ const sem=row.semantic_revision+1,state=row.state_revision+1,ts=now(),time=intervalSchema.parse(JSON.parse(row.time_json));
+ const snapshot={type:row.type,title:row.title,subjectId:row.subject_id,attributeKey:row.attribute_key,qualifierKey:row.qualifier_key,cardinality:row.cardinality,status:row.status,freshness:'verified',normativeForce:row.normative_force,corePolicy:row.core_policy,time,management:'confirm_evidence',evidence:a.grantId?'client-attested-user-source':'stored-user-source'};
+ const result:Receipt={mutationId,items:[{id,op:'refine',stateRevision:state,semanticRevision:sem,bodyRevision:row.body_revision,changed:true}]};
+ try{await batchOrExplain(env,a,[scopeGuard(env,a),guard(env,"EXISTS(SELECT 1 FROM memory_entries WHERE scope_id=? AND id=? AND state_revision=? AND status='active')",S,id,x.expectedStateRevision),
+  guard(env,'EXISTS(SELECT 1 FROM memory_sources WHERE scope_id=? AND id=? AND actor_id=? AND basis=? AND content_sha256=?) AND NOT EXISTS(SELECT 1 FROM memory_evidence WHERE scope_id=? AND entry_id=? AND source_id=?)',S,source.id,source.actor_id,source.basis,source.content_sha256,S,id,source.id),
+  updateAssertion(env,S,id,row.semantic_revision,'refined',time),revision(env,a,id,sem,row.body_revision,row.content,row.content_sha256,'refine',snapshot,x.reason,mutationId,ts),assertion(env,S,id,sem,row.disposition,time),
+  q(env,'INSERT INTO memory_evidence(scope_id,entry_id,semantic_revision,source_id,recorded_at) SELECT scope_id,entry_id,?,source_id,recorded_at FROM memory_evidence WHERE scope_id=? AND entry_id=? AND semantic_revision=?',sem,S,id,row.semantic_revision),
+  evidence(env,a,id,sem,[source.id],ts),
+  q(env,"UPDATE memory_entries SET freshness='verified',semantic_revision=?,state_revision=?,updated_at=?,last_verified_at=MAX(COALESCE(last_verified_at,''),?) WHERE scope_id=? AND id=?",sem,state,ts,source.observed_at??source.recorded_at,S,id),
+  q(env,'INSERT INTO memory_mutations(scope_id,mutation_id,actor_id,payload_hash,receipt_json,committed_at) VALUES(?,?,?,?,?,?)',S,mutationId,a.actorId,digest,JSON.stringify(result),ts)]);
+ }catch(error){await requireScope(env,a);const replay=await receipt(env,a,plan,digest);if(replay)return replay;throw error;}
  return result;
 }
