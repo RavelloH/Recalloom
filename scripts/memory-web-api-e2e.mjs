@@ -66,7 +66,7 @@ async function main(){
  assert.deepEqual(trustHistory.data.revisions.slice(0,2).map(r=>[r.snapshot.freshness,r.snapshot.trust,r.content]),[['verified','confirm','Atlas has 16GB RAM'],['needs_review','review','Atlas has 16GB RAM']]);
 
  const backup=await api('/api/memory/snapshot');expect(backup,200,'export');
- assert.equal(backup.data.format,'recalloom-memory-snapshot-v1');assert.equal(backup.data.data.entries.length,2,'export reads all tables in one D1 batch');
+ assert.equal(backup.data.format,'recalloom-memory-snapshot-v3');assert.equal(backup.data.data.entries.length,2,'export reads all tables in one D1 batch');
  const forgetPreview=await api('/api/memory/entries/'+pref.data.items[0].id+'/forget',{method:'POST',body:{expectedStateRevision:1,confirm:'FORGET'}});
  expect(forgetPreview,200,'forget preview');assert.equal(forgetPreview.data.dryRun,true);
  expect(await api('/api/memory/entries/'+pref.data.items[0].id+'/forget',{method:'POST',body:{expectedStateRevision:1,confirm:'FORGET',dryRun:false}}),200,'forget');

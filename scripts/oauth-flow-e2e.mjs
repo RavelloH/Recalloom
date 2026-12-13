@@ -198,7 +198,9 @@ async function main(){
     body:JSON.stringify({jsonrpc:'2.0',id,method,params})});
   status(await memoryMcp(10,'initialize',{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'memory-e2e',version:'1.0'}}),200,'Memory-only MCP initializes');
   const memoryTools=await memoryMcp(11,'tools/list',{});status(memoryTools,200,'Memory-only tools/list');
-  assert.match(memoryTools.body,/"memory_list"/);assert.doesNotMatch(memoryTools.body,/"browse"|"create_folder"/,'knowledge tools hidden without notes:read');
+  assert.match(memoryTools.body,/"memory_query"/);assert.doesNotMatch(memoryTools.body,/"memory_list"|"memory_manage"|"browse"|"create_folder"/,'knowledge tools hidden without notes:read');
+  const grouped=await memoryMcp(120,'tools/call',{name:'memory_query',arguments:{operation:'memory_list',args:{}}});status(grouped,200,'grouped list call');assert.match(grouped.body,/\\"items\\":\[/);assert.doesNotMatch(grouped.body,/"isError":true/);
+  const help=await memoryMcp(121,'tools/call',{name:'get_help',arguments:{tool:'memory_query',operation:'memory_list'}});status(help,200,'hidden operation schema');assert.match(help.body,/inputSchema/);
   const memoryList=await memoryMcp(12,'tools/call',{name:'memory_list',arguments:{}});status(memoryList,200,'memory_list call');
   assert.match(memoryList.body,/\\"items\\":\[/,'Memory list works through the real OAuth grant');
   assert.doesNotMatch(memoryList.body,/"isError":true/,'Memory list is not an error');

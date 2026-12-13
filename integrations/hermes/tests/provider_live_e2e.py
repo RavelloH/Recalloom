@@ -53,6 +53,7 @@ def main():
         assert 'notes:write' in json.loads(token_file.read_text(encoding='utf8')).get('scope', ''), 'granted scope persisted'
         knowledge_flow(home)
         experience_flow(home)
+        management_flow(home)
     print('PASS Hermes provider live E2E: local outbox, upload, server-built prompt, commit, recall, in-context dedupe, '
           'compression reset, search tool, token persistence, knowledge proxy (scope prompt, short IDs, create/read/edit, '
           'conflict, search, help), agent-reported experience (unverified label, laundering deferred)')
@@ -129,6 +130,34 @@ def knowledge_flow(home: str) -> None:
     missing = tool('recalloom_knowledge', operation='read_record', args={'id': '0000ffff'})
     assert missing['error']['code'] == 'ID_NOT_FOUND', missing
     provider.shutdown()
+
+
+
+def management_flow(home: str) -> None:
+    provider = RecalloomMemoryProvider(llm=scripted_model, autostart=False)
+    provider.initialize('management-session', hermes_home=home, platform='cli', agent_context='primary')
+    def call(operation, **args):
+        return json.loads(provider.handle_tool_call('recalloom_memory', {'operation': operation, 'args': args}))
+    assert 'recalloom_memory' in {t['name'] for t in provider.get_tool_schemas()}
+    ops = {o['name'] for o in call('help')['operations']}
+    assert {'memory_record', 'memory_archive', 'memory_restore', 'memory_scene_create'} <= ops, ops
+    marker = uuid.uuid4().hex[:12]
+    created = call('memory_record', requestId='record-'+marker, type='experience', title='Live agent record '+marker,
+                   content='Synthetic agent observation '+marker, reason='Provider management integration')['result']['items'][0]
+    eid = created['id']
+    assert call('memory_read', id=eid[:8])['result']['freshness'] == 'unverified'
+    call_result = call('memory_archive', id=eid[:8], expectedStateRevision=created['stateRevision'], reason='Test archive')
+    assert 'result' in call_result, call_result
+    archived = call('memory_read', id=eid[:8], includeArchived=True)['result']
+    assert archived['lifecycle'] == 'archived', archived
+    restored = call('memory_restore', id=eid[:8], expectedStateRevision=archived['state_revision'], reason='Test restore')
+    assert 'result' in restored, restored
+    scene = call('memory_scene_create', requestId='scene-'+marker, kind='persistent', name='Live scene '+marker)['result']
+    cp = call('memory_scene_checkpoint', id=scene['id'][:8], expectedStateRevision=scene['stateRevision'],
+              expectedCheckpointRevision=None, reported=[{'text': 'Synthetic report', 'sourceIds': []}])
+    assert cp['result']['checkpoint']['reported'][0]['text'] == 'Synthetic report', cp
+    provider.shutdown()
+    print('PASS live active Memory management: help, record, read, archive, restore, scene and checkpoint')
 
 
 if __name__ == '__main__':

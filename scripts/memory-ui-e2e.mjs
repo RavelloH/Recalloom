@@ -52,10 +52,10 @@ try{
  await drawer.getByText('已结束',{exact:true}).waitFor();
  await page.screenshot({path:out+'/detail.png'});
  // Withdraw, then find and restore it under "已撤回".
- await drawer.getByRole('button',{name:'撤回'}).click();
+ await drawer.getByRole('button',{name:'归档'}).click();
  await drawer.waitFor({state:'detached'});
  assert.equal(await page.getByText('Atlas 内存',{exact:true}).count(),0,'withdrawn memory leaves the current list');
- await page.getByRole('combobox',{name:/^状态/}).click();await page.getByRole('option',{name:'已撤回'}).click();
+ await page.getByRole('combobox',{name:/^状态/}).click();await page.getByRole('option',{name:'已归档'}).click();
  await page.getByText('Atlas 内存',{exact:true}).first().click();
  await page.getByRole('dialog',{name:'记忆详情'}).getByRole('button',{name:'恢复'}).click();
  await page.getByRole('combobox',{name:/^状态/}).click();await page.getByRole('option',{name:'当前有效'}).click();
@@ -86,13 +86,13 @@ try{
   await post('/memory/snapshot/import',{bundle:{format:'recalloom-memory-snapshot-v1',exportedAt:now,scopeId:'ui-e2e',watermark:{entries:1,latestUpdate:now},sha256:sha(JSON.stringify(data)),data},dryRun:false});
   await page.goto(base+'/memory');
   const row=page.locator('.memory-row',{hasText:'Zephyr 迁移'});
-  await row.getByText('未验证 · Agent 报告',{exact:true}).waitFor();
+  await row.getByText('未验证',{exact:true}).waitFor();
   await page.screenshot({path:out+'/unverified-list.png'});
   await row.click();
   const drawer=page.getByRole('dialog',{name:'记忆详情'});
-  await drawer.getByText(/^Agent 报告，未经确认：/).waitFor();
+  await drawer.getByText(/^未经确认：/).waitFor();
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true,'no horizontal overflow');
-  await drawer.locator('.memory-history').getByText('未验证 · Agent 报告',{exact:true}).waitFor();
+  await drawer.locator('.memory-history').getByText('未验证',{exact:true}).waitFor();
   await page.waitForTimeout(600);await page.screenshot({path:out+'/unverified.png'});
   await drawer.getByRole('button',{name:'确认属实'}).click();
   const confirmBox=page.getByRole('alertdialog');await confirmBox.waitFor();
@@ -106,7 +106,25 @@ try{
  }
  // Scenes and status views.
  await page.getByRole('radio',{name:'场景与目标'}).click();
- await page.getByText('没有场景').waitFor();
+ await page.getByRole('button',{name:'创建场景'}).click();
+ const create=page.getByRole('dialog',{name:'创建场景'});
+ await create.getByLabel('名称',{exact:true}).fill('UI 验收项目');
+ await create.getByLabel('描述',{exact:true}).fill('隔离环境中的场景管理验收');
+ await create.getByLabel('别名（用顿号或逗号分隔）').fill('UI验收, 浏览器验收');
+ await create.getByRole('button',{name:'创建',exact:true}).click();
+ const scene=page.getByRole('dialog',{name:'场景管理'});
+ await scene.getByLabel('名称',{exact:true}).waitFor();
+ await scene.getByLabel('添加成员（完整记忆 ID）').fill(atlas);
+ await scene.getByRole('button',{name:'添加',exact:true}).click();
+ await scene.getByText(/Atlas 内存/).waitFor();
+ await scene.getByLabel('Agent 报告的进展（未验证，每行一项）').fill('隔离环境验证了场景编辑');
+ await scene.getByRole('button',{name:'保存报告进展'}).click();
+ await scene.getByRole('button',{name:'保存报告进展'}).waitFor();
+ await scene.getByRole('button',{name:'查看历史'}).click();
+ await scene.getByText('版本 3',{exact:true}).waitFor();
+ await scene.getByRole('button',{name:'关闭',exact:true}).click();
+ await page.getByText('UI 验收项目',{exact:true}).waitFor();
+ await page.getByText('别名：UI验收、浏览器验收',{exact:true}).waitFor();
  await page.getByRole('radio',{name:'状态与备份'}).click();
  await page.getByText('当前记忆').waitFor();
  await page.getByRole('button',{name:'下载记忆备份'}).waitFor();
