@@ -3,7 +3,7 @@ import type {Env} from '../types.js';
 import {sha256} from '../version.js';
 import {intervalSchema} from './time.js';
 import {memoryKeySchema,memoryTypes,normativeForces} from './model.js';
-import {MemoryError,now,q,guard,requireScope,scopeGuard,batchOrExplain,type MemoryAccess} from './access.js';
+import {MemoryError,now,q,guard,requireScope,scopeGuard,batchOrExplain,canManageMemory,type MemoryAccess} from './access.js';
 import {retireMemoryVectors} from './indexing.js';
 
 /* Owner-facing management. Withdrawal is reversible and keeps content; forgetting is
@@ -16,7 +16,7 @@ function decodeCursor(cursor:string|undefined){
  try{return cursorSchema.parse(JSON.parse(atob(cursor)));}catch{throw new MemoryError('INVALID_CURSOR');}
 }
 export const listMemoryInput=z.object({
- status:z.enum(['active','retired','disputed','withdrawn','all']).default('active'),
+ status:z.enum(['active','retired','disputed','withdrawn','archived','all']).default('active'),
  type:z.enum(memoryTypes).optional(),
  normativeForce:z.enum(normativeForces).optional(),
  query:z.string().trim().min(1).max(200).optional(),
@@ -24,26 +24,27 @@ export const listMemoryInput=z.object({
  cursor:z.string().max(1024).optional()
 }).strict();
 type ListRow={id:string;type:string;title:string;subject_id:string|null;attribute_key:string|null;qualifier_key:string|null;cardinality:string;
- status:string;freshness:string;core_policy:string;normative_force:string;state_revision:number;semantic_revision:number;body_revision:number;
+ status:string;archived_from:string|null;freshness:string;core_policy:string;normative_force:string;state_revision:number;semantic_revision:number;body_revision:number;
  updated_at:string;last_verified_at:string|null;excerpt:string};
 /** Bounded, cursor-paged listing ordered by most recent change. Literal query matches title or body. */
 export async function listMemoryEntries(env:Env,a:MemoryAccess,raw:unknown){
  const input=listMemoryInput.parse(raw);await requireScope(env,a);
  // Withdrawn entries are visible only to the owner's management view, never to agents.
- if(a.grantId&&(input.status==='withdrawn'||input.status==='all'))throw new MemoryError('OWNER_REQUIRED');
+ if(!canManageMemory(a)&&(input.status==='withdrawn'||input.status==='archived'||input.status==='all'))throw new MemoryError('OWNER_REQUIRED');
+ const status=input.status==='archived'?'withdrawn':input.status;
  const after=decodeCursor(input.cursor),like=input.query?'%'+input.query.replace(/[\\%_]/g,m=>'\\'+m)+'%':null;
- const rows=(await q(env,`SELECT e.id,e.type,e.title,e.subject_id,e.attribute_key,e.qualifier_key,e.cardinality,e.status,e.freshness,e.core_policy,
+ const rows=(await q(env,`SELECT e.id,e.type,e.title,e.subject_id,e.attribute_key,e.qualifier_key,e.cardinality,e.status,e.archived_from,e.freshness,e.core_policy,
    e.normative_force,e.state_revision,e.semantic_revision,e.body_revision,e.updated_at,e.last_verified_at,substr(c.content,1,240) AS excerpt
   FROM memory_entries e JOIN memory_revisions c ON c.scope_id=e.scope_id AND c.entry_id=e.id AND c.semantic_revision=e.semantic_revision
   WHERE e.scope_id=? AND (?='all' OR e.status=?) AND (? IS NULL OR e.type=?) AND (? IS NULL OR e.normative_force=?)
    AND (? IS NULL OR e.title LIKE ? ESCAPE '\\' OR c.content LIKE ? ESCAPE '\\')
    AND (? IS NULL OR e.updated_at<? OR (e.updated_at=? AND e.id<?))
-  ORDER BY e.updated_at DESC,e.id DESC LIMIT ?`,a.scopeId,input.status,input.status,input.type??null,input.type??null,
+  ORDER BY e.updated_at DESC,e.id DESC LIMIT ?`,a.scopeId,status,status,input.type??null,input.type??null,
   input.normativeForce??null,input.normativeForce??null,like,like,like,after?.u??null,after?.u??null,after?.u??null,after?.i??null,input.limit+1)
   .all<ListRow>()).results;
  const page=rows.slice(0,input.limit),last=page.at(-1);
  return {items:page.map(r=>({id:r.id,type:r.type,title:r.title,subjectId:r.subject_id,attributeKey:r.attribute_key,qualifierKey:r.qualifier_key,
-  cardinality:r.cardinality,status:r.status,freshness:r.freshness,corePolicy:r.core_policy,normativeForce:r.normative_force,
+  cardinality:r.cardinality,status:r.status,lifecycle:r.status==='withdrawn'?'archived':'normal',assertionStatus:r.status==='withdrawn'?r.archived_from:r.status,freshness:r.freshness,corePolicy:r.core_policy,normativeForce:r.normative_force,
   stateRevision:r.state_revision,semanticRevision:r.semantic_revision,bodyRevision:r.body_revision,updatedAt:r.updated_at,
   lastVerifiedAt:r.last_verified_at,excerpt:r.excerpt})),
   page:{hasMore:rows.length>input.limit,nextCursor:rows.length>input.limit&&last?encodeCursor(last.updated_at,last.id):null}};
@@ -56,7 +57,7 @@ type HistoryRow={semantic_revision:number;body_revision:number;change_kind:strin
 export async function memoryEntryHistory(env:Env,a:MemoryAccess,id:string,limit=20){
  await requireScope(env,a);
  const current=await q(env,'SELECT status FROM memory_entries WHERE scope_id=? AND id=?',a.scopeId,id).first<{status:string}>();
- if(!current||(a.grantId&&current.status==='withdrawn'))throw new MemoryError('MEMORY_NOT_FOUND');
+ if(!current||(!canManageMemory(a)&&current.status==='withdrawn'))throw new MemoryError('MEMORY_NOT_FOUND');
  const rows=(await q(env,`SELECT r.semantic_revision,r.body_revision,r.change_kind,r.snapshot_json,r.actor_id,r.reason,r.mutation_id,r.recorded_at,
    s.disposition,s.time_json,r.content,r.content_sha256
   FROM memory_revisions r JOIN memory_assertions s ON s.scope_id=r.scope_id AND s.entry_id=r.entry_id AND s.semantic_revision=r.semantic_revision
@@ -97,26 +98,37 @@ export async function memoryEntryEvidence(env:Env,a:MemoryAccess,id:string,revis
   recordedAt:row.recorded_at,timeZone:row.time_zone,sessionId:row.session_id,sequence:row.seq};
 }
 
-const stateInput=z.object({expectedStateRevision:z.number().int().min(1),reason:z.string().trim().min(1).max(500)}).strict();
+export const memoryArchiveStateInput=z.object({expectedStateRevision:z.number().int().min(1),reason:z.string().trim().min(1).max(500)}).strict();
 async function setWithdrawn(env:Env,a:MemoryAccess,id:string,raw:unknown,withdraw:boolean){
- const input=stateInput.parse(raw);await requireScope(env,a);
- if(a.grantId)throw new MemoryError('OWNER_REQUIRED');
- const row=await q(env,'SELECT status,state_revision FROM memory_entries WHERE scope_id=? AND id=?',a.scopeId,id).first<{status:string;state_revision:number}>();
+ const input=memoryArchiveStateInput.parse(raw);await requireScope(env,a);
+ if(a.grantId&&!canManageMemory(a))throw new MemoryError('OWNER_REQUIRED');
+ const row=await q(env,'SELECT status,archived_from,state_revision,identity_key FROM memory_entries WHERE scope_id=? AND id=?',a.scopeId,id).first<{status:string;archived_from:string|null;state_revision:number;identity_key:string|null}>();
  if(!row)throw new MemoryError('MEMORY_NOT_FOUND');
  if(row.state_revision!==input.expectedStateRevision)throw new MemoryError('STALE_REVISION');
  if(withdraw===(row.status==='withdrawn'))throw new MemoryError(withdraw?'MEMORY_ALREADY_WITHDRAWN':'MEMORY_NOT_WITHDRAWN');
- // Restoring re-enters the active identity index; the partial UNIQUE index rejects a
- // conflicting current value instead of silently creating two truths.
- const restored=await q(env,"SELECT CASE WHEN EXISTS(SELECT 1 FROM memory_assertions s JOIN memory_entries e ON e.scope_id=s.scope_id AND e.id=s.entry_id AND e.semantic_revision=s.semantic_revision WHERE e.scope_id=? AND e.id=? AND s.disposition='current') THEN 'active' ELSE 'retired' END AS status",a.scopeId,id).first<{status:string}>();
- const next=withdraw?'withdrawn':restored!.status,ts=now();
+ // Unknown legacy state cannot be restored as a current fact by guessing.
+ if(!withdraw&&!row.archived_from)throw new MemoryError('ARCHIVE_STATUS_UNKNOWN','The original assertion status is unknown; leave archived until reviewed.');
+ const next=withdraw?'withdrawn':row.archived_from!,ts=now();
+ // Recheck temporal overlaps as well as the active identity UNIQUE index.
+ const history=(!withdraw&&row.identity_key&&(next==='active'||next==='retired'))?[q(env,`INSERT INTO memory_history_guard(id) SELECT 0 WHERE EXISTS(
+  SELECT 1 FROM memory_assertions x JOIN memory_entries other ON other.scope_id=x.scope_id AND other.id=x.entry_id
+  JOIN memory_assertions own ON own.scope_id=x.scope_id AND own.entry_id=?
+  WHERE other.scope_id=? AND other.id<>? AND other.identity_key=? AND other.status IN ('active','retired')
+  AND x.disposition IN ('current','valid_history') AND own.disposition IN ('current','valid_history')
+  AND x.start_kind<>'unknown' AND x.end_kind<>'unknown' AND own.start_kind<>'unknown' AND own.end_kind<>'unknown'
+  AND (x.end_kind='unbounded' OR own.start_kind='unbounded' OR x.valid_until>own.valid_from)
+  AND (own.end_kind='unbounded' OR x.start_kind='unbounded' OR own.valid_until>x.valid_from)
+ )`,id,a.scopeId,id,row.identity_key)]:[];
  await batchOrExplain(env,a,[scopeGuard(env,a),
   guard(env,'EXISTS(SELECT 1 FROM memory_entries WHERE scope_id=? AND id=? AND state_revision=?)',a.scopeId,id,input.expectedStateRevision),
-  q(env,'UPDATE memory_entries SET status=?,state_revision=state_revision+1,updated_at=? WHERE scope_id=? AND id=?',next,ts,a.scopeId,id),
+  ...history,
+  q(env,'UPDATE memory_entries SET status=?,archived_from=?,state_revision=state_revision+1,updated_at=? WHERE scope_id=? AND id=?',next,withdraw?row.status:null,ts,a.scopeId,id),
   q(env,'INSERT INTO memory_events(scope_id,entry_id,kind,actor_id,reason,recorded_at) VALUES(?,?,?,?,?,?)',a.scopeId,id,withdraw?'withdraw':'restore',a.actorId,input.reason,ts)]);
  return {id,status:next,stateRevision:input.expectedStateRevision+1};
 }
-/** Owner only and reversible: removes the entry from every default read and recall, keeps body and history. */
+/** Reversible management operation; the legacy status projection keeps default recall fenced. */
 export const withdrawMemoryEntry=(env:Env,a:MemoryAccess,id:string,raw:unknown)=>setWithdrawn(env,a,id,raw,true);
+export const archiveMemoryEntry=withdrawMemoryEntry;
 export const restoreMemoryEntry=(env:Env,a:MemoryAccess,id:string,raw:unknown)=>setWithdrawn(env,a,id,raw,false);
 
 const forgetInput=z.object({expectedStateRevision:z.number().int().min(1),confirm:z.literal('FORGET'),dryRun:z.boolean().default(true)}).strict();

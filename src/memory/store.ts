@@ -3,14 +3,14 @@ import type {Env} from '../types.js';
 import {sha256} from '../version.js';
 import {memoryIdSchema,memoryPlanSchema,effectiveNormativeForce,type MemoryOperation,type MemoryPlan,type NormativeForce} from './model.js';
 import {instantSchema,intervalSchema,unknownInterval,type Interval} from './time.js';
-import {MemoryError,now,q,guard,requireScope,scopeGuard,requireMemoryManagement,type MemoryAccess} from './access.js';
+import {MemoryError,now,q,guard,requireScope,scopeGuard,requireMemoryManagement,canManageMemory,type MemoryAccess} from './access.js';
 import {enqueueMemoryIndex} from './indexing.js';
 import {attributedReport,evaluateOperation,containsCredential,type PolicyTarget} from './evidence-policy.js';
 export {MemoryError,type MemoryAccess} from './access.js';
 
 type Row={
  id:string;type:string;title:string;subject_id:string|null;attribute_key:string|null;qualifier_key:string|null;
- identity_key:string|null;cardinality:string;status:string;freshness:string;core_policy:string;normative_force:NormativeForce;
+ identity_key:string|null;cardinality:string;status:string;archived_from:string|null;freshness:string;core_policy:string;normative_force:NormativeForce;
  body_revision:number;semantic_revision:number;state_revision:number;
  content:string;content_sha256:string;time_json:string;
 };
@@ -253,13 +253,13 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown,
  }
  return result;
 }
-export async function readMemoryEntry(env:Env,a:MemoryAccess,id:string){
+export async function readMemoryEntry(env:Env,a:MemoryAccess,id:string,includeArchived=false){
  await requireScope(env,a);
- const row=await q(env,SELECT_ENTRY+" WHERE e.scope_id=? AND e.id=? AND e.status<>'withdrawn' AND EXISTS(SELECT 1 FROM memory_scopes scope WHERE scope.id=e.scope_id AND scope.epoch=? AND scope.status='active')",a.scopeId,id,a.scopeEpoch).first<Row>();
+ const row=await q(env,SELECT_ENTRY+" WHERE e.scope_id=? AND e.id=? AND (e.status<>'withdrawn' OR ?=1) AND EXISTS(SELECT 1 FROM memory_scopes scope WHERE scope.id=e.scope_id AND scope.epoch=? AND scope.status='active')",a.scopeId,id,Number(includeArchived&&canManageMemory(a)),a.scopeEpoch).first<Row>();
  if(!row)throw new MemoryError('MEMORY_NOT_FOUND');
  if(await sha256(row.content)!==row.content_sha256)throw new MemoryError('MEMORY_CONTENT_CORRUPT');
  const {time_json,...rest}=row;
- return {...rest,time:intervalSchema.parse(JSON.parse(time_json))};
+ return {...rest,lifecycle:row.status==='withdrawn'?'archived':'normal',assertionStatus:row.status==='withdrawn'?row.archived_from:row.status,time:intervalSchema.parse(JSON.parse(time_json))};
 }
 type RevisionRow={entry_id:string;semantic_revision:number;body_revision:number;content_sha256:string;content:string;disposition:string;time_json:string;snapshot_json:string;change_kind:string};
 const SELECT_REVISION=`SELECT r.entry_id,r.semantic_revision,r.body_revision,r.content,r.content_sha256,r.snapshot_json,r.change_kind,

@@ -5,9 +5,9 @@ import {commitMemoryMutation,registerMemorySource,MemoryError,type MemoryAccess}
 
 /** Real SQLite with every migration applied, behind the subset of the D1 API Memory uses.
  * `onBatch` runs a callback just before the next batch to simulate concurrent writers. */
-export function memoryFixture(){
+export function memoryFixture(through?:string){
  const sql=new DatabaseSync(':memory:');sql.exec('PRAGMA foreign_keys=ON');
- for(const file of readdirSync('migrations').filter(n=>n.endsWith('.sql')).sort())sql.exec(readFileSync('migrations/'+file,'utf8'));
+ for(const file of readdirSync('migrations').filter(n=>n.endsWith('.sql')&&(!through||n<=through)).sort())sql.exec(readFileSync('migrations/'+file,'utf8'));
  let beforeBatch:(()=>void)|undefined;
  const prepare=(query:string)=>{let args:unknown[]=[];return {
   query,get args(){return args;},bind(...values:unknown[]){args=values;return this;},

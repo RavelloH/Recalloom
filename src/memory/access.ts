@@ -10,6 +10,7 @@ export type MemoryAccess={scopeId:string;scopeEpoch:number;actorId:string;grantI
 export function requireMemoryManagement(a:MemoryAccess){
  if(a.grantId&&a.managementVersion!==2)throw new MemoryError('MEMORY_RECONSENT_REQUIRED','Reconnect Recalloom and approve Memory management access.');
 }
+export const canManageMemory=(a:MemoryAccess)=>!a.grantId||a.managementVersion===2;
 export class MemoryError extends Error{
  constructor(readonly code:string,message=code){super(message);this.name='MemoryError';}
 }

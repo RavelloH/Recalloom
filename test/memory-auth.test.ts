@@ -108,6 +108,10 @@ test('owner Web API: create, idempotent retry, change kinds, withdraw and previe
  assert.equal((await send('POST','/entries/'+id+'/withdraw',{expectedStateRevision:2,reason:'暂时隐藏'})).status,200);
  assert.equal((await send('GET','/entries/'+id)).status,404);
  assert.equal(((await (await send('GET','/entries?status=withdrawn')).json()) as any).items.length,1);
+ const archive=(await (await send('GET','/entries?status=archived')).json()) as any;
+ assert.equal(archive.items[0].assertionStatus,'active');
+ const archived=await send('GET','/entries/'+id+'?includeArchived=true');
+ assert.equal(archived.status,200);assert.equal((await archived.json() as any).lifecycle,'archived');
  const preview=await (await send('POST','/entries/'+id+'/forget',{expectedStateRevision:3,confirm:'FORGET'})).json() as any;
  assert.equal(preview.dryRun,true);
  const forgotten=await send('POST','/entries/'+id+'/forget',{expectedStateRevision:3,confirm:'FORGET',dryRun:false});

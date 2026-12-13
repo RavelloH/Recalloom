@@ -41,17 +41,14 @@ function EvidenceItem({id,revision,evidence}:{id:string;revision:number;evidence
 /** One memory: current statement, validity, full audit history and owner actions. */
 export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;withdrawn:boolean;listRevision:number;onClose:()=>void}){
  const client=useQueryClient(),{confirm,confirmation}=useConfirmDialog();
- const entry=useQuery({queryKey:['memory-entry',id],queryFn:()=>memoryEntry(id),enabled:!withdrawn,retry:false});
+ const entry=useQuery({queryKey:['memory-entry',id],queryFn:()=>memoryEntry(id),retry:false});
  const history=useQuery({queryKey:['memory-history',id],queryFn:()=>memoryHistory(id),retry:false});
  const [editing,setEditing]=useState<ChangeKind|null>(null),[content,setContent]=useState(''),[reason,setReason]=useState('');
  const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>(null),[reviewNote,setReviewNote]=useState<string|null>(null);
  const refresh=async()=>{await Promise.all([client.invalidateQueries({queryKey:['memory-entry',id]}),client.invalidateQueries({queryKey:['memory-history',id]}),
   client.invalidateQueries({queryKey:['memory-list']}),client.invalidateQueries({queryKey:['memory-diagnostics']})]);};
  const run=async(work:()=>Promise<unknown>,close=false)=>{setBusy(true);setError(null);try{await work();await refresh();if(close)onClose();}catch(e){setError(e);}finally{setBusy(false);}};
- // A withdrawn memory is not readable through the entry endpoint and any cached copy predates
- // the withdrawal: show only its history and take the revision from the list row.
- const current=withdrawn?undefined:entry.data;
- // The entry endpoint hides withdrawn memories, so their revision comes from the list row.
+ const current=entry.data;
  const revision=current?.state_revision??listRevision;
  return <Drawer isOpen onOpenChange={open=>{if(!open)onClose();}} label="记忆详情" side="end" width={560} padding={4} hasScrim>
   {confirmation}
@@ -63,11 +60,11 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
      {current.subject_id&&<Badge label={current.subject_id+(current.attribute_key?' / '+current.attribute_key:'')}/>}</div>
     <p className="memory-content">{current.content}</p>
     <p className="muted small">有效期：{validityText(current.time)} · 可信度：{FRESHNESS_LABELS[current.freshness]??current.freshness} · 最近确认：{current.last_verified_at?fmt(current.last_verified_at):'从未确认'} · 版本 {current.semantic_revision}</p>
-    {current.freshness==='unverified'&&<p className="muted small">Agent 报告，未经确认：这条记忆来自 Agent 对工作的报告，没有用户或观测证据，召回时会标注为未验证。</p>}
+    {current.freshness==='unverified'&&<p className="muted small">未经确认：这条记忆可能来自 Agent 的观察、报告、推断或外部资料，召回时会标注为未验证。</p>}
    </>}
-   {withdrawn&&<Banner status="info" container="section" title="已撤回" description="不会出现在任何召回中，可以恢复。"/>}
+   {withdrawn&&<Banner status="info" container="section" title="已归档" description={current?.assertionStatus===null?"旧记录的归档前状态未知，暂不可直接恢复。": "正文和历史保留，不参与自动召回；恢复后保留原事实状态。"}/>}
    {error!==null&&<ErrorText error={error}/>}
-   {current&&!editing&&reviewNote===null&&<div className="memory-actions">
+   {current?.status==='active'&&!withdrawn&&!editing&&reviewNote===null&&<div className="memory-actions">
     {(['correct','supersede','refine'] as ChangeKind[]).map(kind=><Button key={kind} size="sm" variant="secondary" isDisabled={busy}
      label={{correct:'纠正',supersede:'已变化',refine:'细化'}[kind]} onClick={()=>{setEditing(kind);setContent(current.content);setReason('');}}/>)}
     {current.status==='active'&&current.freshness!=='verified'&&<Button size="sm" variant="secondary" isDisabled={busy} label="确认属实" onClick={()=>void run(async()=>{
@@ -115,10 +112,10 @@ export function MemoryEntryPanel({id,withdrawn,listRevision,onClose}:{id:string;
     <p className="muted small">关联证据（{r.evidence.length}）</p>
     {r.evidence.map(e=><EvidenceItem key={e.id} id={id} revision={r.semanticRevision} evidence={e}/>)}
    </li>)}</ol>
-   {!!history.data?.events.length&&<p className="muted small">{history.data.events.map(e=>({withdraw:'撤回',restore:'恢复',forget:'遗忘'} as Record<string,string>)[e.kind]+' '+fmt(e.recordedAt)).join(' · ')}</p>}
+   {!!history.data?.events.length&&<p className="muted small">{history.data.events.map(e=>({withdraw:'归档',restore:'恢复',forget:'遗忘'} as Record<string,string>)[e.kind]+' '+fmt(e.recordedAt)).join(' · ')}</p>}
    <div className="memory-actions memory-danger">
-    <Button size="sm" variant="secondary" isDisabled={busy} label={withdrawn?'恢复':'撤回'}
-     onClick={()=>void run(()=>setWithdrawn(id,!withdrawn,revision,withdrawn?'所有者恢复':'所有者撤回'),true)}/>
+    <Button size="sm" variant="secondary" isDisabled={busy||withdrawn&&current?.assertionStatus===null} label={withdrawn?'恢复':'归档'}
+     onClick={()=>void run(()=>setWithdrawn(id,!withdrawn,revision,withdrawn?'所有者恢复':'所有者归档'),true)}/>
     <Button size="sm" variant="destructive" isDisabled={busy} label="永久遗忘" onClick={()=>void run(async()=>{
      const preview=await forgetMemory(id,revision,true);
      const ok=await confirm({title:'永久遗忘这条记忆？',destructive:true,actionLabel:'永久遗忘',

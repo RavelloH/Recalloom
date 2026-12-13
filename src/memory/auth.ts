@@ -51,7 +51,7 @@ export async function oauthMemoryAccess(env:Env,auth:OAuthCaller,actorId:string,
   // Avoid a D1 write per request on the free plan: touch at most hourly.
   await q(env,'UPDATE memory_grants SET capabilities=?,last_seen_at=? WHERE scope_id=? AND grant_id=? AND revoked_at IS NULL',capabilities,ts,OWNER_SCOPE,grantId).run();
  }
- return {scopeId:OWNER_SCOPE,scopeEpoch:epoch,actorId,grantId,...(write&&managementVersion===2?{managementVersion:2}:{})};
+ return {scopeId:OWNER_SCOPE,scopeEpoch:epoch,actorId,grantId,...(hasMemoryScope(scopes,true)&&managementVersion===2?{managementVersion:2}:{})};
 }
 
 /** Called when the owner revokes an OAuth grant, so in-flight Memory writes fail closed. */

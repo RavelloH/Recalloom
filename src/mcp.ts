@@ -20,7 +20,7 @@ import { SERVER_INSTRUCTIONS, TOOL_GUIDANCE, type RecalloomToolName } from './mc
 import {publishFeedSchema,feedListInput,feedFeedbackInput} from './feed-model.js';
 import {publishFeed,listFeed,getFeedItem,listFeedFeedback} from './feed.js';
 import {getHelp,listHelpResources,HELP_TOPICS,RMD_COMPONENT_NAMES,RMD_NODE_NAMES,type HelpTopic} from './help/index.js';
-import {MemoryError,type MemoryAccess} from './memory/access.js';
+import {MemoryError,requireMemoryManagement,type MemoryAccess} from './memory/access.js';
 import {readMemoryEntry} from './memory/store.js';
 import {contextSearch,contextSearchInput} from './memory/recall.js';
 import {listScenes,readScene} from './memory/scenes.js';
@@ -30,7 +30,7 @@ import {parseCollectionDescription} from './collection-parser.js';
 import {collectionResults,deleteCollection,getCollection,listCollections,resolveCollectionDraft,saveCollection} from './collections.js';
 import {feedStateInput} from './feed-model.js';
 import {updateFeedState} from './feed.js';
-import {listMemoryInput,listMemoryEntries,memoryEntryHistory} from './memory/manage.js';
+import {listMemoryInput,listMemoryEntries,memoryEntryHistory,memoryArchiveStateInput,archiveMemoryEntry,restoreMemoryEntry} from './memory/manage.js';
 import {expandShortIds,schemaHasIds,widenIdSchema} from './short-id.js';
 
 const uuid=z.string().uuid().describe('Stable record/folder UUID returned by browse, search, or resolve_path.');
@@ -202,6 +202,8 @@ const toolSchemas={
   manage_feed_state:z.object({id:uuid,state:feedStateInput}).strict(),
   memory_search:contextSearchInput,
   memory_record:memoryRecordInput,
+  memory_archive:memoryArchiveStateInput.extend({id:uuid}),
+  memory_restore:memoryArchiveStateInput.extend({id:uuid}),
   memory_create:memoryCreateInput,
   memory_update:memoryUpdateInput,
   memory_reinforce:memoryReinforceInput,
@@ -209,7 +211,7 @@ const toolSchemas={
   memory_scene_list:memorySceneListInput,
   memory_scene_read:z.object({id:uuid}).strict(),
   memory_list:listMemoryInput,
-  memory_read:z.object({id:z.string().uuid()}).strict(),
+  memory_read:z.object({id:z.string().uuid(),includeArchived:z.boolean().optional().describe('Explicit management read; requires renewed Memory management access.')}).strict(),
   memory_history:z.object({id:z.string().uuid(),limit:z.number().int().min(1).max(50).optional()}).strict(),
   import_snapshot:z.object({bundle:z.unknown().describe('Complete recalloom-snapshot-v5 object shaped {pages:[...all pages...]}, including smart collections; v2/v3/v4 remain importable. Supply every page.'),dryRun:z.boolean().describe('Defaults to true. Only false performs the atomic restore.').optional()})
 };
@@ -312,6 +314,8 @@ const toolDefinitions:Record<RecalloomToolName,ToolDefinition>={
   }},
   manage_feed_state:{schema:toolSchemas.manage_feed_state,write:true,action:(env,actor,x)=>updateFeedState(env,x.id,x.state)},
   memory_search:{schema:toolSchemas.memory_search,write:false,area:'memory',action:async(env,actor,x,ctx)=>contextSearch(env,await ctx.memory(false),x,{knowledge:false})},
+  memory_archive:{schema:toolSchemas.memory_archive,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const a=await ctx.memory(true);requireMemoryManagement(a);const {id,...input}=x;return archiveMemoryEntry(env,a,id,input);}},
+  memory_restore:{schema:toolSchemas.memory_restore,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const a=await ctx.memory(true);requireMemoryManagement(a);const {id,...input}=x;return restoreMemoryEntry(env,a,id,input);}},
   memory_record:{schema:toolSchemas.memory_record,write:true,area:'memory',action:async(env,actor,x,ctx)=>recordAgentMemory(env,await ctx.memory(true),x)},
   memory_create:{schema:toolSchemas.memory_create,write:true,area:'memory',action:async(env,actor,x,ctx)=>commitMcpMemory(env,await ctx.memory(true),'create',x)},
   memory_update:{schema:toolSchemas.memory_update,write:true,area:'memory',action:async(env,actor,x,ctx)=>commitMcpMemory(env,await ctx.memory(true),'update',x)},
@@ -320,7 +324,7 @@ const toolDefinitions:Record<RecalloomToolName,ToolDefinition>={
   memory_scene_list:{schema:toolSchemas.memory_scene_list,write:false,area:'memory',action:async(env,actor,x,ctx)=>listScenes(env,await ctx.memory(false),x)},
   memory_scene_read:{schema:toolSchemas.memory_scene_read,write:false,area:'memory',action:async(env,actor,x,ctx)=>readScene(env,await ctx.memory(false),x.id)},
   memory_list:{schema:toolSchemas.memory_list,write:false,area:'memory',action:async(env,actor,x,ctx)=>listMemoryEntries(env,await ctx.memory(false),x)},
-  memory_read:{schema:toolSchemas.memory_read,write:false,area:'memory',action:async(env,actor,x,ctx)=>readMemoryEntry(env,await ctx.memory(false),x.id)},
+  memory_read:{schema:toolSchemas.memory_read,write:false,area:'memory',action:async(env,actor,x,ctx)=>readMemoryEntry(env,await ctx.memory(false),x.id,x.includeArchived)},
   memory_history:{schema:toolSchemas.memory_history,write:false,area:'memory',action:async(env,actor,x,ctx)=>memoryEntryHistory(env,await ctx.memory(false),x.id,x.limit)}
 };
 const canRead=(scopes:readonly string[],area:ToolArea)=>area==='any'?scopes.includes('notes:read')||scopes.includes('memory:read'):scopes.includes(area+':read');
@@ -356,7 +360,7 @@ const groupGuidance:Record<GroupName,{title:string;description:string;readOnly:b
  knowledge_query:{title:'Query knowledge',description:'Query paths, versions, tasks, tags, links, feeds, collections and archives. Use get_help({tool:"knowledge_query"}) for operations.',readOnly:true,destructive:false},
  knowledge_manage:{title:'Manage knowledge',description:'Create, organize and manage records, folders, tasks, tags, links, feeds and collections. Use get_help({tool:"knowledge_manage",operation:"create_record"}) for arguments.',readOnly:false,destructive:true},
  memory_query:{title:'Query Memory',description:'List memories, inspect history, and read scenes. Use get_help({tool:"memory_query"}) for operations.',readOnly:true,destructive:false},
- memory_manage:{title:'Manage Memory',description:'Record agent observations; create, update, reinforce and invalidate memories. Use get_help({tool:"memory_manage"}) for operations and exact arguments.',readOnly:false,destructive:true},
+ memory_manage:{title:'Manage Memory',description:'Record agent observations; create, update, reinforce, invalidate, archive and restore memories. Use get_help({tool:"memory_manage"}) for operations and exact arguments.',readOnly:false,destructive:true},
  maintenance:{title:'Maintenance',description:'Index diagnostics and maintenance, knowledge snapshot export/import. Use get_help({tool:"maintenance"}) for operations.',readOnly:false,destructive:true}
 };
 const isGroup=(name:string):name is GroupName=>Object.hasOwn(groups,name);
@@ -400,7 +404,8 @@ export async function runTool(env:Env,scopes:readonly string[],actor:string,name
     // Full UUIDs retain the original path (no extra lookup).
     let access:Awaited<ReturnType<ToolContext['memory']>>|undefined;
     const memory=async(w:boolean)=>access??=await ctx.memory(w);
-    const expanded=schemaHasIds(strict)?await expandShortIds(env,area==='memory'?'memory':'knowledge',strict,raw,()=>memory(write)):raw;
+    const archiveLookup=name==='memory_restore'||name==='memory_history'||name==='memory_read'&&Boolean(raw&&typeof raw==='object'&&'includeArchived'in raw&&raw.includeArchived===true);
+    const expanded=schemaHasIds(strict)?await expandShortIds(env,area==='memory'?'memory':'knowledge',strict,raw,()=>memory(write),archiveLookup):raw;
     const data=definition.schema.parse(expanded);
     const helpInput=name==='get_help'?data as z.infer<typeof toolSchemas.get_help>:undefined;
     const value=helpInput?.tool?operationHelp(scopes,helpInput.tool,helpInput.operation):await definition.action(env,actor,data,{...ctx,memory});

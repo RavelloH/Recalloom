@@ -4,18 +4,18 @@ import {sha256} from '../version.js';
 import {MemoryError,now,q,guard,requireScope,scopeGuard,type MemoryAccess} from './access.js';
 import {enqueueMemoryIndex} from './indexing.js';
 
-/* recalloom-memory-snapshot-v1: an independent, owner-only backup of one Memory scope.
+/* recalloom-memory-snapshot-v2 (also imports v1): an independent, owner-only backup of one Memory scope.
  * It is never part of the Knowledge snapshot (v5). OAuth grants are not exported (clients
  * re-authorize) and vectors are rebuilt from text. Import is all-or-nothing, additive, and
  * never resurrects anything the target scope has forgotten. */
 
-export const MEMORY_SNAPSHOT_FORMAT='recalloom-memory-snapshot-v1';
+export const MEMORY_SNAPSHOT_FORMAT='recalloom-memory-snapshot-v2';
 const MAX_ENTRIES=5000;
 const str=z.string(),nstr=z.string().nullable(),int=z.number().int();
 const rows={
  entries:z.object({id:str,type:str,title:str,subject_id:nstr,attribute_key:nstr,qualifier_key:nstr,identity_key:nstr,cardinality:str,origin:str,
   status:str,freshness:str,core_policy:str,normative_force:str,applies_scope:str,body_revision:int,semantic_revision:int,state_revision:int,
-  created_at:str,updated_at:str,last_verified_at:nstr}).strict(),
+  created_at:str,updated_at:str,last_verified_at:nstr,archived_from:z.enum(['active','retired','disputed']).nullable().optional()}).strict(),
  revisions:z.object({entry_id:str,semantic_revision:int,body_revision:int,content:str,content_sha256:str,change_kind:str,snapshot_json:str,actor_id:str,reason:str,mutation_id:str,recorded_at:str}).strict(),
  assertions:z.object({entry_id:str,semantic_revision:int,disposition:str,start_kind:str,valid_from:nstr,end_kind:str,valid_until:nstr,time_json:str}).strict(),
  sources:z.object({id:str,actor_id:str,source_kind:str,basis:str,content:str,content_sha256:str,observed_at:nstr,recorded_at:str,
@@ -33,13 +33,13 @@ const rows={
 };
 const dataSchema=z.object(Object.fromEntries(Object.entries(rows).map(([k,v])=>[k,z.array(v)])) as {[K in keyof typeof rows]:z.ZodArray<typeof rows[K]>}).strict();
 type SnapshotData=z.infer<typeof dataSchema>;
-const bundleSchema=z.object({format:z.literal(MEMORY_SNAPSHOT_FORMAT),exportedAt:str,scopeId:str,
+const bundleSchema=z.object({format:z.enum(['recalloom-memory-snapshot-v1',MEMORY_SNAPSHOT_FORMAT]),exportedAt:str,scopeId:str,
  watermark:z.object({entries:int,latestUpdate:nstr}).strict(),sha256:z.string().regex(/^[0-9a-f]{64}$/),data:dataSchema}).strict();
 export type MemorySnapshot=z.infer<typeof bundleSchema>;
 
 const SELECTS:Record<keyof SnapshotData,string>={
  entries:`SELECT e.id,e.type,e.title,e.subject_id,e.attribute_key,e.qualifier_key,e.identity_key,e.cardinality,e.origin,e.status,e.freshness,e.core_policy,
-  e.normative_force,e.applies_scope,e.body_revision,e.semantic_revision,e.state_revision,e.created_at,e.updated_at,e.last_verified_at
+  e.normative_force,e.applies_scope,e.body_revision,e.semantic_revision,e.state_revision,e.created_at,e.updated_at,e.last_verified_at,e.archived_from
   FROM memory_entries e WHERE e.scope_id=? ORDER BY e.id`,
  revisions:'SELECT entry_id,semantic_revision,body_revision,content,content_sha256,change_kind,snapshot_json,actor_id,reason,mutation_id,recorded_at FROM memory_revisions WHERE scope_id=? ORDER BY entry_id,semantic_revision',
  assertions:'SELECT entry_id,semantic_revision,disposition,start_kind,valid_from,end_kind,valid_until,time_json FROM memory_assertions WHERE scope_id=? ORDER BY entry_id,semantic_revision',
@@ -57,6 +57,16 @@ const SELECTS:Record<keyof SnapshotData,string>={
 };
 const KEYS=Object.keys(SELECTS) as (keyof SnapshotData)[];
 const digest=(data:SnapshotData)=>sha256(JSON.stringify(data));
+function legacyArchiveStatus(e:SnapshotData['entries'][number],assertions:Map<string,SnapshotData['assertions'][number]>,revisions:Map<string,SnapshotData['revisions'][number]>){
+ if(e.status!=='withdrawn')return null;
+ const key=e.id+'#'+e.semantic_revision;
+ const a=assertions.get(key),r=revisions.get(key);
+ const status=r?JSON.parse(r.snapshot_json).status:null;
+ if(a?.disposition==='disputed')return 'disputed';
+ if(a?.disposition==='current'&&status==='active')return 'active';
+ if((a?.disposition==='valid_history'||a?.disposition==='retired_unknown')&&status==='retired')return 'retired';
+ return null;
+}
 
 /** Consistent export: every table is read inside one D1 batch (one transaction, one query). */
 export async function exportMemorySnapshot(env:Env,a:MemoryAccess):Promise<MemorySnapshot>{
@@ -86,7 +96,11 @@ async function verifyBundle(bundle:MemorySnapshot){
  }
  for(const s of d.assertions)if(!revs.has(s.entry_id+'#'+s.semantic_revision))bad('assertion without revision');
  for(const v of d.evidence)if(!revs.has(v.entry_id+'#'+v.semantic_revision)||!sources.has(v.source_id))bad('dangling evidence');
- for(const e of d.entries)if(!revs.has(e.id+'#'+e.semantic_revision))bad('entry without current revision');
+ for(const e of d.entries){
+  if(!revs.has(e.id+'#'+e.semantic_revision))bad('entry without current revision');
+  if(e.archived_from!=null&&e.status!=='withdrawn')bad('archive status on non-archived entry');
+  if(bundle.format===MEMORY_SNAPSHOT_FORMAT&&e.archived_from===undefined)bad('missing archive metadata');
+ }
  for(const s of d.sources)if(await sha256(s.content)!==s.content_sha256)bad('source content hash');
  for(const t of [d.assertions,d.evidence] as {entry_id:string}[][])
   for(const r of t)if(!entries.has(r.entry_id))bad('row without entry');
@@ -171,11 +185,13 @@ export async function importMemorySnapshot(env:Env,a:MemoryAccess,raw:unknown,dr
   SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM memory_scenes WHERE scope_id=? AND id=?) AND EXISTS(SELECT 1 FROM memory_entries WHERE scope_id=? AND id=?)`,S,x.scene_id,x.entry_id,x.created_at,S,x.scene_id,S,x.entry_id));
  for(const x of d.deferred.filter(x=>!cites(JSON.parse(x.source_ids))))statements.push(q(env,'INSERT OR IGNORE INTO memory_deferred(scope_id,id,session_id,source_ids,reason,state,offered,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',
   S,x.id,x.session_id,x.source_ids,x.reason,x.state,x.offered,x.created_at,x.updated_at));
+ const assertionMap=new Map(d.assertions.map(a=>[a.entry_id+'#'+a.semantic_revision,a]));
+ const revisionMap=new Map(d.revisions.map(r=>[r.entry_id+'#'+r.semantic_revision,r]));
  for(const e of keepEntries)statements.push(
   q(env,`INSERT INTO memory_entries(scope_id,id,type,title,subject_id,attribute_key,qualifier_key,identity_key,cardinality,origin,status,freshness,core_policy,normative_force,applies_scope,
-   body_revision,semantic_revision,state_revision,created_at,updated_at,last_verified_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+   body_revision,semantic_revision,state_revision,created_at,updated_at,last_verified_at,archived_from) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
    S,e.id,e.type,e.title,e.subject_id,e.attribute_key,e.qualifier_key,e.identity_key,e.cardinality,e.origin,e.status,e.freshness,e.core_policy,e.normative_force,e.applies_scope,
-   e.body_revision,e.semantic_revision,e.state_revision,e.created_at,e.updated_at,e.last_verified_at));
+   e.body_revision,e.semantic_revision,e.state_revision,e.created_at,e.updated_at,e.last_verified_at,e.archived_from===undefined?legacyArchiveStatus(e,assertionMap,revisionMap):e.archived_from));
  for(const r of rowsOf(d.revisions))statements.push(q(env,`INSERT INTO memory_revisions(scope_id,entry_id,semantic_revision,body_revision,content,content_sha256,change_kind,snapshot_json,actor_id,reason,mutation_id,recorded_at)
   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,S,r.entry_id,r.semantic_revision,r.body_revision,r.content,r.content_sha256,r.change_kind,r.snapshot_json,r.actor_id,r.reason,r.mutation_id,r.recorded_at));
  for(const s of rowsOf(d.assertions))statements.push(q(env,`INSERT INTO memory_assertions(scope_id,entry_id,semantic_revision,disposition,start_kind,valid_from,end_kind,valid_until,time_json)

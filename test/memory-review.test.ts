@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {appendInteractions,requestCandidates,commitCandidates} from '../src/memory/curation.js';
-import {forgetMemoryEntry,memoryEntryHistory,withdrawMemoryEntry} from '../src/memory/manage.js';
+import {forgetMemoryEntry,memoryEntryHistory,withdrawMemoryEntry,restoreMemoryEntry} from '../src/memory/manage.js';
 import {exportMemorySnapshot,importMemorySnapshot} from '../src/memory/snapshot.js';
 import {oauthMemoryAccess,revokeMemoryGrant} from '../src/memory/auth.js';
 import {listScenes} from '../src/memory/scenes.js';
@@ -92,7 +92,7 @@ test('stored text cannot close or forge the recall block',()=>{
 test('agents reading history do not see web session actors or withdraw reasons',async()=>{
  const f=memoryFixture();await f.source('s1','x');const id=(await f.create('m1','s1')).items[0]!.id;
  await withdrawMemoryEntry(f.env,f.owner,id,{expectedStateRevision:1,reason:'私人原因'});
- await f.sql.prepare("UPDATE memory_entries SET status='active' WHERE id=?").run(id);
+ await restoreMemoryEntry(f.env,f.owner,id,{expectedStateRevision:2,reason:'恢复'});
  f.sql.prepare("INSERT INTO memory_grants(scope_id,grant_id,actor_id,capabilities,created_at,last_seen_at) VALUES('owner','g','agent','[]','t','t')").run();
  const h=await memoryEntryHistory(f.env,{scopeId:'owner',scopeEpoch:1,actorId:'agent',grantId:'g'},id);
  assert.doesNotMatch(JSON.stringify(h),/私人原因|local-test/);

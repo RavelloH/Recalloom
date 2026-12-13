@@ -7,7 +7,7 @@ export type Endpoint={kind:'known';at:string}|{kind:'unknown'}|{kind:'unbounded'
 export type Validity={start:Endpoint;end:Endpoint;precision:string;timeZone?:string;expression?:string};
 export type MemoryListItem={id:string;type:MemoryType;title:string;subjectId:string|null;attributeKey:string|null;status:string;freshness:string;
  normativeForce:NormativeForce;stateRevision:number;semanticRevision:number;updatedAt:string;lastVerifiedAt:string|null;excerpt:string};
-export type MemoryEntry={id:string;type:MemoryType;title:string;subject_id:string|null;attribute_key:string|null;status:string;freshness:string;normative_force:NormativeForce;
+export type MemoryEntry={id:string;type:MemoryType;title:string;subject_id:string|null;attribute_key:string|null;status:string;assertionStatus:string|null;lifecycle:'normal'|'archived';freshness:string;normative_force:NormativeForce;
  state_revision:number;semantic_revision:number;content:string;time:Validity;updated_at:string;last_verified_at:string|null};
 export type MemoryRevision={semanticRevision:number;changeKind:string;disposition:string;time:Validity;reason:string;recordedAt:string;content:string;
  /** Older revisions predate trust tracking and carry no freshness. */
@@ -28,12 +28,12 @@ export const FORCE_LABELS:Record<NormativeForce,string>={must_not:'禁止',must:
 export const DISPOSITION_LABELS:Record<string,string>={current:'当前',valid_history:'曾经有效',corrected_error:'已纠正（从未成立）',refined:'已细化',retired_unknown:'已结束',disputed:'有争议',withdrawn:'已撤回'};
 export const BASIS_LABELS:Record<string,string>={'user-stated':'用户陈述','user-corrected':'用户纠正',observed:'观测','assistant-reported':'助手报告','external-reported':'外部内容',inferred:'推断'};
 /** Trust: unverified entries are what an agent reported; nobody has confirmed them. */
-export const FRESHNESS_LABELS:Record<string,string>={verified:'已确认',unverified:'未验证 · Agent 报告',needs_review:'待复核'};
+export const FRESHNESS_LABELS:Record<string,string>={verified:'已确认',unverified:'未验证',needs_review:'待复核'};
 export const requestId=()=>crypto.randomUUID().replaceAll('-','').slice(0,24);
 
 export const memoryList=(filters:{status:string;query?:string;type?:string},cursor?:string)=>
  api<{items:MemoryListItem[];page:{hasMore:boolean;nextCursor:string|null}}>('/memory/entries?'+queryString({status:filters.status,query:filters.query||undefined,type:filters.type||undefined,cursor,limit:50}));
-export const memoryEntry=(id:string)=>api<MemoryEntry>('/memory/entries/'+id);
+export const memoryEntry=(id:string)=>api<MemoryEntry>('/memory/entries/'+id+'?includeArchived=true');
 export const memoryHistory=(id:string)=>api<MemoryHistory>('/memory/entries/'+id+'/history');
 export const memoryEvidence=(id:string,revision:number,sourceId:string,signal?:AbortSignal)=>api<MemoryEvidence>(
  '/memory/entries/'+encodeURIComponent(id)+'/history/'+revision+'/evidence/'+encodeURIComponent(sourceId),{signal});
@@ -42,7 +42,7 @@ export const changeMemory=(id:string,input:{kind:'correct'|'supersede'|'refine';
 /** Owner only. confirm attests the statement exactly as written; review flags it as doubtful. */
 export const changeTrust=(id:string,input:{action:'confirm'|'review';expectedStateRevision:number;note?:string})=>
  mutate('/memory/entries/'+id+'/trust',{requestId:requestId(),...input});
-export const setWithdrawn=(id:string,withdraw:boolean,expectedStateRevision:number,reason:string)=>mutate('/memory/entries/'+id+(withdraw?'/withdraw':'/restore'),{expectedStateRevision,reason});
+export const setWithdrawn=(id:string,withdraw:boolean,expectedStateRevision:number,reason:string)=>mutate('/memory/entries/'+id+(withdraw?'/archive':'/restore'),{expectedStateRevision,reason});
 export const forgetMemory=(id:string,expectedStateRevision:number,dryRun:boolean)=>
  mutate<{exclusiveSources:number;sharedSourcesKept:number}>('/memory/entries/'+id+'/forget',{expectedStateRevision,confirm:'FORGET',dryRun});
 export const sceneList=(status:string)=>api<{items:Scene[]}>('/memory/scenes?'+queryString({status}));

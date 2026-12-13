@@ -39,7 +39,7 @@ memoryWebApi.get('/entries',async c=>{
   status:p.get('status')??undefined,type:p.get('type')??undefined,normativeForce:p.get('normativeForce')??undefined,
   query:p.get('query')??undefined,cursor:p.get('cursor')??undefined,limit:p.has('limit')?Number(p.get('limit')):undefined}));
 });
-memoryWebApi.get('/entries/:id',async c=>json(await readMemoryEntry(c.env,await access(c),entryId(c.req.param('id')))));
+memoryWebApi.get('/entries/:id',async c=>json(await readMemoryEntry(c.env,await access(c),entryId(c.req.param('id')),c.req.query('includeArchived')==='true')));
 memoryWebApi.get('/entries/:id/history',async c=>json(await memoryEntryHistory(c.env,await access(c),entryId(c.req.param('id')))));
 
 memoryWebApi.get('/entries/:id/history/:revision/evidence/:sourceId',async c=>json(await memoryEntryEvidence(
@@ -69,6 +69,7 @@ memoryWebApi.post('/entries/:id/change',async c=>{
  return json(await commitMemoryMutation(c.env,a,{mutationId:sourceId,operations:[{op:kind,targetId:id,...rest,sourceIds:[sourceId]}]}));
 });
 const stateInput=z.object({expectedStateRevision:z.number().int().min(1),reason:z.string().trim().min(1).max(500)}).strict();
+memoryWebApi.post('/entries/:id/archive',async c=>json(await withdrawMemoryEntry(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,stateInput))));
 memoryWebApi.post('/entries/:id/withdraw',async c=>json(await withdrawMemoryEntry(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,stateInput))));
 memoryWebApi.post('/entries/:id/restore',async c=>json(await restoreMemoryEntry(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,stateInput))));
 memoryWebApi.post('/entries/:id/forget',async c=>json(await forgetMemoryEntry(c.env,await access(c),entryId(c.req.param('id')),
@@ -84,7 +85,7 @@ export function memoryErrorStatus(code:string):400|401|403|404|409|413|422{
  if(code==='OWNER_REQUIRED'||code==='INSUFFICIENT_SCOPE'||code==='MEMORY_RECONSENT_REQUIRED')return 403;
  if(code==='PAYLOAD_TOO_LARGE')return 413;
  if(['STALE_REVISION','IDEMPOTENCY_CONFLICT','IDENTITY_CONFLICT','HISTORY_CONFLICT','SOURCE_ID_CONFLICT','SOURCE_FORGOTTEN',
-  'MEMORY_ALREADY_WITHDRAWN','MEMORY_NOT_WITHDRAWN','MEMORY_NOT_ACTIVE','MEMORY_TRUST_UNCHANGED','ALIAS_CYCLE','SNAPSHOT_CONFLICT','SNAPSHOT_CHANGED','STALE_CANDIDATES'].includes(code))return 409;
+  'ARCHIVE_STATUS_UNKNOWN','MEMORY_ALREADY_WITHDRAWN','MEMORY_NOT_WITHDRAWN','MEMORY_NOT_ACTIVE','MEMORY_TRUST_UNCHANGED','ALIAS_CYCLE','SNAPSHOT_CONFLICT','SNAPSHOT_CHANGED','STALE_CANDIDATES'].includes(code))return 409;
  if(code==='CANDIDATES_NOT_FOUND'||code==='MUTATION_NOT_FOUND'||code==='SCENE_NOT_FOUND')return 404;
  if(code==='CURATOR_OUTPUT_INVALID')return 422;
  if(code==='SNAPSHOT_TOO_LARGE')return 413;

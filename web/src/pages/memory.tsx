@@ -23,7 +23,7 @@ type Tab='entries'|'scenes'|'status';
 export function MemoryPage(){
  const [tab,setTab]=useState<Tab>('entries');
  return <div className="page workspace-page memory-page">
-  <PageTitle title="记忆" description="Agent 在对话中积累的长期记忆。它会自动维护，你只需在需要时纠正、撤回或遗忘。"/>
+  <PageTitle title="记忆" description="Agent 在对话中积累的长期记忆。它会自动维护，你只需在需要时纠正、归档或遗忘。"/>
   <SegmentedControl label="记忆视图" size="sm" value={tab} onChange={value=>setTab(value as Tab)}>
    <SegmentedControlItem value="entries" label="记忆"/><SegmentedControlItem value="scenes" label="场景与目标"/><SegmentedControlItem value="status" label="状态与备份"/>
   </SegmentedControl>
@@ -41,7 +41,7 @@ function EntriesView(){
  return <>
   <WorkspaceToolbar filters={<>
    <Selector label="状态" isLabelHidden size="sm" variant="secondary" value={status} onChange={setStatus}
-    options={[{value:'active',label:'当前有效'},{value:'retired',label:'已结束或历史'},{value:'withdrawn',label:'已撤回'},{value:'all',label:'全部'}]}/>
+    options={[{value:'active',label:'当前有效'},{value:'retired',label:'已结束或历史'},{value:'disputed',label:'有争议'},{value:'archived',label:'已归档'},{value:'all',label:'全部'}]}/>
    <Selector label="类型" isLabelHidden size="sm" variant="secondary" value={type||'all'} onChange={v=>setType(v==='all'?'':v)}
     options={[{value:'all',label:'全部类型'},...(Object.keys(TYPE_LABELS) as MemoryType[]).map(t=>({value:t,label:TYPE_LABELS[t]}))]}/>
   </>} search={<WorkspaceSearch label="搜索记忆" placeholder="搜索标题或内容…" value={search} onChange={setSearch}/>}
@@ -51,7 +51,7 @@ function EntriesView(){
    <div className="memory-list">{items.map(item=><ClickableCard key={item.id} label={item.title} className="memory-row" onClick={()=>setOpen(item)}>
     <div className="memory-row-head"><strong>{item.title}</strong><span className="memory-badges"><Badge label={TYPE_LABELS[item.type]}/>
      {item.freshness!=='verified'&&<Badge variant={item.freshness==='needs_review'?'error':'info'} label={FRESHNESS_LABELS[item.freshness]??item.freshness}/>}
-     {item.normativeForce!=='none'&&<Badge variant="warning" label={FORCE_LABELS[item.normativeForce]}/>}{item.status!=='active'&&<Badge label={{retired:'已结束',withdrawn:'已撤回',disputed:'有争议'}[item.status]??item.status}/>}</span></div>
+     {item.normativeForce!=='none'&&<Badge variant="warning" label={FORCE_LABELS[item.normativeForce]}/>}{item.status!=='active'&&<Badge label={{retired:'已结束',withdrawn:'已归档',disputed:'有争议'}[item.status]??item.status}/>}</span></div>
     <p className="muted small">{item.excerpt}</p><p className="muted small">{fmt(item.updatedAt)}</p>
    </ClickableCard>)}</div>}
   {list.hasNextPage&&<Button label="加载更多" variant="secondary" size="sm" isLoading={list.isFetchingNextPage} onClick={()=>void list.fetchNextPage()}/>}
@@ -125,7 +125,7 @@ function StatusView(){
  return <>{confirmation}
   {d.isError&&<ErrorText error={d.error}/>}
   {x&&<div className="memory-stats">
-   <div><span className="muted small">当前记忆</span><strong>{n(x.entries,'active')}</strong><span className="muted small">历史 {n(x.entries,'retired')} · 撤回 {n(x.entries,'withdrawn')}</span></div>
+   <div><span className="muted small">当前记忆</span><strong>{n(x.entries,'active')}</strong><span className="muted small">历史 {n(x.entries,'retired')} · 归档 {n(x.entries,'withdrawn')}</span></div>
    <div><span className="muted small">约束</span><strong>{n(x.constraints)}</strong><span className="muted small">禁止 {n(x.constraints,'must_not')}</span></div>
    <div><span className="muted small">待归纳消息</span><strong>{x.curation.unprocessedMessages}</strong><span className="muted small">最近提交 {x.curation.lastCommit?fmt(x.curation.lastCommit):'—'}</span></div>
    <div><span className="muted small">暂缓判断</span><strong>{n(x.curation.deferred,'open')}</strong><span className="muted small">会自动复评或放弃，无需处理</span></div>
