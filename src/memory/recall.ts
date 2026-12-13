@@ -2,7 +2,7 @@ import {z} from 'zod';
 import type {Env} from '../types.js';
 import {embed} from '../indexing.js';
 import {requireScope,scopeRead,assertScopeRow,q,sessionKey,type MemoryAccess} from './access.js';
-import {loadScenes,namedSceneCandidates,scenesForMemories,type SceneSummary} from './scenes.js';
+import {loadScenes,namedSceneCandidates,namedSceneQuery,matchNamedScenes,sceneFromRow,scenesForMemories,type SceneRow,type SceneSummary} from './scenes.js';
 import {memoryQueryProjection} from './indexing.js';
 import {recordPathsQuery} from '../record-paths.js';
 import {shortIdMap,displayId} from '../short-id.js';
@@ -109,12 +109,15 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
   return {memory,knowledge};
  })().catch(()=>undefined);
 
- // Explicit IDs win. Current named targets override previous session state.
+ // Common non-continuation queries resolve named scenes in the final hydration batch.
+ // Explicit/continuation lookups can depend on the session pointer and remain separate.
+ const simpleSceneLookup=!(input.sceneIds?.length)&&!CONTINUATION.test(input.query.trim());
+ const namedQuery=simpleSceneLookup?namedSceneQuery(env,a.scopeId,input.query):undefined;
  const sceneTask=(async()=>{
   let scenes:SceneSummary[]=[],choices:SceneSummary[]=[];
   const explicit=input.sceneIds??[],continuation=CONTINUATION.test(input.query.trim());
   if(explicit.length)scenes=await loadScenes(env,a.scopeId,"AND s.status<>'archived' AND s.id IN (SELECT value FROM json_each(?))",JSON.stringify(explicit));
-  else {
+  else if(!simpleSceneLookup){
    const named=await namedSceneCandidates(env,a.scopeId,input.query);
    if(named.length===1)scenes=named;
    else if(named.length>1)choices=named.slice(0,3);
@@ -178,7 +181,7 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
  const liveFrom=`json_each(?) h
     CROSS JOIN memory_entries e ON e.id=json_extract(h.value,'$.entry')
     CROSS JOIN memory_index_jobs j ON j.scope_id=e.scope_id AND j.entry_id=e.id`;
- const liveQuery=q(env,currentSelect(liveFrom,',h.value AS hit')+`
+ const liveQuery=q(env,currentSelect(liveFrom,',h.value AS hit, EXISTS(SELECT 1 FROM memory_scene_members sm WHERE sm.scope_id=e.scope_id AND sm.entry_id=e.id) AS has_scene')+`
     AND j.state='done' AND j.published_generation=json_extract(h.value,'$.gen')
     AND EXISTS(SELECT 1 FROM json_each(j.vector_ids) v WHERE v.value=json_extract(h.value,'$.id'))`,
     JSON.stringify(hits),a.scopeId);
@@ -187,12 +190,21 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
  const pathQuery=recordPathsQuery(env,[...knowledgeHits.keys()]);
  // Use a single D1 batch for final hydration and the revocation fence, rather
  // than separate cross-region round trips for Memory, Knowledge and scope.
- const [liveResult,literalResult,knowledgeResult,coreResult,constraintResult,fence,pathResult]=await env.DB.batch([
-  liveQuery,literalQuery(hits.length>0),knowledgeQuery,coreQuery,constraintQuery,scopeRead(env,a),pathQuery
+ const [liveResult,literalResult,knowledgeResult,coreResult,constraintResult,fence,pathResult,namedResult]=await env.DB.batch([
+  liveQuery,literalQuery(hits.length>0),knowledgeQuery,coreQuery,constraintQuery,scopeRead(env,a),pathQuery,...(namedQuery?[namedQuery]:[])
  ]);
  assertScopeRow(a,fence!.results[0] as {epoch:number;grant_ok:number|null}|undefined);
+ if(namedResult){
+  const matched=matchNamedScenes(input.query,(namedResult.results as SceneRow[]).map(sceneFromRow));
+  if(matched.length===1)sceneData.scenes=matched;
+  else if(matched.length>1)sceneData.choices=matched.slice(0,3);
+  const refs=[...new Set(sceneData.scenes.flatMap(s=>s.checkpoint?.constraintRefs??[]))];
+  if(refs.length){const [refResult,check]=await env.DB.batch([q(env,SELECT_CURRENT+" AND e.freshness='verified' AND e.normative_force<>'none' AND e.id IN (SELECT value FROM json_each(?))",a.scopeId,JSON.stringify(refs)),scopeRead(env,a)]);assertScopeRow(a,check!.results[0] as {epoch:number;grant_ok:number|null}|undefined);sceneData.refRows=refResult!.results as EntryRow[];}
+  mark('scenes');
+ }
  const core=coreResult!.results as EntryRow[],constraints=constraintResult!.results as EntryRow[];
- const live=liveResult!.results as (EntryRow&{hit:string})[];
+ const live=liveResult!.results as (EntryRow&{hit:string;has_scene:number})[];
+ const linkedEntries=new Set(live.filter(r=>r.has_scene).map(r=>r.id));
  const rows=new Map<string,EntryRow>();
  for(const row of live){const h=JSON.parse(row.hit) as typeof hits[number];scores.set(h.entry,Math.max(scores.get(h.entry)??0,h.score));rows.set(row.id,row);}
  if(live.length!==hits.length)degraded.push('stale_vector_filtered');
@@ -253,7 +265,7 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
  if(vectorBacked)memoryRows=memoryRows.filter(r=>{const s=scores.get(r.id)??0;return literalIds.has(r.id)||(s>=gates.memoryFloor&&s>=top-gates.memorySpread);});
  // Member hits suggest a possible scene, never auto-resume or inject its checkpoint.
  if(!sceneData.scenes.length&&!sceneData.choices.length&&!input.sceneIds?.length&&vectorBacked&&Date.now()<deadline){
-  const related=memoryRows.filter(r=>r.freshness==='verified'&&!literalIds.has(r.id)).map(r=>r.id).slice(0,12);
+  const related=memoryRows.filter(r=>r.freshness==='verified'&&!literalIds.has(r.id)).map(r=>r.id).slice(0,12).filter(id=>linkedEntries.has(id));
   if(related.length>=2){const [candidates,fence]=await Promise.all([scenesForMemories(env,a.scopeId,related),scopeRead(env,a).first<{epoch:number;grant_ok:number|null}>()]);assertScopeRow(a,fence??undefined);sceneData.choices=candidates;}
  }
  // must_not always applies. Other constraints are dropped only when clearly unrelated;

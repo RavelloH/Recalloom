@@ -94,3 +94,28 @@ test('0039 to 0040 backfills indexed live names without touching existing scene 
   assert.deepEqual(f.sql.prepare('PRAGMA foreign_key_check').all(),[]);
  }finally{f.sql.close();}
 });
+
+test('ordinary recall stays at two D1 round trips when ANN entries have no scene memberships',async()=>{
+ const f=memoryFixture();
+ try{
+  const ids:string[]=[];
+  for(let i=0;i<2;i++){
+   await f.source('perf-'+i,'A relevant cache detail '+i);
+   const id=(await f.create('perf-mut-'+i,'perf-'+i,'A relevant cache detail '+i,{title:'Cache detail '+i,cardinality:'none'})).items[0]!.id;ids.push(id);
+   f.sql.prepare("UPDATE memory_index_jobs SET state='done',published_generation=1,vector_ids=? WHERE entry_id=?").run(JSON.stringify(['m:'+id+':1:0']),id);
+  }
+  const env=f.env as any,db=env.DB;
+  let trips=0,statements=0,embeddings=0;
+  env.DB={prepare(sql:string){
+   const s=db.prepare(sql);
+   for(const key of ['all','first','run']){const fn=s[key].bind(s);s[key]=async()=>{if(!s.inBatch){trips++;statements++;}return fn();};}
+   return s;
+  },async batch(stmts:any[]){trips++;statements+=stmts.length;for(const s of stmts)s.inBatch=true;return db.batch(stmts);}};
+  env.AI={run:async()=>{embeddings++;return {data:[{embedding:Array(512).fill(0.1)}]};}};
+  env.MEMORY_VECTORIZE={query:async()=>({matches:ids.map(id=>({id:'m:'+id+':1:0',score:0.84,metadata:{scope:'owner',entry:id,gen:1}}))})};
+  const result=await contextSearch(f.env,f.owner,{query:'How does the cache work?'},{knowledge:false});
+  assert.equal(result.items.length,2);
+  assert.deepEqual(result.scenes,[]);assert.deepEqual(result.sceneChoices,[]);
+  assert.equal(embeddings,1);assert.equal(trips,2);assert.equal(statements,9);
+ }finally{f.sql.close();}
+});

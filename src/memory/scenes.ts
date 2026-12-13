@@ -14,7 +14,7 @@ export type NextItem=CheckpointItem&{status:'proposed'|'confirmed'};
 export type Checkpoint={approval:CheckpointItem|null;verified:CheckpointItem[];reported?:CheckpointItem[];next:NextItem[];constraintRefs:string[];resourceRefs:string[];stateRevision:number;updatedAt:string};
 export type SceneSummary={id:string;kind:'persistent'|'goal';name:string;description:string;status:string;goalStatus:string|null;externalRef:string|null;stateRevision:number;
  updatedAt:string;archivedFrom?:string|null;aliases?:string[];checkpoint:Checkpoint|null};
-type SceneRow={id:string;kind:'persistent'|'goal';name:string;description:string;status:string;goal_status:string|null;external_ref:string|null;state_revision:number;updated_at:string;
+export type SceneRow={id:string;kind:'persistent'|'goal';name:string;description:string;status:string;goal_status:string|null;external_ref:string|null;state_revision:number;updated_at:string;
  archived_from:string|null;aliases_json:string;approval_json:string|null;verified_json:string|null;reported_json:string|null;next_json:string|null;constraint_refs:string|null;resource_refs:string|null;cp_revision:number|null;cp_updated:string|null};
 const SELECT_SCENE=`SELECT s.id,s.kind,s.name,s.description,s.status,s.goal_status,s.external_ref,s.state_revision,s.updated_at,s.archived_from,s.aliases_json,
  c.approval_json,c.verified_json,c.reported_json,c.next_json,c.constraint_refs,c.resource_refs,c.state_revision AS cp_revision,c.updated_at AS cp_updated
@@ -263,11 +263,16 @@ export function sceneLookupTerms(text:string){
  for(let n=2;n<=12;n++)for(const w of cjk)for(let i=0;i+n<=Math.min(64,w.length)&&out.size<256;i++)add(w.slice(i,i+n));
  return [...out];
 }
-export async function namedSceneCandidates(env:Env,scopeId:string,text:string,recent:SceneSummary[]=[]){
+export function namedSceneQuery(env:Env,scopeId:string,text:string){
  const terms=sceneLookupTerms(text);
- if(!terms.length)return [];
- const found=terms.length?await loadScenes(env,scopeId,"AND s.status<>'archived' AND s.id IN (SELECT t.scene_id FROM json_each(?) j CROSS JOIN memory_scene_terms t ON t.scope_id=? AND t.term=j.value GROUP BY t.scene_id LIMIT 32) LIMIT 32",JSON.stringify(terms),scopeId):[];
+ return terms.length?q(env,SELECT_SCENE+" AND s.status<>'archived' AND s.id IN (SELECT t.scene_id FROM json_each(?) j CROSS JOIN memory_scene_terms t ON t.scope_id=? AND t.term=j.value GROUP BY t.scene_id LIMIT 32) LIMIT 32",scopeId,JSON.stringify(terms),scopeId):undefined;
+}
+export function matchNamedScenes(text:string,found:SceneSummary[],recent:SceneSummary[]=[]){
  return [...new Map([...found,...recent].map(s=>[s.id,s])).values()].filter(s=>s.status!=='archived'&&[s.name,...(s.aliases??[])].some(t=>sceneTermMatches(text,t))).slice(0,8);
+}
+export async function namedSceneCandidates(env:Env,scopeId:string,text:string,recent:SceneSummary[]=[]){
+ const query=namedSceneQuery(env,scopeId,text);if(!query)return [];
+ return matchNamedScenes(text,(await query.all<SceneRow>()).results.map(sceneFromRow),recent);
 }
 
 export const sceneHistoryInput=z.object({stream:z.enum(['scene','checkpoint']).default('scene'),beforeRevision:z.number().int().positive().optional(),limit:z.number().int().min(1).max(100).default(30)}).strict();
