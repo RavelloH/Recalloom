@@ -91,3 +91,28 @@ test('collisions abort the whole import; agents cannot export or import',async()
  await assert.rejects(importMemorySnapshot(f.env,agent,snapshot),err('OWNER_REQUIRED'));
  f.sql.close();target.sql.close();
 });
+
+test('incoming tombstones cannot coexist with live target rows or live bundle rows',async()=>{
+ const {f,secret}=await populated(),target=fixture(),race=fixture();
+ try{
+  const before=await exportMemorySnapshot(f.env,f.owner);
+  await importMemorySnapshot(target.env,target.owner,before,false);
+  await forgetMemoryEntry(f.env,f.owner,secret,{expectedStateRevision:1,confirm:'FORGET',dryRun:false});
+  const after=await exportMemorySnapshot(f.env,f.owner);
+  const preview=await importMemorySnapshot(target.env,target.owner,after);
+  assert.ok(preview.conflicts.some(c=>c.kind==='entry'&&c.id===secret));
+  assert.ok(preview.conflicts.some(c=>c.kind==='source'&&c.id==='s4'));
+  await assert.rejects(importMemorySnapshot(target.env,target.owner,after,false),err('SNAPSHOT_CONFLICT'));
+  assert.equal(target.count('memory_tombstones',"id='"+secret+"'"),0);
+  assert.equal((await readMemoryEntry(target.env,target.owner,secret)).content,'Secret');
+  const inconsistent=structuredClone(before);
+  inconsistent.data.tombstones.push(...after.data.tombstones);
+  const {sha256}=await import('../src/version.js');
+  inconsistent.sha256=await sha256(JSON.stringify(inconsistent.data));
+  await assert.rejects(importMemorySnapshot(race.env,race.owner,inconsistent),err('SNAPSHOT_INVALID'));
+  // Simulate a source being created after the preview but before the write transaction.
+  race.onBatch(()=>race.sql.prepare("INSERT INTO memory_sources(scope_id,id,actor_id,source_kind,basis,content,content_sha256,recorded_at) VALUES('owner','s4','test','manual','user-stated','race',?,'t')").run('a'.repeat(64)));
+  await assert.rejects(importMemorySnapshot(race.env,race.owner,after,false),err('SNAPSHOT_CHANGED'));
+  assert.equal(race.count('memory_tombstones',"id='s4'"),0);
+ }finally{f.sql.close();target.sql.close();race.sql.close();}
+});

@@ -107,7 +107,9 @@ async function verifyBundle(bundle:MemorySnapshot){
   if(bundle.format===MEMORY_SNAPSHOT_FORMAT&&scene.archived_from===undefined)bad('missing scene archive metadata');
   if(scene.aliases_json!==undefined){try{const aliases=JSON.parse(scene.aliases_json);if(!Array.isArray(aliases)||aliases.length>12||aliases.some(x=>typeof x!=='string'||x.trim().length<2||x.length>120))bad('invalid scene aliases');}catch{bad('invalid scene aliases');}}
  }
+ const sceneIds=new Set(d.scenes.map(s=>s.id));
  if(d.tombstones.some(t=>!['entry','source','scene'].includes(t.kind)))bad('invalid tombstone kind');
+ if(d.tombstones.some(t=>t.kind==='entry'?entries.has(t.id):t.kind==='source'?sources.has(t.id):sceneIds.has(t.id)))bad('live row also has a tombstone');
 
  const sceneMap=new Map(d.scenes.map(s=>[s.id,s])),cpMap=new Map(d.checkpoints.map(c=>[c.scene_id,c]));
  const flag=z.union([z.literal(0),z.literal(1)]).optional(),count=z.number().int().nonnegative().optional();
@@ -153,8 +155,11 @@ export async function importMemorySnapshot(env:Env,a:MemoryAccess,raw:unknown,dr
  const liveSceneIds=new Set(liveSceneRows.map(x=>x.id));
  const keepScenes=d.scenes.filter(x=>!deletedScenes.has(x.id)&&!liveSceneIds.has(x.id));
  const keepSceneIds=new Set(keepScenes.map(x=>x.id));
- const sceneTombstones=d.tombstones.filter(t=>t.kind==='scene').map(t=>t.id);
- if(sceneTombstones.length){const live=await q(env,'SELECT id FROM memory_scenes WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify(sceneTombstones)).all<{id:string}>();for(const x of live.results)conflicts.push({kind:'scene',id:x.id});}
+ const tombstoneIds=(kind:string)=>d.tombstones.filter(t=>t.kind===kind).map(t=>t.id);
+ const incomingTombstones=[['entry','memory_entries'],['source','memory_sources'],['scene','memory_scenes']] as const;
+ // A restore is additive, never a destructive synchronization. Refuse a bundle
+ // that would tombstone a live target row; explicit forgetting must occur first.
+ for(const [kind,table] of incomingTombstones){const ids=tombstoneIds(kind);if(ids.length){const live=await q(env,'SELECT id FROM '+table+' WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify(ids)).all<{id:string}>();for(const x of live.results)conflicts.push({kind,id:x.id});}}
  const forgottenSkipped={entries:0,sources:0};
  for(const s of d.sources)if(forgotten.has('source:'+s.id)){skipSources.add(s.id);forgottenSkipped.sources++;}
  const taintedEntries=new Set(d.evidence.filter(v=>skipSources.has(v.source_id)).map(v=>v.entry_id));
@@ -193,7 +198,7 @@ export async function importMemorySnapshot(env:Env,a:MemoryAccess,raw:unknown,dr
  const statements:D1PreparedStatement[]=[scopeGuard(env,a),
   guard(env,"NOT EXISTS(SELECT 1 FROM memory_tombstones WHERE scope_id=? AND kind='scene' AND id IN (SELECT value FROM json_each(?)))",S,JSON.stringify(keepScenes.map(x=>x.id))),
   guard(env,'NOT EXISTS(SELECT 1 FROM memory_scenes WHERE scope_id=? AND id IN (SELECT value FROM json_each(?)))',S,JSON.stringify(keepScenes.map(x=>x.id))),
-  guard(env,'NOT EXISTS(SELECT 1 FROM memory_scenes WHERE scope_id=? AND id IN (SELECT value FROM json_each(?)))',S,JSON.stringify(sceneTombstones)),
+  ...incomingTombstones.filter(([kind])=>tombstoneIds(kind).length>0).map(([kind,table])=>guard(env,'NOT EXISTS(SELECT 1 FROM '+table+' WHERE scope_id=? AND id IN (SELECT value FROM json_each(?)))',S,JSON.stringify(tombstoneIds(kind)))),
   // The target must not have forgotten anything we are about to write since the preview.
   guard(env,`NOT EXISTS(SELECT 1 FROM memory_tombstones t WHERE t.scope_id=? AND ((t.kind='entry' AND t.id IN (SELECT value FROM json_each(?)))
    OR (t.kind='source' AND t.id IN (SELECT value FROM json_each(?)))))`,S,JSON.stringify([...keep]),JSON.stringify(keepSources.map(s=>s.id)))];
@@ -206,13 +211,14 @@ export async function importMemorySnapshot(env:Env,a:MemoryAccess,raw:unknown,dr
  for(const x of keepScenes)statements.push(q(env,`INSERT OR IGNORE INTO memory_scenes(scope_id,id,kind,name,description,status,goal_status,external_ref,state_revision,created_at,updated_at,archived_from,aliases_json)
   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,S,x.id,x.kind,x.name,x.description,x.status,x.goal_status,x.external_ref,x.state_revision,x.created_at,x.updated_at,x.archived_from??null,x.aliases_json??'[]'));
  // Sources forgotten in the target (or in the bundle) take their quoted text with them.
- const forgottenSources=new Set([...skipSources].filter(id=>forgotten.has('source:'+id)).concat(d.tombstones.filter(t=>t.kind==='source').map(t=>t.id)));
+ const forgottenSources=new Set([...forgotten].filter(id=>id.startsWith('source:')).map(id=>id.slice(7)).concat(tombstoneIds('source')));
+ const forgottenEntries=new Set([...forgotten].filter(id=>id.startsWith('entry:')).map(id=>id.slice(6)).concat(tombstoneIds('entry')));
  const cites=(ids:unknown)=>Array.isArray(ids)&&ids.some(id=>forgottenSources.has(String(id)));
  const keepItems=(json:string)=>JSON.stringify((JSON.parse(json) as {sourceIds?:unknown}[]).filter(i=>!cites(i.sourceIds)));
  for(const x of d.checkpoints.filter(x=>keepSceneIds.has(x.scene_id))){
   const approval=x.approval_json&&!cites((JSON.parse(x.approval_json) as {sourceIds?:unknown}).sourceIds)?x.approval_json:null;
   statements.push(q(env,`INSERT OR IGNORE INTO memory_checkpoints(scope_id,scene_id,approval_json,verified_json,next_json,constraint_refs,resource_refs,source_ids,state_revision,updated_at,reported_json)
-  SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM memory_scenes WHERE scope_id=? AND id=?)`,S,x.scene_id,approval,keepItems(x.verified_json),keepItems(x.next_json),x.constraint_refs,x.resource_refs,
+  SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM memory_scenes WHERE scope_id=? AND id=?)`,S,x.scene_id,approval,keepItems(x.verified_json),keepItems(x.next_json),JSON.stringify((JSON.parse(x.constraint_refs) as string[]).filter(id=>!forgottenEntries.has(id)&&!taintedEntries.has(id))),x.resource_refs,
    JSON.stringify((JSON.parse(x.source_ids) as string[]).filter(id=>!forgottenSources.has(id))),x.state_revision,x.updated_at,keepItems(x.reported_json??'[]'),S,x.scene_id));
  }
  const membershipStatements=d.sceneMembers.filter(x=>keepSceneIds.has(x.scene_id)).map(x=>q(env,`INSERT OR IGNORE INTO memory_scene_members(scope_id,scene_id,entry_id,created_at)
