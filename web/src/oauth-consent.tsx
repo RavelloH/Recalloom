@@ -25,7 +25,7 @@ const SCOPE_TEXT:Record<OAuthScope,[string,string]>={
  'notes:read':['读取知识库','搜索、读取文档、任务及历史版本。'],
  'notes:write':['写入知识库','创建、编辑、移动和管理文档及任务。'],
  'memory:read':['读取记忆','读取正式记忆条目、有效期及审计历史。'],
- 'memory:write':['写入记忆','提交受证据约束的记忆更新，不能永久删除。']
+ 'memory:write':['管理记忆','允许主动创建、编辑和管理记忆；完整管理能力包括归档、恢复、永久删除及场景管理。']
 };
 const transport=document.getElementById('oauth-data');
 const data:ConsentData|null=transport?.dataset.consent?JSON.parse(transport.dataset.consent):null;
@@ -73,7 +73,7 @@ function Consent(){
      <div className="consent-presets" role="group" aria-label="权限预设">{(Object.keys(SCOPE_PRESETS) as Exclude<ScopePreset,'custom'>[]).map(value=>
       <Button key={value} size="sm" type="button" width="100%" label={PRESET_LABELS[value]} variant={preset===value?'primary':'secondary'} isDisabled={busy}
        aria-pressed={preset===value} onClick={()=>setScopes([...SCOPE_PRESETS[value]])}/>)}</div>
-     {memoryRequested&&<Banner status="info" container="section" title="客户端请求访问记忆" description="记忆包含关于你的长期信息。只有确认需要时才授予；写入记忆不能永久删除。"/>}
+     {memoryRequested&&<Banner status="info" container="section" title="客户端请求访问记忆" description="记忆包含关于你的长期信息。管理权限允许客户端改变或永久删除记忆；请仅授权信任的客户端。"/>}
      <div className="consent-scope-groups">{(['notes','memory'] as const).map(domain=><section className="consent-scope-group" key={domain} aria-label={domain==='notes'?'知识库权限':'记忆权限'}>
       <h3>{domain==='notes'?'知识库':'长期记忆'}</h3>
       {OAUTH_SCOPES.filter(scope=>scope.startsWith(domain+':')).map(scope=><div className="consent-scope" key={scope}>

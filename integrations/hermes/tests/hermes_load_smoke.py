@@ -40,7 +40,7 @@ provider.on_pre_compress([])
 provider.on_session_end([])
 provider.on_session_switch('smoke-2', parent_session_id='smoke', reset=False, reason='compression')
 provider.on_memory_write('add', 'memory', 'x', {'write_origin': 'tool'})
-assert [t['name'] for t in provider.get_tool_schemas()] == ['recalloom_memory_search', 'recalloom_remember']
+assert [t['name'] for t in provider.get_tool_schemas()] == ['recalloom_memory_search', 'recalloom_memory']
 assert provider._worker.run_once() == {'uploaded': 2, 'curated': 0}
 provider.shutdown()
 print(json.dumps({'loaded_from': str(found), 'subclass_of': 'agent.memory_provider.MemoryProvider', 'calls': fake.calls}))

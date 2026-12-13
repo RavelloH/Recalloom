@@ -24,7 +24,7 @@ import {MemoryError,type MemoryAccess} from './memory/access.js';
 import {readMemoryEntry} from './memory/store.js';
 import {contextSearch,contextSearchInput} from './memory/recall.js';
 import {listScenes,readScene} from './memory/scenes.js';
-import {commitMcpMemory,memoryCreateInput,memoryUpdateInput,memoryReinforceInput,memoryInvalidateInput,memorySceneListInput} from './memory/mcp-operations.js';
+import {commitMcpMemory,recordAgentMemory,memoryRecordInput,memoryCreateInput,memoryUpdateInput,memoryReinforceInput,memoryInvalidateInput,memorySceneListInput} from './memory/mcp-operations.js';
 import {collectionDescription,collectionDraftSchema,collectionInputSchema} from './collection-model.js';
 import {parseCollectionDescription} from './collection-parser.js';
 import {collectionResults,deleteCollection,getCollection,listCollections,resolveCollectionDraft,saveCollection} from './collections.js';
@@ -201,6 +201,7 @@ const toolSchemas={
   ]),
   manage_feed_state:z.object({id:uuid,state:feedStateInput}).strict(),
   memory_search:contextSearchInput,
+  memory_record:memoryRecordInput,
   memory_create:memoryCreateInput,
   memory_update:memoryUpdateInput,
   memory_reinforce:memoryReinforceInput,
@@ -311,6 +312,7 @@ const toolDefinitions:Record<RecalloomToolName,ToolDefinition>={
   }},
   manage_feed_state:{schema:toolSchemas.manage_feed_state,write:true,action:(env,actor,x)=>updateFeedState(env,x.id,x.state)},
   memory_search:{schema:toolSchemas.memory_search,write:false,area:'memory',action:async(env,actor,x,ctx)=>contextSearch(env,await ctx.memory(false),x,{knowledge:false})},
+  memory_record:{schema:toolSchemas.memory_record,write:true,area:'memory',action:async(env,actor,x,ctx)=>recordAgentMemory(env,await ctx.memory(true),x)},
   memory_create:{schema:toolSchemas.memory_create,write:true,area:'memory',action:async(env,actor,x,ctx)=>commitMcpMemory(env,await ctx.memory(true),'create',x)},
   memory_update:{schema:toolSchemas.memory_update,write:true,area:'memory',action:async(env,actor,x,ctx)=>commitMcpMemory(env,await ctx.memory(true),'update',x)},
   memory_reinforce:{schema:toolSchemas.memory_reinforce,write:true,area:'memory',action:async(env,actor,x,ctx)=>commitMcpMemory(env,await ctx.memory(true),'reinforce',x)},
@@ -354,7 +356,7 @@ const groupGuidance:Record<GroupName,{title:string;description:string;readOnly:b
  knowledge_query:{title:'Query knowledge',description:'Query paths, versions, tasks, tags, links, feeds, collections and archives. Use get_help({tool:"knowledge_query"}) for operations.',readOnly:true,destructive:false},
  knowledge_manage:{title:'Manage knowledge',description:'Create, organize and manage records, folders, tasks, tags, links, feeds and collections. Use get_help({tool:"knowledge_manage",operation:"create_record"}) for arguments.',readOnly:false,destructive:true},
  memory_query:{title:'Query Memory',description:'List memories, inspect history, and read scenes. Use get_help({tool:"memory_query"}) for operations.',readOnly:true,destructive:false},
- memory_manage:{title:'Manage Memory',description:'Create, update, reinforce and invalidate memories. Use get_help({tool:"memory_manage"}) for operations and exact arguments.',readOnly:false,destructive:true},
+ memory_manage:{title:'Manage Memory',description:'Record agent observations; create, update, reinforce and invalidate memories. Use get_help({tool:"memory_manage"}) for operations and exact arguments.',readOnly:false,destructive:true},
  maintenance:{title:'Maintenance',description:'Index diagnostics and maintenance, knowledge snapshot export/import. Use get_help({tool:"maintenance"}) for operations.',readOnly:false,destructive:true}
 };
 const isGroup=(name:string):name is GroupName=>Object.hasOwn(groups,name);

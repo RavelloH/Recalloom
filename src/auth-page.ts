@@ -40,7 +40,7 @@ export function consentForm(
     + box('notes:read', '读取知识库', '搜索、读取记录、任务及历史版本。')
     + box('notes:write', '写入知识库', '创建、编辑、移动及管理记录和任务。需要读取知识库。')
     + box('memory:read', '读取记忆', '读取正式记忆条目、有效期及审计历史。')
-    + box('memory:write', '写入记忆', '提交经证据约束的记忆更新。不能永久删除。需要读取记忆。')
+    + box('memory:write', '管理记忆', '允许客户端主动创建、编辑和管理记忆；完整管理能力包括归档、恢复、永久删除及场景管理。需要读取记忆。')
     + '</fieldset>';
   const publisher = clientDomain
     ? '<p>客户端域名：<strong>' + escapeHtml(clientDomain) + '</strong></p>'

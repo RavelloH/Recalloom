@@ -31,7 +31,7 @@ export function hasMemoryScope(scopes:readonly string[],write:boolean){
 
 /** OAuth client. Registers or refreshes the per-grant fence row; a grant that the owner
  * revoked stays revoked even if a stale token were somehow presented. */
-export async function oauthMemoryAccess(env:Env,auth:OAuthCaller,actorId:string,write:boolean):Promise<MemoryAccess>{
+export async function oauthMemoryAccess(env:Env,auth:OAuthCaller,actorId:string,write:boolean,managementVersion?:number):Promise<MemoryAccess>{
  const scopes=auth.scope??[];
  if(auth.userId!=='owner'||!hasMemoryScope(scopes,write))throw new MemoryError('INSUFFICIENT_SCOPE');
  const grantId=grantIdFromToken(auth.token);
@@ -51,7 +51,7 @@ export async function oauthMemoryAccess(env:Env,auth:OAuthCaller,actorId:string,
   // Avoid a D1 write per request on the free plan: touch at most hourly.
   await q(env,'UPDATE memory_grants SET capabilities=?,last_seen_at=? WHERE scope_id=? AND grant_id=? AND revoked_at IS NULL',capabilities,ts,OWNER_SCOPE,grantId).run();
  }
- return {scopeId:OWNER_SCOPE,scopeEpoch:epoch,actorId,grantId};
+ return {scopeId:OWNER_SCOPE,scopeEpoch:epoch,actorId,grantId,...(write&&managementVersion===2?{managementVersion:2}:{})};
 }
 
 /** Called when the owner revokes an OAuth grant, so in-flight Memory writes fail closed. */

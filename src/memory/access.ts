@@ -5,7 +5,11 @@ import {sha256} from '../version.js';
  * (src/memory/auth.ts). No HTTP/MCP route may build this from client-supplied fields.
  * `grantId` is set for OAuth clients: revoking that grant fences its in-flight writes
  * without disturbing other clients. Owner Web sessions have no grant. */
-export type MemoryAccess={scopeId:string;scopeEpoch:number;actorId:string;grantId?:string|null};
+export type MemoryAccess={scopeId:string;scopeEpoch:number;actorId:string;grantId?:string|null;managementVersion?:number};
+/** Capability comes exclusively from the authenticated grant's server-created properties. */
+export function requireMemoryManagement(a:MemoryAccess){
+ if(a.grantId&&a.managementVersion!==2)throw new MemoryError('MEMORY_RECONSENT_REQUIRED','Reconnect Recalloom and approve Memory management access.');
+}
 export class MemoryError extends Error{
  constructor(readonly code:string,message=code){super(message);this.name='MemoryError';}
 }

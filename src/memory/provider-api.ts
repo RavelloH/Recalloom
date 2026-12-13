@@ -8,7 +8,9 @@ import {readScene} from './scenes.js';
 import {memoryErrorStatus} from './web-routes.js';
 import {StorageError} from '../types.js';
 import {MCP_MAX_REQUEST_BODY_SIZE} from '../mcp-http.js';
-import {knowledgeCall,knowledgeHelp,knowledgeSearch} from '../provider-knowledge.js';
+import {knowledgeCall,knowledgeHelp,knowledgeSearch,boundResult} from '../provider-knowledge.js';
+import {runTool,toolInfo,TOOL_NAMES} from '../mcp.js';
+import type {RecalloomToolName} from '../mcp-guidance.js';
 
 /* Provider REST v1, served under the existing OAuth resource (/mcp/...), so Provider
  * tokens use the same audience and grants as MCP and never fall through to Web cookie
@@ -17,6 +19,9 @@ import {knowledgeCall,knowledgeHelp,knowledgeSearch} from '../provider-knowledge
 export const PROVIDER_PREFIX='/mcp/provider/v1/';
 export const PROVIDER_PROTOCOL='recalloom-provider-v1';
 const MAX_BODY=64_000;
+const activeMemoryCall=z.object({operation:z.string().min(1).max(64),args:z.record(z.string(),z.unknown()).default({})}).strict();
+const activeMemoryHelp=z.object({operation:z.string().min(1).max(64).optional()}).strict();
+const activeMemoryOperations=TOOL_NAMES.filter(n=>toolInfo(n).area==='memory');
 const headers={'cache-control':'no-store','x-content-type-options':'nosniff','content-type':'application/json; charset=utf-8'};
 const json=(value:unknown,status=200)=>new Response(JSON.stringify(value),{status,headers});
 const error=(code:string,status:number)=>json({code},status);
@@ -29,7 +34,7 @@ async function readJson(request:Request,max=MAX_BODY){
  try{return JSON.parse(text) as unknown;}catch{throw new MemoryError('INVALID_JSON');}
 }
 
-export async function handleProviderRequest(request:Request,env:Env,auth:OAuthCaller,actorId:string,onWrite?:()=>void):Promise<Response>{
+export async function handleProviderRequest(request:Request,env:Env,auth:OAuthCaller,actorId:string,onWrite?:()=>void,managementVersion?:number):Promise<Response>{
  const path=new URL(request.url).pathname.slice(PROVIDER_PREFIX.length);
  const scopes=auth.scope??[];
  try{
@@ -39,7 +44,8 @@ export async function handleProviderRequest(request:Request,env:Env,auth:OAuthCa
     memoryIndex:Boolean(env.MEMORY_VECTORIZE),knowledgeIndex:Boolean(env.VECTORIZE),
     limits:{maxBodyBytes:MAX_BODY,maxKnowledgeBodyBytes:MCP_MAX_REQUEST_BODY_SIZE,defaultBudgetTokens:2500,defaultDeadlineMs:1500},
     endpoints:['GET capabilities','POST context/search','POST interactions/append','POST mutations/candidates','POST mutations/commit','GET mutations/:id','GET scenes/:id',
-     'POST knowledge/search','POST knowledge/call','POST knowledge/help'],
+     'POST knowledge/search','POST knowledge/call','POST knowledge/help','POST memory/call','POST memory/help'],
+    memoryManagement:scopes.includes('memory:read')&&scopes.includes('memory:write')&&managementVersion===2,
     knowledge:{read:scopes.includes('notes:read'),write:scopes.includes('notes:read')&&scopes.includes('notes:write')}});
   }
   // Knowledge: the same tool definitions, scope checks and errors as MCP. Tool-level
@@ -50,6 +56,24 @@ export async function handleProviderRequest(request:Request,env:Env,auth:OAuthCa
   }
   if(path==='knowledge/help'&&request.method==='POST')return json(knowledgeHelp(scopes,await readJson(request)));
   if(path==='knowledge/search'&&request.method==='POST')return json(await knowledgeSearch(env,scopes,await readJson(request)));
+  // Deliberate host-agent operations use the same registry, not the Curator plan protocol.
+  if((path==='memory/call'||path==='memory/help')&&request.method==='POST'){
+   if(!scopes.includes('memory:read'))return error('INSUFFICIENT_SCOPE',403);
+   const allowed=(name:RecalloomToolName)=>!toolInfo(name).write||scopes.includes('memory:write')&&(name!=='memory_record'||managementVersion===2);
+   if(path==='memory/help'){
+    const input=activeMemoryHelp.parse(await readJson(request));
+    const visible=activeMemoryOperations.filter(allowed);
+    if(!input.operation)return json({operations:visible.map(name=>{const t=toolInfo(name);return {name,title:t.title,write:t.write,destructive:t.destructive};})});
+    const name=visible.find(n=>n===input.operation);
+    if(!name)return error('UNKNOWN_OPERATION',404);
+    const info=toolInfo(name);return json({operation:name,description:info.description,write:info.write,destructive:info.destructive,arguments:info.inputSchema});
+   }
+   const input=activeMemoryCall.parse(await readJson(request));
+   const name=activeMemoryOperations.find(n=>n===input.operation);
+   if(!name)return json({error:{code:'UNKNOWN_OPERATION',message:'Unknown Memory operation; use memory/help.',retryable:false}});
+   const outcome=boundResult(name,await runTool(env,scopes,actorId,name,input.args,{memory:write=>oauthMemoryAccess(env,auth,actorId,write,managementVersion),onWrite}));
+   return json(outcome.ok?{result:outcome.value}:{error:outcome.error});
+  }
   if(path==='context/search'&&request.method==='POST'){
    const access=await oauthMemoryAccess(env,auth,actorId,false);
    return json(await contextSearch(env,access,await readJson(request),{knowledge:scopes.includes('notes:read')}));

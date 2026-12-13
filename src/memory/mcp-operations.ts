@@ -1,10 +1,11 @@
 import {z} from 'zod';
 import type {Env} from '../types.js';
 import {sha256} from '../version.js';
-import {MemoryError,type MemoryAccess} from './access.js';
+import {MemoryError,requireMemoryManagement,type MemoryAccess} from './access.js';
 import {memoryTypes,normativeForces,memoryKeySchema,memoryOperationSchema} from './model.js';
 import {intervalSchema,instantSchema} from './time.js';
 import {registerMemorySource,commitMemoryMutation} from './store.js';
+import {containsCredential} from './evidence-policy.js';
 
 const requestId=z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).describe('Stable client-generated idempotency key; reuse for exact retries.');
 const evidenceText=z.string().trim().min(1).refine(s=>!s.includes('\u0000')&&new TextEncoder().encode(s).length<=16384,'Invalid evidence text')
@@ -34,4 +35,24 @@ export async function commitMcpMemory(env:Env,a:MemoryAccess,kind:'create'|'upda
  const operation=memoryOperationSchema.parse(op);
  await registerMemorySource(env,a,{id:sourceId,sourceKind:'interaction',basis:operation.op==='correct'?'user-corrected':'user-stated',content:evidenceText});
  return commitMemoryMutation(env,a,{mutationId:sourceId,operations:[operation]});
+}
+
+// Deliberate agent-authored data, never a user quote or trusted observation.
+export const memoryRecordInput=z.object({
+ requestId,type:z.enum(memoryTypes),title:z.string().trim().min(1).max(200),content,
+ source:z.enum(['observation','inference','external']).default('observation').describe('Agent observation/report, inference, or external information; all are unverified.'),
+ reference:z.string().trim().min(1).max(1000).optional(),
+ subjectId:memoryKeySchema.optional(),attributeKey:memoryKeySchema.optional(),qualifierKey:memoryKeySchema.optional(),
+ cardinality:z.enum(['multi','none']).default('none'),reason,time:intervalSchema.optional(),historical:z.boolean().default(false)
+}).strict();
+export async function recordAgentMemory(env:Env,a:MemoryAccess,raw:unknown){
+ requireMemoryManagement(a);
+ if(!a.grantId)throw new MemoryError('INSUFFICIENT_SCOPE');
+ const input=memoryRecordInput.parse(raw),{requestId,source,reference,...rest}=input;
+ const sourceId='agent:'+await sha256(JSON.stringify([a.grantId,requestId]));
+ const sourceText=rest.content+(reference?'\n\nReference: '+reference:'');
+ if(containsCredential(rest.title+'\n'+sourceText+'\n'+rest.reason)||new TextEncoder().encode(sourceText).length>16384)throw new MemoryError('INVALID_AGENT_MEMORY');
+ const operation=memoryOperationSchema.parse({op:'create',...rest,normativeForce:'none',sourceIds:[sourceId]});
+ await registerMemorySource(env,a,{id:sourceId,sourceKind:'interaction',basis:source==='inference'?'inferred':source==='external'?'external-reported':'assistant-reported',content:sourceText});
+ return commitMemoryMutation(env,a,{mutationId:sourceId,operations:[operation]},undefined,'agent-create');
 }

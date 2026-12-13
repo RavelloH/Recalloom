@@ -115,7 +115,7 @@ async function authorize(request:Request,env:Env):Promise<Response>{
       .bind(actorId,details.clientName.trim().slice(0,200)||'Unnamed Agent',new Date().toISOString()).run();
     const {redirectTo}=await oauth.completeAuthorization({
       request:approved.request,userId:'owner',metadata:{},scope:approved.request.scope,
-      props:{actorId,clientName:details.clientName.trim().slice(0,200)}
+      props:{actorId,clientName:details.clientName.trim().slice(0,200),...(approved.request.scope.includes('memory:write')?{memoryManagementVersion:2}:{})}
     });
     await env.OAUTH_KV.delete(attemptsKey);
     approved.headers.set('location',redirectTo);
@@ -133,10 +133,10 @@ function provider(env:Env,request:Request){
         const pathname=new URL(mcpRequest.url).pathname;
         const scopes=ctx.auth?.scope??[];
         if(pathname.startsWith(PROVIDER_PREFIX)){
-          const props=ctx.props&&typeof ctx.props==='object'?ctx.props as {actorId?:string}:{};
+          const props=ctx.props&&typeof ctx.props==='object'?ctx.props as {actorId?:string;memoryManagementVersion?:number}:{};
           // Knowledge writes through the Provider proxy wake the index scheduler like MCP writes.
           const response=await handleProviderRequest(mcpRequest,requestEnv,ctx.auth??{},'grant:'+String(props.actorId??'unknown'),
-            ()=>ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('Provider knowledge indexing failed',e))));
+            ()=>ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('Provider indexing failed',e))),props.memoryManagementVersion);
           // Provider commits register index jobs; wake the shared scheduler like Web writes do.
           if(mcpRequest.method==='POST'&&pathname.endsWith('/mutations/commit')&&response.status<400)
             ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('Memory indexing failed',e)));
@@ -145,10 +145,10 @@ function provider(env:Env,request:Request){
         if(pathname!=='/mcp')return new Response('Not Found',{status:404});
         // Knowledge-only, Memory-only and combined grants are all valid; tools check their own area.
         if(!scopes.includes('notes:read')&&!scopes.includes('memory:read'))return Response.json({error:'insufficient_scope'},{status:403});
-        const props=ctx.props&&typeof ctx.props==='object'?ctx.props as {actorId?:string;clientName?:string}:{};
+        const props=ctx.props&&typeof ctx.props==='object'?ctx.props as {actorId?:string;clientName?:string;memoryManagementVersion?:number}:{};
         if(props.actorId)ctx.waitUntil(rememberOAuthActor(requestEnv,props.actorId,ctx.auth?.clientId,props.clientName).catch(e=>console.error('Agent name sync failed',e)));
         const actor='grant:'+String(props.actorId??'unknown');
-        const memory=(write:boolean)=>oauthMemoryAccess(requestEnv,ctx.auth??{},actor,write);
+        const memory=(write:boolean)=>oauthMemoryAccess(requestEnv,ctx.auth??{},actor,write,props.memoryManagementVersion);
         return handleMcpRequest(name=>createMcpHandler(()=>createRecalloomServer(requestEnv,scopes,actor,()=>ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('MCP indexing failed',e))),name&&isMcpTool(name)?name:undefined,memory,true),{legacy:'stateless',maxRequestBodySize:MCP_MAX_REQUEST_BODY_SIZE}),mcpRequest);
       }
     },

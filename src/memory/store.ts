@@ -3,9 +3,9 @@ import type {Env} from '../types.js';
 import {sha256} from '../version.js';
 import {memoryIdSchema,memoryPlanSchema,effectiveNormativeForce,type MemoryOperation,type MemoryPlan,type NormativeForce} from './model.js';
 import {instantSchema,intervalSchema,unknownInterval,type Interval} from './time.js';
-import {MemoryError,now,q,guard,requireScope,scopeGuard,type MemoryAccess} from './access.js';
+import {MemoryError,now,q,guard,requireScope,scopeGuard,requireMemoryManagement,type MemoryAccess} from './access.js';
 import {enqueueMemoryIndex} from './indexing.js';
-import {attributedReport,evaluateOperation,type PolicyTarget} from './evidence-policy.js';
+import {attributedReport,evaluateOperation,containsCredential,type PolicyTarget} from './evidence-policy.js';
 export {MemoryError,type MemoryAccess} from './access.js';
 
 type Row={
@@ -111,8 +111,12 @@ const revision=(env:Env,a:MemoryAccess,id:string,sem:number,body:number,content:
  * Model input must be bound to a verified candidate/source range by the caller
  * before this service is exposed to automatic Curator writes.
  */
-export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown,extra?:(ts:string,items:ReceiptItem[])=>D1PreparedStatement[]):Promise<Receipt>{
- const plan=memoryPlanSchema.parse(input),digest=await sha256(JSON.stringify(plan));
+export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown,extra?:(ts:string,items:ReceiptItem[])=>D1PreparedStatement[],mode:'evidence'|'agent-create'='evidence'):Promise<Receipt>{
+ const plan=memoryPlanSchema.parse(input),digest=await sha256(JSON.stringify(mode==='evidence'?plan:{mode,plan}));
+ if(mode==='agent-create'){
+  requireMemoryManagement(a);
+  if(!a.grantId||plan.operations.some(o=>o.op!=='create'||o.cardinality==='single'||o.normativeForce!=='none'||containsCredential(o.title+'\n'+o.content+'\n'+(o.reason??''))))throw new MemoryError('INVALID_AGENT_MEMORY');
+ }
  await requireScope(env,a);
  const previous=await receipt(env,a,plan,digest);if(previous)return previous;
  const ids=plan.operations.flatMap(o=>'targetId'in o?[o.targetId]:[]);
@@ -142,9 +146,11 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown,
   const verifiedAt=sources.filter((s):s is SourceRow=>Boolean(s&&strong(s)))
     .map(s=>s.observed_at??s.recorded_at).sort().at(-1)??ts;
   if(op.op==='create'){
-   const decision=evaluateOperation(op,policySources);
-   if(!decision.ok)throw new MemoryError(decision.code);
-   const reported=decision.route==='report';
+   const agent=mode==='agent-create';
+   if(agent&&sources.some(s=>!s||s.actor_id!==a.actorId||!['assistant-reported','inferred','external-reported'].includes(s.basis)))throw new MemoryError('INVALID_EVIDENCE');
+   const decision=agent?null:evaluateOperation(op,policySources);
+   if(decision&&!decision.ok)throw new MemoryError(decision.code);
+   const reported=agent||decision?.route==='report';
    const id=crypto.randomUUID(),time=op.time??unknownInterval(),status=op.historical?'retired':'active';
    if(op.historical&&time.end.kind!=='known')throw new MemoryError('HISTORY_REQUIRES_END');
    const subjectId=canonical('subject',op.subjectId),attributeKey=canonical('attribute',op.attributeKey),qualifierKey=canonical('qualifier',op.qualifierKey);
@@ -152,9 +158,9 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown,
    const identity=op.cardinality==='single'&&subjectId&&attributeKey?
     await sha256(JSON.stringify([subjectId,attributeKey,qualifierKey])):null;
    const force=effectiveNormativeForce(op.type,op.normativeForce,op.title,op.content,reported);
-   const content=reported?attributedReport(op.content):op.content;
+   const content=agent?op.content:reported?attributedReport(op.content):op.content;
    const hash=await sha256(content),freshness=reported?'unverified':'verified';
-   const snapshot={type:op.type,title:op.title,subjectId,attributeKey,qualifierKey,cardinality:op.cardinality,normativeForce:force,status,time,freshness,evidence:decision.route};
+   const snapshot={type:op.type,title:op.title,subjectId,attributeKey,qualifierKey,cardinality:op.cardinality,normativeForce:force,status,time,freshness,evidence:agent?'agent':decision!.route,...(agent?{writeMode:'agent'}:{})};
    statements.push(...historyGuard(env,a.scopeId,identity,time),
     q(env,`INSERT INTO memory_entries(scope_id,id,type,title,subject_id,attribute_key,qualifier_key,identity_key,cardinality,normative_force,status,freshness,body_revision,semantic_revision,state_revision,created_at,updated_at,last_verified_at)
      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,1,1,?,?,?)`,a.scopeId,id,op.type,op.title,subjectId,attributeKey,qualifierKey,identity,op.cardinality,force,status,freshness,ts,ts,reported?null:verifiedAt),
@@ -179,7 +185,7 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown,
     // Repeated reports add evidence but never a verification time.
     statements.push(evidence(env,a,id,row.semantic_revision,novel,ts),
      q(env,`UPDATE memory_entries SET state_revision=state_revision+1,updated_at=?,
-      last_verified_at=CASE WHEN ? THEN last_verified_at ELSE MAX(COALESCE(last_verified_at,''),?) END WHERE scope_id=? AND id=?`,ts,reported?1:0,novelVerifiedAt,a.scopeId,id));
+      last_verified_at=CASE WHEN ? THEN last_verified_at ELSE MAX(COALESCE(last_verified_at,''),?) END WHERE scope_id=? AND id=?`,ts,(reported||row.freshness==='unverified')?1:0,novelVerifiedAt,a.scopeId,id));
    }
    items.push({id,op:op.op,stateRevision:row.state_revision+Number(novel.length>0),semanticRevision:row.semantic_revision,bodyRevision:row.body_revision,changed:novel.length>0});
    continue;

@@ -434,6 +434,13 @@ class KnowledgeServer(FakeServer):
                 raise self.fail[path].pop(0)
             return {'items': [{'id': '11111111-1111-4111-8111-111111111111', 'semanticRevision': 2}], 'knowledge': self.knowledge,
                     'rendered': '<recalloom-memory>\n- Atlas: 16GB\n</recalloom-memory>'}
+        if path.startswith('memory/'):
+            self.calls.append((method, path, body or {}))
+            if self.fail.get(path):
+                raise self.fail[path].pop(0)
+            if path == 'memory/help':
+                return {'operations': [{'name': 'memory_read', 'write': False}, {'name': 'memory_record', 'write': True}]}
+            return {'result': {'ok': body['operation']}}
         if path.startswith('knowledge/'):
             self.calls.append((method, path, body or {}))
             if self.fail.get(path):
@@ -489,7 +496,24 @@ class KnowledgeTests(unittest.TestCase):
         self.provider = RecalloomMemoryProvider(llm=lambda p: '', client=self.server, autostart=False)
         self.init('memory:read memory:write')
         self.assertNotIn('KNOWLEDGE', self.provider.system_prompt_block())
-        self.assertEqual([t['name'] for t in self.provider.get_tool_schemas()], ['recalloom_memory_search', 'recalloom_remember'])
+        self.assertEqual([t['name'] for t in self.provider.get_tool_schemas()], ['recalloom_memory_search', 'recalloom_memory'])
+
+    def test_active_memory_tool_uses_help_and_never_retries_possible_writes(self):
+        self.init('notes:read notes:write memory:read memory:write')
+        tools = [t['name'] for t in self.provider.get_tool_schemas()]
+        self.assertIn('recalloom_memory', tools)
+        self.assertNotIn('recalloom_remember', tools)
+        help_result = json.loads(self.provider.handle_tool_call('recalloom_memory', {'operation': 'help'}))
+        self.assertIn('operations', help_result)
+        self.server.fail['memory/call'] = [RecalloomError(0, 'NETWORK')]
+        out = json.loads(self.provider.handle_tool_call('recalloom_memory', {'operation': 'memory_record', 'args': {}}))
+        self.assertEqual(out['error'], 'OUTCOME_UNKNOWN')
+        self.assertEqual(self.server.paths().count('memory/call'), 1)
+        self.assertEqual(self.server.idempotent[-1], ('memory/call', False))
+        out = json.loads(self.provider.handle_tool_call('recalloom_memory', {'operation': 'memory_read', 'args': {'id': 'ac96d8c5'}}))
+        self.assertEqual(out, {'result': {'ok': 'memory_read'}})
+        self.assertEqual(self.server.idempotent[-1], ('memory/call', True))
+        self.assertEqual(self.server.paths().count('memory/help'), 1)
 
     def test_lost_write_reply_is_outcome_unknown_and_never_resent(self):
         self.init('notes:read notes:write memory:read memory:write')
