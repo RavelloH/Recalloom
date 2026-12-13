@@ -391,7 +391,7 @@ function sceneStatements(env:Env,a:MemoryAccess,session:string,plan:ScenePlan,su
   if(constraints.length)out.push(attachMembers(env,S,id,constraints,ts));
   last=id;
  }
- for(const id of existingIds)out.push(q(env,'UPDATE memory_scenes SET state_revision=state_revision+1,updated_at=? WHERE scope_id=? AND id=?',ts,S,id));
+ for(const id of new Set([...existingIds,...plan.attach.map(x=>sceneId(x.scene)),...plan.checkpoints.map(x=>sceneId(x.scene))]))out.push(q(env,'UPDATE memory_scenes SET state_revision=state_revision+1,updated_at=? WHERE scope_id=? AND id=?',ts,S,id));
  // The session remembers the scene it last worked on; it never assigns new memories by itself.
  if(last)out.push(q(env,'UPDATE memory_sessions SET current_scene_id=? WHERE scope_id=? AND id=?',last,S,session));
  return out;

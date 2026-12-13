@@ -218,8 +218,9 @@ export const TOOL_GUIDANCE={
  memory_scene_create:{title:'Create a memory scene',description:'Create an empty persistent project or goal with a stable requestId and description. Renewed Memory management consent required.',destructive:false},
  memory_scene_edit:{title:'Edit scene properties',description:'Rename, describe, replace aliases, archive or restore a scene, change goal status with current stateRevision. Restore with restore:true to recover the prior lifecycle, or explicitly choose active/dormant for legacy archives. Does not delete memories.',destructive:false},
  memory_scene_members:{title:'Manage scene members',description:'Add, remove or replace member memory IDs with current stateRevision. Removes relationships only; never deletes entries. A memory may belong to multiple scenes.',destructive:false},
- memory_scene_checkpoint:{title:'Edit scene checkpoint',description:'Patch or replace individual checkpoint fields. Use current scene and checkpoint revisions (null for new). May add proposed steps and verified constraint references; cannot invent approval or verified results. Omitted fields are retained; empty arrays clear fields.',destructive:false},
+ memory_scene_checkpoint:{title:'Edit scene checkpoint',description:'Patch or replace individual checkpoint fields. Use current scene and checkpoint revisions (null for new). May add agent-reported progress (unverified), proposed steps and verified constraint references; cannot invent approval or verified results. Omitted fields are retained; empty arrays clear fields.',destructive:false},
  memory_scene_list:{title:"List memory scenes",description:"List projects and goals with checkpoint summaries. Requires memory:read.",destructive:false},
+ memory_scene_history:{title:'Read scene or checkpoint revision history',description:'Read paginated metadata-only history (change flags, lifecycle and counts, no previous body text). Choose scene or checkpoint stream. Requires memory:read.',destructive:false},
  memory_scene_read:{title:"Read a memory scene",description:"Read a scene, checkpoint and member memory metadata. Requires memory:read.",destructive:false},
  memory_list:{
   title:'List formal memories',
@@ -237,6 +238,6 @@ export const TOOL_GUIDANCE={
   destructive:false
  }
 } as const;
-export const MEMORY_TOOLS=['memory_list','memory_read','memory_history','memory_search','memory_record','memory_archive','memory_restore','memory_edit','memory_forget','memory_create','memory_update','memory_reinforce','memory_invalidate','memory_scene_create','memory_scene_edit','memory_scene_members','memory_scene_checkpoint','memory_scene_forget','memory_scene_list','memory_scene_read'] as const satisfies readonly RecalloomToolName[];
+export const MEMORY_TOOLS=['memory_list','memory_read','memory_history','memory_search','memory_record','memory_archive','memory_restore','memory_edit','memory_forget','memory_create','memory_update','memory_reinforce','memory_invalidate','memory_scene_create','memory_scene_edit','memory_scene_members','memory_scene_checkpoint','memory_scene_forget','memory_scene_list','memory_scene_read','memory_scene_history'] as const satisfies readonly RecalloomToolName[];
 
 export type RecalloomToolName=keyof typeof TOOL_GUIDANCE;

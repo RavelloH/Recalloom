@@ -24,14 +24,14 @@ const rows={
  deferred:z.object({id:str,session_id:nstr,source_ids:str,reason:str,state:str,offered:int,created_at:str,updated_at:str}).strict(),
  scenes:z.object({id:str,kind:str,name:str,description:str,status:str,goal_status:nstr,external_ref:nstr,state_revision:int,created_at:str,updated_at:str,archived_from:z.enum(['active','dormant']).nullable().optional(),aliases_json:str.optional()}).strict(),
  sceneMembers:z.object({scene_id:str,entry_id:str,created_at:str}).strict(),
- checkpoints:z.object({scene_id:str,approval_json:nstr,verified_json:str,next_json:str,constraint_refs:str,resource_refs:str,source_ids:str,state_revision:int,updated_at:str}).strict(),
+ checkpoints:z.object({scene_id:str,approval_json:nstr,verified_json:str,next_json:str,constraint_refs:str,resource_refs:str,source_ids:str,state_revision:int,updated_at:str,reported_json:str.optional()}).strict(),
  evidence:z.object({entry_id:str,semantic_revision:int,source_id:str,recorded_at:str}).strict(),
  aliases:z.object({kind:str,alias:str,canonical:str,created_at:str}).strict(),
  tombstones:z.object({kind:str,id:str,forgotten_at:str}).strict(),
  events:z.object({entry_id:str,kind:str,actor_id:str,reason:str,recorded_at:str}).strict(),
  mutations:z.object({mutation_id:str,actor_id:str,payload_hash:str,receipt_json:str,committed_at:str}).strict()
 };
-const dataSchema=z.object(Object.fromEntries(Object.entries(rows).map(([k,v])=>[k,z.array(v)])) as {[K in keyof typeof rows]:z.ZodArray<typeof rows[K]>}).strict();
+const dataSchema=z.object(Object.fromEntries(Object.entries(rows).map(([k,v])=>[k,z.array(v)])) as {[K in keyof typeof rows]:z.ZodArray<typeof rows[K]>}).extend({sceneHistory:z.array(z.object({scene_id:str,stream:z.enum(['scene','checkpoint']),revision:int,recorded_at:str,change_json:str}).strict()).optional()}).strict();
 type SnapshotData=z.infer<typeof dataSchema>;
 const bundleSchema=z.object({format:z.enum(['recalloom-memory-snapshot-v1','recalloom-memory-snapshot-v2',MEMORY_SNAPSHOT_FORMAT]),exportedAt:str,scopeId:str,
  watermark:z.object({entries:int,latestUpdate:nstr}).strict(),sha256:z.string().regex(/^[0-9a-f]{64}$/),data:dataSchema}).strict();
@@ -48,12 +48,13 @@ const SELECTS:Record<keyof SnapshotData,string>={
  deferred:'SELECT id,session_id,source_ids,reason,state,offered,created_at,updated_at FROM memory_deferred WHERE scope_id=? ORDER BY id',
  scenes:'SELECT id,kind,name,description,status,goal_status,external_ref,state_revision,created_at,updated_at,archived_from,aliases_json FROM memory_scenes WHERE scope_id=? ORDER BY id',
  sceneMembers:'SELECT scene_id,entry_id,created_at FROM memory_scene_members WHERE scope_id=? ORDER BY scene_id,entry_id',
- checkpoints:'SELECT scene_id,approval_json,verified_json,next_json,constraint_refs,resource_refs,source_ids,state_revision,updated_at FROM memory_checkpoints WHERE scope_id=? ORDER BY scene_id',
+ checkpoints:'SELECT scene_id,approval_json,verified_json,next_json,constraint_refs,resource_refs,source_ids,state_revision,updated_at,reported_json FROM memory_checkpoints WHERE scope_id=? ORDER BY scene_id',
  evidence:'SELECT entry_id,semantic_revision,source_id,recorded_at FROM memory_evidence WHERE scope_id=? ORDER BY entry_id,semantic_revision,source_id',
  aliases:'SELECT kind,alias,canonical,created_at FROM memory_key_aliases WHERE scope_id=? ORDER BY kind,alias',
  tombstones:'SELECT kind,id,forgotten_at FROM memory_tombstones WHERE scope_id=? ORDER BY kind,id',
  events:'SELECT entry_id,kind,actor_id,reason,recorded_at FROM memory_events WHERE scope_id=? ORDER BY seq',
- mutations:'SELECT mutation_id,actor_id,payload_hash,receipt_json,committed_at FROM memory_mutations WHERE scope_id=? ORDER BY mutation_id'
+ mutations:'SELECT mutation_id,actor_id,payload_hash,receipt_json,committed_at FROM memory_mutations WHERE scope_id=? ORDER BY mutation_id',
+ sceneHistory:'SELECT scene_id,stream,revision,recorded_at,change_json FROM memory_scene_history WHERE scope_id=? ORDER BY scene_id,stream,revision'
 };
 const KEYS=Object.keys(SELECTS) as (keyof SnapshotData)[];
 const digest=(data:SnapshotData)=>sha256(JSON.stringify(data));
@@ -107,6 +108,22 @@ async function verifyBundle(bundle:MemorySnapshot){
   if(scene.aliases_json!==undefined){try{const aliases=JSON.parse(scene.aliases_json);if(!Array.isArray(aliases)||aliases.length>12||aliases.some(x=>typeof x!=='string'||x.trim().length<2||x.length>120))bad('invalid scene aliases');}catch{bad('invalid scene aliases');}}
  }
  if(d.tombstones.some(t=>!['entry','source','scene'].includes(t.kind)))bad('invalid tombstone kind');
+
+ const sceneMap=new Map(d.scenes.map(s=>[s.id,s])),cpMap=new Map(d.checkpoints.map(c=>[c.scene_id,c]));
+ const flag=z.union([z.literal(0),z.literal(1)]).optional(),count=z.number().int().nonnegative().optional();
+ const metadata=z.object({baseline:flag,status:z.enum(['active','dormant','archived']).optional(),goalStatus:z.enum(['proposed','active','paused','completed','cancelled']).nullable().optional(),
+  nameChanged:flag,descriptionChanged:flag,aliasesChanged:flag,externalRefChanged:flag,statusChanged:flag,goalStatusChanged:flag,memberCount:count,
+  approvalChanged:flag,verifiedChanged:flag,reportedChanged:flag,nextChanged:flag,constraintChanged:flag,resourceChanged:flag,approvalPresent:flag,
+  verifiedCount:count,reportedCount:count,nextCount:count,constraintCount:count,resourceCount:count}).strict();
+ const historyKeys=new Set<string>();
+ for(const h of d.sceneHistory??[]){
+  const max=h.stream==='scene'?sceneMap.get(h.scene_id)?.state_revision:cpMap.get(h.scene_id)?.state_revision,key=h.scene_id+'#'+h.stream+'#'+h.revision;
+  if(!max||h.revision<Math.max(1,max-99)||h.revision>max||historyKeys.has(key))bad('invalid scene history revision');
+  historyKeys.add(key);
+  try{metadata.parse(JSON.parse(h.change_json));}catch{bad('invalid scene history metadata');}
+ }
+ const reportedSchema=z.array(z.object({text:z.string().trim().min(1).max(1000),sourceIds:z.array(z.string()).max(20)}).strict()).max(8);
+ for(const c of d.checkpoints){if(c.reported_json===undefined)continue;try{const items=reportedSchema.parse(JSON.parse(c.reported_json));const refs=new Set(JSON.parse(c.source_ids) as string[]);if(items.some(i=>i.sourceIds.some(id=>!refs.has(id)||!sources.has(id))))bad('dangling reported progress source');}catch{bad('invalid reported progress');}}
  for(const s of d.sources)if(await sha256(s.content)!==s.content_sha256)bad('source content hash');
  for(const t of [d.assertions,d.evidence] as {entry_id:string}[][])
   for(const r of t)if(!entries.has(r.entry_id))bad('row without entry');
@@ -194,9 +211,9 @@ export async function importMemorySnapshot(env:Env,a:MemoryAccess,raw:unknown,dr
  const keepItems=(json:string)=>JSON.stringify((JSON.parse(json) as {sourceIds?:unknown}[]).filter(i=>!cites(i.sourceIds)));
  for(const x of d.checkpoints.filter(x=>keepSceneIds.has(x.scene_id))){
   const approval=x.approval_json&&!cites((JSON.parse(x.approval_json) as {sourceIds?:unknown}).sourceIds)?x.approval_json:null;
-  statements.push(q(env,`INSERT OR IGNORE INTO memory_checkpoints(scope_id,scene_id,approval_json,verified_json,next_json,constraint_refs,resource_refs,source_ids,state_revision,updated_at)
-  SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM memory_scenes WHERE scope_id=? AND id=?)`,S,x.scene_id,approval,keepItems(x.verified_json),keepItems(x.next_json),x.constraint_refs,x.resource_refs,
-   JSON.stringify((JSON.parse(x.source_ids) as string[]).filter(id=>!forgottenSources.has(id))),x.state_revision,x.updated_at,S,x.scene_id));
+  statements.push(q(env,`INSERT OR IGNORE INTO memory_checkpoints(scope_id,scene_id,approval_json,verified_json,next_json,constraint_refs,resource_refs,source_ids,state_revision,updated_at,reported_json)
+  SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM memory_scenes WHERE scope_id=? AND id=?)`,S,x.scene_id,approval,keepItems(x.verified_json),keepItems(x.next_json),x.constraint_refs,x.resource_refs,
+   JSON.stringify((JSON.parse(x.source_ids) as string[]).filter(id=>!forgottenSources.has(id))),x.state_revision,x.updated_at,keepItems(x.reported_json??'[]'),S,x.scene_id));
  }
  const membershipStatements=d.sceneMembers.filter(x=>keepSceneIds.has(x.scene_id)).map(x=>q(env,`INSERT OR IGNORE INTO memory_scene_members(scope_id,scene_id,entry_id,created_at)
   SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM memory_scenes WHERE scope_id=? AND id=?) AND EXISTS(SELECT 1 FROM memory_entries WHERE scope_id=? AND id=?)`,S,x.scene_id,x.entry_id,x.created_at,S,x.scene_id,S,x.entry_id));
@@ -221,6 +238,11 @@ export async function importMemorySnapshot(env:Env,a:MemoryAccess,raw:unknown,dr
  for(const ev of rowsOf(d.events))statements.push(q(env,'INSERT INTO memory_events(scope_id,entry_id,kind,actor_id,reason,recorded_at) VALUES(?,?,?,?,?,?)',S,ev.entry_id,ev.kind,ev.actor_id,ev.reason,ev.recorded_at));
  statements.push(q(env,"INSERT INTO memory_events(scope_id,entry_id,kind,actor_id,reason,recorded_at) SELECT ?,value,'restore',?,'snapshot import',? FROM json_each(?)",S,a.actorId,ts,JSON.stringify([...keep])));
  statements.push(...membershipStatements);
+ // A v3 bundle with history restores only absent scenes. Older bundles retain generated baselines.
+ const history=(d.sceneHistory??[]).filter(h=>keepSceneIds.has(h.scene_id));
+ const historyScenes=[...new Set(history.map(h=>h.scene_id))];
+ if(historyScenes.length)statements.push(q(env,"DELETE FROM memory_scene_history WHERE scope_id=? AND scene_id IN (SELECT value FROM json_each(?))",S,JSON.stringify(historyScenes)));
+ for(const h of history)statements.push(q(env,'INSERT INTO memory_scene_history(scope_id,scene_id,stream,revision,recorded_at,change_json) VALUES(?,?,?,?,?,?)',S,h.scene_id,h.stream,h.revision,h.recorded_at,h.change_json));
  // Vectors are not part of the backup; imported entries are re-embedded.
  for(const id of keep)statements.push(enqueueMemoryIndex(env,S,id,ts));
  try{await env.DB.batch(statements);}

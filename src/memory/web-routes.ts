@@ -9,7 +9,7 @@ import {memoryTypes,normativeForces,memoryKeySchema,memoryIdSchema} from './mode
 import {intervalSchema} from './time.js';
 import {MemoryError} from './access.js';
 import {exportMemorySnapshot,importMemorySnapshot} from './snapshot.js';
-import {listScenes,readScene,updateScene,forgetScene,createScene,editScene,manageSceneMembers,editSceneCheckpoint} from './scenes.js';
+import {listScenes,readScene,updateScene,forgetScene,createScene,editScene,manageSceneMembers,editSceneCheckpoint,sceneHistory} from './scenes.js';
 import {memoryDiagnostics} from './diagnostics.js';
 
 /* Owner Web API for Memory, mounted under /api/memory. The parent Web API middleware has
@@ -98,6 +98,7 @@ memoryWebApi.get('/scenes',async c=>{
  const p=new URL(c.req.url).searchParams;
  return json(await listScenes(c.env,await access(c),{status:p.get('status')??undefined,limit:p.has('limit')?Number(p.get('limit')):undefined}));
 });
+memoryWebApi.get('/scenes/:id/history',async c=>json(await sceneHistory(c.env,await access(c),entryId(c.req.param('id')),{...(c.req.query('stream')?{stream:c.req.query('stream')}:{}),...(c.req.query('beforeRevision')?{beforeRevision:Number(c.req.query('beforeRevision'))}:{}),...(c.req.query('limit')?{limit:Number(c.req.query('limit'))}:{})})));
 memoryWebApi.get('/scenes/:id',async c=>json(await readScene(c.env,await access(c),entryId(c.req.param('id')))));
 memoryWebApi.post('/scenes',async c=>json(await createScene(c.env,await access(c),await body(c.req.raw,z.unknown()))));
 memoryWebApi.post('/scenes/:id/edit',async c=>json(await editScene(c.env,await access(c),entryId(c.req.param('id')),await body(c.req.raw,z.unknown()))));

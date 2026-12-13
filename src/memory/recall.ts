@@ -261,7 +261,7 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
  const applicable=constraints.filter(r=>r.normative_force==='must_not'||r.normative_force==='must'||!vectorBacked||(scores.get(r.id)??0)>=gates.constraintFloor);
  // Constraints a resumed scene's checkpoint points at are applicable regardless of similarity.
  fill(sceneData.refRows,'scene',SHARES.scene);
- const sceneBlock=renderScenes(sceneData.scenes);used+=estimateTokens(sceneBlock);carry=Math.max(0,carry-estimateTokens(sceneBlock));
+ const sceneBlock=renderScenes(sceneData.scenes,Math.min(200,Math.floor(budget*0.1)));used+=estimateTokens(sceneBlock);carry=Math.max(0,carry-estimateTokens(sceneBlock));
  // Constraints: hard rules first, then those relevant to this turn, then recency.
  fill([...applicable].sort((x,y)=>(FORCE_ORDER[x.normative_force]!-FORCE_ORDER[y.normative_force]!)||((scores.get(y.id)??0)-(scores.get(x.id)??0))),'constraint',SHARES.constraint);
  fill(core,'core',SHARES.core);
@@ -295,12 +295,17 @@ export function trustLabel(t:RecallTrust){
 /** Neutralize the block delimiters and line structure inside stored text. */
 const safe=(text:string)=>text.replace(/<(\/?)recalloom-memory/gi,'＜$1recalloom-memory').replace(/\s*\n\s*/g,' ').replace(/^#+\s*/,'');
 /** Where each resumed scene stands. Approval is not permission; proposals are marked. */
-export function renderScenes(scenes:SceneSummary[]){
+export function renderScenes(scenes:SceneSummary[],reportedBudget=200){
+ let remainingReports=reportedBudget;
  return scenes.map(s=>{
   const cp=s.checkpoint,lines=[`## Scene: ${safe(s.name)}${s.kind==='goal'?' (goal: '+(s.goalStatus??'active')+')':''} (${s.id})`];
   if(s.externalRef)lines.push('- Task system: '+safe(s.externalRef)+' (the task system is authoritative for progress)');
   if(cp?.approval)lines.push('- Prior approval (not proof of execution or current authorization; confirm before acting): '+safe(cp.approval.text));
   for(const v of cp?.verified??[])lines.push('- Verified: '+safe(v.text));
+  const reports=cp?.reported??[];
+  let skipped=0;
+  for(const v of reports){const line='- Agent-reported progress (unverified; check before relying): '+safe(v.text),cost=estimateTokens(line)+1;if(cost>remainingReports){skipped++;continue;}lines.push(line);remainingReports-=cost;}
+  if(skipped){const hint='- Additional unverified reports omitted; read the scene for details.';const cost=estimateTokens(hint)+1;if(cost<=remainingReports){lines.push(hint);remainingReports-=cost;}}
   for(const n of cp?.next??[])lines.push((n.status==='confirmed'?'- Next step (user-confirmed): ':'- Next step (proposal only): ')+safe(n.text));
   return lines.join('\n');
  }).join('\n');

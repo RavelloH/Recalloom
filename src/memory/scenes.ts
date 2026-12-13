@@ -11,17 +11,17 @@ import {MemoryError,now,q,guard,requireScope,scopeGuard,batchOrExplain,requireMe
 
 export type CheckpointItem={text:string;sourceIds:string[]};
 export type NextItem=CheckpointItem&{status:'proposed'|'confirmed'};
-export type Checkpoint={approval:CheckpointItem|null;verified:CheckpointItem[];next:NextItem[];constraintRefs:string[];resourceRefs:string[];stateRevision:number;updatedAt:string};
+export type Checkpoint={approval:CheckpointItem|null;verified:CheckpointItem[];reported?:CheckpointItem[];next:NextItem[];constraintRefs:string[];resourceRefs:string[];stateRevision:number;updatedAt:string};
 export type SceneSummary={id:string;kind:'persistent'|'goal';name:string;description:string;status:string;goalStatus:string|null;externalRef:string|null;stateRevision:number;
  updatedAt:string;archivedFrom?:string|null;aliases?:string[];checkpoint:Checkpoint|null};
 type SceneRow={id:string;kind:'persistent'|'goal';name:string;description:string;status:string;goal_status:string|null;external_ref:string|null;state_revision:number;updated_at:string;
- archived_from:string|null;aliases_json:string;approval_json:string|null;verified_json:string|null;next_json:string|null;constraint_refs:string|null;resource_refs:string|null;cp_revision:number|null;cp_updated:string|null};
+ archived_from:string|null;aliases_json:string;approval_json:string|null;verified_json:string|null;reported_json:string|null;next_json:string|null;constraint_refs:string|null;resource_refs:string|null;cp_revision:number|null;cp_updated:string|null};
 const SELECT_SCENE=`SELECT s.id,s.kind,s.name,s.description,s.status,s.goal_status,s.external_ref,s.state_revision,s.updated_at,s.archived_from,s.aliases_json,
- c.approval_json,c.verified_json,c.next_json,c.constraint_refs,c.resource_refs,c.state_revision AS cp_revision,c.updated_at AS cp_updated
+ c.approval_json,c.verified_json,c.reported_json,c.next_json,c.constraint_refs,c.resource_refs,c.state_revision AS cp_revision,c.updated_at AS cp_updated
  FROM memory_scenes s LEFT JOIN memory_checkpoints c ON c.scope_id=s.scope_id AND c.scene_id=s.id WHERE s.scope_id=?`;
 export function sceneFromRow(r:SceneRow):SceneSummary{
  return {id:r.id,kind:r.kind,name:r.name,description:r.description,status:r.status,goalStatus:r.goal_status,externalRef:r.external_ref,stateRevision:r.state_revision,updatedAt:r.updated_at,archivedFrom:r.archived_from,aliases:JSON.parse(r.aliases_json),
-  checkpoint:r.cp_revision===null?null:{approval:r.approval_json?JSON.parse(r.approval_json):null,verified:JSON.parse(r.verified_json!),next:JSON.parse(r.next_json!),
+  checkpoint:r.cp_revision===null?null:{approval:r.approval_json?JSON.parse(r.approval_json):null,verified:JSON.parse(r.verified_json!),reported:JSON.parse(r.reported_json??'[]'),next:JSON.parse(r.next_json!),
    constraintRefs:JSON.parse(r.constraint_refs!),resourceRefs:JSON.parse(r.resource_refs!),stateRevision:r.cp_revision,updatedAt:r.cp_updated!}};
 }
 export async function loadScenes(env:Env,scopeId:string,where:string,...args:unknown[]){
@@ -76,10 +76,11 @@ export function patchCheckpoint(env:Env,scopeId:string,sceneId:string,expected:n
     verified_json=(SELECT json_group_array(json(value)) FROM (SELECT value,k FROM (SELECT value,k FROM (SELECT value,key AS k FROM json_each(verified_json) UNION ALL SELECT value,1000+key FROM json_each(?)) ORDER BY k DESC LIMIT 8) ORDER BY k)),
     next_json=CASE WHEN ? THEN ? ELSE next_json END,
     constraint_refs=(SELECT json_group_array(value) FROM (SELECT DISTINCT value FROM (SELECT value FROM json_each(constraint_refs) UNION SELECT value FROM json_each(?)))),
-    source_ids=(SELECT json_group_array(value) FROM (SELECT DISTINCT value FROM (SELECT value FROM json_each(source_ids) UNION SELECT value FROM json_each(?)) LIMIT 60)),
+    source_ids=(SELECT json_group_array(value) FROM (SELECT DISTINCT value FROM (SELECT value FROM json_each(source_ids) UNION SELECT value FROM json_each(?)))),
     state_revision=state_revision+?,updated_at=? WHERE scope_id=? AND scene_id=?`,
    patch.approval!==undefined?1:0,patch.approval?JSON.stringify(patch.approval):null,JSON.stringify(patch.verified??[]),
    patch.next!==undefined?1:0,JSON.stringify(patch.next??[]),JSON.stringify(patch.constraintRefs??[]),JSON.stringify(patch.sourceIds),fresh?0:1,ts,scopeId,sceneId),
+  q(env,`UPDATE memory_checkpoints SET source_ids=(SELECT json_group_array(DISTINCT j.value) FROM json_tree(json_array(json(approval_json),json(verified_json),json(reported_json),json(next_json))) j WHERE j.type='text' AND j.path LIKE '%.sourceIds') WHERE scope_id=? AND scene_id=?`,scopeId,sceneId),
   q(env,'UPDATE memory_scenes SET updated_at=?,status=CASE WHEN status=\'dormant\' THEN \'active\' ELSE status END WHERE scope_id=? AND id=?',ts,scopeId,sceneId)
  ];
 }
@@ -120,7 +121,7 @@ export const sceneMembersInput=z.object({expectedStateRevision:sceneRevision,mod
 const checkpointItemInput=z.object({text:z.string().trim().min(1).max(1000),sourceIds:z.array(memoryIdSchema).max(20)}).strict();
 const nextItemInput=checkpointItemInput.extend({status:z.enum(['proposed','confirmed'])});
 export const sceneCheckpointInput=z.object({expectedStateRevision:sceneRevision,expectedCheckpointRevision:sceneRevision.nullable(),
- approval:checkpointItemInput.nullable().optional(),verified:z.array(checkpointItemInput).max(8).optional(),next:z.array(nextItemInput).max(8).optional(),
+ approval:checkpointItemInput.nullable().optional(),verified:z.array(checkpointItemInput).max(8).optional(),reported:z.array(checkpointItemInput).max(8).optional(),next:z.array(nextItemInput).max(8).optional(),
  constraintRefs:z.array(sceneUuid).max(30).optional(),resourceRefs:z.array(z.string().max(300)).max(30).optional()}).strict();
 
 const sceneGuard=(env:Env,a:MemoryAccess,id:string,revision:number)=>guard(env,'EXISTS(SELECT 1 FROM memory_scenes WHERE scope_id=? AND id=? AND state_revision=?)',a.scopeId,id,revision);
@@ -187,7 +188,7 @@ export async function editSceneCheckpoint(env:Env,a:MemoryAccess,id:string,raw:u
  if(Object.keys(x).length===2)throw new MemoryError('INVALID_ARGUMENT','Nothing to change');
  if((old?.stateRevision??null)!==x.expectedCheckpointRevision)throw new MemoryError('STALE_REVISION');
  const approval=x.approval===undefined?old?.approval??null:x.approval;
- const verified=x.verified??old?.verified??[],next=x.next??old?.next??[];
+ const verified=x.verified??old?.verified??[],reported=x.reported??old?.reported??[],next=x.next??old?.next??[];
  const constraints=[...new Set(x.constraintRefs??old?.constraintRefs??[])],resources=[...new Set(x.resourceRefs??old?.resourceRefs??[])];
  const equal=(a:unknown,b:unknown)=>JSON.stringify(a)===JSON.stringify(b);
  const subset=(items:unknown[],prior:unknown[])=>items.every(v=>prior.some(p=>equal(p,v)));
@@ -196,15 +197,15 @@ export async function editSceneCheckpoint(env:Env,a:MemoryAccess,id:string,raw:u
  if(approval&&!equal(approval,old?.approval)||!subset(verified,old?.verified??[])||!subset(next.filter(n=>n.status==='confirmed'),old?.next??[]))
   throw new MemoryError('EVIDENCE_REQUIRED','New approval, confirmed next steps and verified progress require the evidence-based path.');
  if(a.grantId&&!subset(resources,old?.resourceRefs??[]))throw new MemoryError('INSUFFICIENT_SCOPE','Adding external resource references requires owner management.');
- if(next.some(n=>containsCredential(n.text)))throw new MemoryError('INVALID_ARGUMENT');
- const sources=[...new Set([...(approval?[approval]:[]),...verified,...next].flatMap(v=>v.sourceIds))];
- if(sources.length>60)throw new MemoryError('INVALID_ARGUMENT','Too many checkpoint sources');
+ if([...next,...reported].some(n=>containsCredential(n.text)))throw new MemoryError('INVALID_ARGUMENT');
+ const sources=[...new Set([...(approval?[approval]:[]),...verified,...reported,...next].flatMap(v=>v.sourceIds))];
+ if(sources.length>500)throw new MemoryError('INVALID_ARGUMENT','Too many checkpoint sources');
  const ts=now(),revision=old?old.stateRevision+1:1;
  const statements=[scopeGuard(env,a),sceneGuard(env,a,id,x.expectedStateRevision),
   guard(env,old?'EXISTS(SELECT 1 FROM memory_checkpoints WHERE scope_id=? AND scene_id=? AND state_revision=?)':'NOT EXISTS(SELECT 1 FROM memory_checkpoints WHERE scope_id=? AND scene_id=?)',...(old?[a.scopeId,id,old.stateRevision]:[a.scopeId,id])),
   guard(env,"(SELECT count(*) FROM memory_sources WHERE scope_id=? AND id IN (SELECT value FROM json_each(?)))=?",a.scopeId,JSON.stringify(sources),sources.length),
   guard(env,"(SELECT count(*) FROM memory_entries WHERE scope_id=? AND status='active' AND freshness='verified' AND normative_force<>'none' AND id IN (SELECT value FROM json_each(?)))=?",a.scopeId,JSON.stringify(constraints),constraints.length),
-  q(env,'INSERT INTO memory_checkpoints(scope_id,scene_id,approval_json,verified_json,next_json,constraint_refs,resource_refs,source_ids,state_revision,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_id,scene_id) DO UPDATE SET approval_json=excluded.approval_json,verified_json=excluded.verified_json,next_json=excluded.next_json,constraint_refs=excluded.constraint_refs,resource_refs=excluded.resource_refs,source_ids=excluded.source_ids,state_revision=excluded.state_revision,updated_at=excluded.updated_at',a.scopeId,id,approval?JSON.stringify(approval):null,JSON.stringify(verified),JSON.stringify(next),JSON.stringify(constraints),JSON.stringify(resources),JSON.stringify(sources),revision,ts),
+  q(env,'INSERT INTO memory_checkpoints(scope_id,scene_id,approval_json,verified_json,reported_json,next_json,constraint_refs,resource_refs,source_ids,state_revision,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_id,scene_id) DO UPDATE SET approval_json=excluded.approval_json,verified_json=excluded.verified_json,reported_json=excluded.reported_json,next_json=excluded.next_json,constraint_refs=excluded.constraint_refs,resource_refs=excluded.resource_refs,source_ids=excluded.source_ids,state_revision=excluded.state_revision,updated_at=excluded.updated_at',a.scopeId,id,approval?JSON.stringify(approval):null,JSON.stringify(verified),JSON.stringify(reported),JSON.stringify(next),JSON.stringify(constraints),JSON.stringify(resources),JSON.stringify(sources),revision,ts),
   q(env,'UPDATE memory_scenes SET state_revision=state_revision+1,updated_at=? WHERE scope_id=? AND id=?',ts,a.scopeId,id)];
  await sceneBatch(env,a,statements);
  return readScene(env,a,id);
@@ -259,4 +260,14 @@ export async function namedSceneCandidates(env:Env,scopeId:string,text:string,re
  if(!terms.length)return [];
  const found=terms.length?await loadScenes(env,scopeId,"AND s.status<>'archived' AND s.id IN (SELECT t.scene_id FROM json_each(?) j CROSS JOIN memory_scene_terms t ON t.scope_id=? AND t.term=j.value GROUP BY t.scene_id LIMIT 32) LIMIT 32",JSON.stringify(terms),scopeId):[];
  return [...new Map([...found,...recent].map(s=>[s.id,s])).values()].filter(s=>s.status!=='archived'&&[s.name,...(s.aliases??[])].some(t=>sceneTermMatches(text,t))).slice(0,8);
+}
+
+export const sceneHistoryInput=z.object({stream:z.enum(['scene','checkpoint']).default('scene'),beforeRevision:z.number().int().positive().optional(),limit:z.number().int().min(1).max(100).default(30)}).strict();
+export async function sceneHistory(env:Env,a:MemoryAccess,id:string,raw:unknown){
+ const input=sceneHistoryInput.parse(raw);await requireScope(env,a);
+ const exists=await q(env,'SELECT 1 AS found FROM memory_scenes WHERE scope_id=? AND id=?',a.scopeId,id).first();
+ if(!exists)throw new MemoryError('SCENE_NOT_FOUND');
+ const rows=(await q(env,'SELECT revision,recorded_at,change_json FROM memory_scene_history WHERE scope_id=? AND scene_id=? AND stream=? AND revision<? ORDER BY revision DESC LIMIT ?',a.scopeId,id,input.stream,input.beforeRevision??Number.MAX_SAFE_INTEGER,input.limit+1).all<{revision:number;recorded_at:string;change_json:string}>()).results;
+ const page=rows.slice(0,input.limit);
+ return {id,stream:input.stream,retention:100,items:page.map(r=>({revision:r.revision,recordedAt:r.recorded_at,change:JSON.parse(r.change_json)})),nextBeforeRevision:rows.length>input.limit?page.at(-1)!.revision:null};
 }

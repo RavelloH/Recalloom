@@ -148,10 +148,10 @@ export async function forgetMemoryEntry(env:Env,a:MemoryAccess,id:string,raw:unk
  // Checkpoints may quote the forgotten evidence: drop items citing exclusive sources and
  // references to this entry, under CAS on each checkpoint's revision.
  const gone=new Set(exclusive);
- const checkpoints=(await q(env,`SELECT scene_id,approval_json,verified_json,next_json,constraint_refs,source_ids,state_revision FROM memory_checkpoints c
+ const checkpoints=(await q(env,`SELECT scene_id,approval_json,verified_json,reported_json,next_json,constraint_refs,source_ids,state_revision FROM memory_checkpoints c
   WHERE c.scope_id=? AND (EXISTS(SELECT 1 FROM json_each(c.source_ids) j WHERE j.value IN (SELECT value FROM json_each(?)))
    OR EXISTS(SELECT 1 FROM json_each(c.constraint_refs) j WHERE j.value=?))`,a.scopeId,JSON.stringify(exclusive),id)
-  .all<{scene_id:string;approval_json:string|null;verified_json:string;next_json:string;constraint_refs:string;source_ids:string;state_revision:number}>()).results;
+  .all<{scene_id:string;approval_json:string|null;verified_json:string;reported_json:string;next_json:string;constraint_refs:string;source_ids:string;state_revision:number}>()).results;
  const members=(await q(env,'SELECT scene_id FROM memory_scene_members WHERE scope_id=? AND entry_id=? ORDER BY scene_id',a.scopeId,id).all<{scene_id:string}>()).results.map(x=>x.scene_id);
  const deferred=(await q(env,"SELECT id FROM memory_deferred WHERE scope_id=? AND EXISTS(SELECT 1 FROM json_each(source_ids) j WHERE j.value IN (SELECT value FROM json_each(?))) ORDER BY id",a.scopeId,JSON.stringify(exclusive)).all<{id:string}>()).results.map(x=>x.id);
  const cpVersions=checkpoints.map(c=>[c.scene_id,c.state_revision]).sort((x,y)=>String(x[0]).localeCompare(String(y[0])));
@@ -167,8 +167,8 @@ export async function forgetMemoryEntry(env:Env,a:MemoryAccess,id:string,raw:unk
  const scrub=checkpoints.flatMap(c=>{
   const approval=c.approval_json?JSON.parse(c.approval_json) as {sourceIds?:string[]}:null;
   return [guard(env,'EXISTS(SELECT 1 FROM memory_checkpoints WHERE scope_id=? AND scene_id=? AND state_revision=?)',a.scopeId,c.scene_id,c.state_revision),
-   q(env,`UPDATE memory_checkpoints SET approval_json=?,verified_json=?,next_json=?,constraint_refs=?,source_ids=?,state_revision=state_revision+1,updated_at=?
-    WHERE scope_id=? AND scene_id=?`,approval&&clean([approval]).length?c.approval_json:null,JSON.stringify(clean(JSON.parse(c.verified_json))),
+   q(env,`UPDATE memory_checkpoints SET approval_json=?,verified_json=?,reported_json=?,next_json=?,constraint_refs=?,source_ids=?,state_revision=state_revision+1,updated_at=?
+    WHERE scope_id=? AND scene_id=?`,approval&&clean([approval]).length?c.approval_json:null,JSON.stringify(clean(JSON.parse(c.verified_json))),JSON.stringify(clean(JSON.parse(c.reported_json))),
     JSON.stringify(clean(JSON.parse(c.next_json))),JSON.stringify((JSON.parse(c.constraint_refs) as string[]).filter(r=>r!==id)),
     JSON.stringify((JSON.parse(c.source_ids) as string[]).filter(s=>!gone.has(s))),ts,a.scopeId,c.scene_id)];
  });
@@ -180,7 +180,6 @@ export async function forgetMemoryEntry(env:Env,a:MemoryAccess,id:string,raw:unk
   guard(env,"NOT EXISTS(SELECT 1 FROM memory_checkpoints c WHERE c.scope_id=? AND (EXISTS(SELECT 1 FROM json_each(c.source_ids) j WHERE j.value IN (SELECT value FROM json_each(?))) OR EXISTS(SELECT 1 FROM json_each(c.constraint_refs) j WHERE j.value=?)) AND c.scene_id NOT IN (SELECT value FROM json_each(?)))",a.scopeId,JSON.stringify(exclusive),id,JSON.stringify(checkpoints.map(c=>c.scene_id))),
   guard(env,"(SELECT count(*) FROM memory_deferred WHERE scope_id=? AND EXISTS(SELECT 1 FROM json_each(source_ids) j WHERE j.value IN (SELECT value FROM json_each(?))))=? AND NOT EXISTS(SELECT 1 FROM memory_deferred WHERE scope_id=? AND EXISTS(SELECT 1 FROM json_each(source_ids) j WHERE j.value IN (SELECT value FROM json_each(?))) AND id NOT IN (SELECT value FROM json_each(?)))",a.scopeId,JSON.stringify(exclusive),deferred.length,a.scopeId,JSON.stringify(exclusive),JSON.stringify(deferred)),
   ...scrub,
-  q(env,'UPDATE memory_scenes SET state_revision=state_revision+1,updated_at=? WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))',ts,a.scopeId,JSON.stringify([...new Set([...members,...checkpoints.map(c=>c.scene_id)])])),
   // Earlier withdraw/restore reasons are free text; deferred items quote the evidence.
   q(env,'DELETE FROM memory_events WHERE scope_id=? AND entry_id=?',a.scopeId,id),
   q(env,'DELETE FROM memory_deferred WHERE scope_id=? AND EXISTS(SELECT 1 FROM json_each(source_ids) j WHERE j.value IN (SELECT value FROM json_each(?)))',a.scopeId,JSON.stringify(exclusive)),
@@ -189,6 +188,7 @@ export async function forgetMemoryEntry(env:Env,a:MemoryAccess,id:string,raw:unk
   // Evidence must go before entries (revisions cascade) and before exclusive sources (RESTRICT).
   q(env,'DELETE FROM memory_evidence WHERE scope_id=? AND entry_id=?',a.scopeId,id),
   q(env,'DELETE FROM memory_entries WHERE scope_id=? AND id=?',a.scopeId,id),
+  q(env,'UPDATE memory_scenes SET state_revision=state_revision+1,updated_at=? WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))',ts,a.scopeId,JSON.stringify([...new Set([...members,...checkpoints.map(c=>c.scene_id)])])),
   q(env,`DELETE FROM memory_sources WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))
    AND NOT EXISTS(SELECT 1 FROM memory_evidence v WHERE v.scope_id=memory_sources.scope_id AND v.source_id=memory_sources.id)`,a.scopeId,JSON.stringify(exclusive)),
   q(env,"INSERT OR IGNORE INTO memory_tombstones(scope_id,kind,id,forgotten_at) VALUES(?,'entry',?,?)",a.scopeId,id,ts),

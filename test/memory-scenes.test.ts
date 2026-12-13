@@ -96,7 +96,7 @@ test('scenes survive backup and restore; forgetting a scene removes its checkpoi
  assert.equal(restored.name,'博客迁移');assert.equal(restored.memories,1);assert.equal(restored.checkpoint!.approval!.text,'先做设计');
  const [scene]=(await listScenes(f.env,f.owner,{})).items;
  await assert.rejects(updateScene(f.env,f.owner,scene!.id,{expectedStateRevision:1,goalStatus:'nonsense'}));
- await forgetScene(f.env,f.owner,scene!.id,{expectedStateRevision:1,confirm:'FORGET'});
+ await forgetScene(f.env,f.owner,scene!.id,{expectedStateRevision:scene!.stateRevision,confirm:'FORGET'});
  assert.equal(f.count('memory_checkpoints'),0);assert.equal(f.count('memory_scene_members'),0);
  assert.equal(f.sql.prepare('SELECT current_scene_id FROM memory_sessions').get()!.current_scene_id,null);
  assert.equal(f.count('memory_entries'),1,'member memories are kept');

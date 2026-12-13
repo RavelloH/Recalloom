@@ -88,6 +88,7 @@ test('0039 to 0040 backfills indexed live names without touching existing scene 
   f.sql.exec("INSERT INTO memory_scenes(scope_id,id,kind,name,created_at,updated_at) VALUES('owner','one','persistent','Old Scene','t','t'); INSERT INTO memory_scenes(scope_id,id,kind,name,status,created_at,updated_at) VALUES('owner','two','persistent','Archived Scene','archived','t','t')");
   f.sql.exec(readFileSync('migrations/0040_memory_scene_aliases.sql','utf8'));
   assert.equal(f.count('memory_scene_terms'),1);
+  f.sql.exec(readFileSync('migrations/0041_memory_scene_history.sql','utf8'));
   assert.equal((await namedSceneCandidates(f.env,'owner','Old Scene')).at(0)?.stateRevision,1);
   assert.equal((await namedSceneCandidates(f.env,'owner','Archived Scene')).length,0);
   assert.deepEqual(f.sql.prepare('PRAGMA foreign_key_check').all(),[]);

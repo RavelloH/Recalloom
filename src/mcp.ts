@@ -23,7 +23,7 @@ import {getHelp,listHelpResources,HELP_TOPICS,RMD_COMPONENT_NAMES,RMD_NODE_NAMES
 import {MemoryError,requireMemoryManagement,type MemoryAccess} from './memory/access.js';
 import {memoryEditInput,editMemoryEntry,readMemoryEntry} from './memory/store.js';
 import {contextSearch,contextSearchInput} from './memory/recall.js';
-import {listScenes,readScene,createScene,editScene,manageSceneMembers,editSceneCheckpoint,sceneCreateInput,sceneEditInput,sceneMembersInput,sceneCheckpointInput,sceneForgetInput,forgetScene} from './memory/scenes.js';
+import {listScenes,readScene,createScene,editScene,manageSceneMembers,editSceneCheckpoint,sceneCreateInput,sceneEditInput,sceneMembersInput,sceneCheckpointInput,sceneForgetInput,forgetScene,sceneHistoryInput,sceneHistory} from './memory/scenes.js';
 import {commitMcpMemory,recordAgentMemory,memoryRecordInput,memoryCreateInput,memoryUpdateInput,memoryReinforceInput,memoryInvalidateInput,memorySceneListInput} from './memory/mcp-operations.js';
 import {collectionDescription,collectionDraftSchema,collectionInputSchema} from './collection-model.js';
 import {parseCollectionDescription} from './collection-parser.js';
@@ -217,6 +217,7 @@ const toolSchemas={
   memory_scene_checkpoint:sceneCheckpointInput.extend({id:uuid}),
   memory_scene_list:memorySceneListInput,
   memory_scene_read:z.object({id:uuid}).strict(),
+  memory_scene_history:sceneHistoryInput.extend({id:uuid}),
   memory_list:listMemoryInput,
   memory_read:z.object({id:z.string().uuid(),includeArchived:z.boolean().optional().describe('Explicit management read; requires renewed Memory management access.')}).strict(),
   memory_history:z.object({id:z.string().uuid(),limit:z.number().int().min(1).max(50).optional()}).strict(),
@@ -337,6 +338,7 @@ const toolDefinitions:Record<RecalloomToolName,ToolDefinition>={
   memory_scene_checkpoint:{schema:toolSchemas.memory_scene_checkpoint,write:true,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return editSceneCheckpoint(env,await ctx.memory(true),id,input);}},
   memory_scene_list:{schema:toolSchemas.memory_scene_list,write:false,area:'memory',action:async(env,actor,x,ctx)=>listScenes(env,await ctx.memory(false),x)},
   memory_scene_read:{schema:toolSchemas.memory_scene_read,write:false,area:'memory',action:async(env,actor,x,ctx)=>readScene(env,await ctx.memory(false),x.id)},
+  memory_scene_history:{schema:toolSchemas.memory_scene_history,write:false,area:'memory',action:async(env,actor,x,ctx)=>{const {id,...input}=x;return sceneHistory(env,await ctx.memory(false),id,input);}},
   memory_list:{schema:toolSchemas.memory_list,write:false,area:'memory',action:async(env,actor,x,ctx)=>listMemoryEntries(env,await ctx.memory(false),x)},
   memory_read:{schema:toolSchemas.memory_read,write:false,area:'memory',action:async(env,actor,x,ctx)=>readMemoryEntry(env,await ctx.memory(false),x.id,x.includeArchived)},
   memory_history:{schema:toolSchemas.memory_history,write:false,area:'memory',action:async(env,actor,x,ctx)=>memoryEntryHistory(env,await ctx.memory(false),x.id,x.limit)}
