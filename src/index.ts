@@ -149,7 +149,7 @@ function provider(env:Env,request:Request){
         if(props.actorId)ctx.waitUntil(rememberOAuthActor(requestEnv,props.actorId,ctx.auth?.clientId,props.clientName).catch(e=>console.error('Agent name sync failed',e)));
         const actor='grant:'+String(props.actorId??'unknown');
         const memory=(write:boolean)=>oauthMemoryAccess(requestEnv,ctx.auth??{},actor,write,props.memoryManagementVersion);
-        return handleMcpRequest(name=>createMcpHandler(()=>createRecalloomServer(requestEnv,scopes,actor,()=>ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('MCP indexing failed',e))),name&&isMcpTool(name)?name:undefined,memory,true),{legacy:'stateless',maxRequestBodySize:MCP_MAX_REQUEST_BODY_SIZE}),mcpRequest);
+        return handleMcpRequest(name=>createMcpHandler(()=>createRecalloomServer(requestEnv,scopes,actor,()=>ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('MCP indexing failed',e))),name&&isMcpTool(name)?name:undefined,memory,true,props.memoryManagementVersion),{legacy:'stateless',maxRequestBodySize:MCP_MAX_REQUEST_BODY_SIZE}),mcpRequest);
       }
     },
     defaultHandler:{

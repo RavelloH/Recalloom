@@ -6,7 +6,7 @@ import {createRecalloomServer,isMcpTool,publicToolNames,TOOL_NAMES,toolInfo} fro
 import {handleMcpRequest,MCP_MAX_REQUEST_BODY_SIZE} from '../src/mcp-http.js';
 
 const FULL=['notes:read','notes:write','memory:read','memory:write'];
-function client(f:ReturnType<typeof memoryFixture>,scopes:string[],version:string,compact=true){
+function client(f:ReturnType<typeof memoryFixture>,scopes:string[],version:string,compact=true,managementVersion:number|null=2){
  let id=0;
  return async (method:string,params:Record<string,unknown>={})=>{
   const modern=version==='2026-07-28',name=typeof params.name==='string'?params.name:undefined;
@@ -15,7 +15,7 @@ function client(f:ReturnType<typeof memoryFixture>,scopes:string[],version:strin
   const body=JSON.stringify({jsonrpc:'2.0',id:++id,method,params:{...params,...(modern?{_meta:{'io.modelcontextprotocol/protocolVersion':version,'io.modelcontextprotocol/clientCapabilities':{},'io.modelcontextprotocol/clientInfo':{name:'compact-test',version:'1'}}}:{})}});
   let handler:ReturnType<typeof createMcpHandler>|undefined;
   try{
-   const response=await handleMcpRequest(requested=>(handler=createMcpHandler(()=>createRecalloomServer(f.env,scopes,'test',undefined,requested&&isMcpTool(requested)?requested:undefined,async()=>f.owner,compact),{legacy:'stateless',maxRequestBodySize:MCP_MAX_REQUEST_BODY_SIZE})),new Request('https://recalloom.test/mcp',{method:'POST',headers,body}));
+   const response=await handleMcpRequest(requested=>(handler=createMcpHandler(()=>createRecalloomServer(f.env,scopes,'test',undefined,requested&&isMcpTool(requested)?requested:undefined,async()=>f.owner,compact,managementVersion??undefined),{legacy:'stateless',maxRequestBodySize:MCP_MAX_REQUEST_BODY_SIZE})),new Request('https://recalloom.test/mcp',{method:'POST',headers,body}));
    const text=await response.text();
    assert.equal(response.status,200,text);
    return JSON.parse(text.startsWith('{')?text:text.split('\n').find(l=>l.startsWith('data:'))!.slice(5));
@@ -30,8 +30,18 @@ for(const version of ['2025-06-18','2026-07-28']){
   try{
    const rpc=client(f,FULL,version),readOnly=client(f,['notes:read'],version);
    const list=(await rpc('tools/list')).result.tools;
-   assert.deepEqual(new Set(list.map((t:any)=>t.name)),new Set(publicToolNames(FULL)));
+   assert.deepEqual(new Set(list.map((t:any)=>t.name)),new Set(publicToolNames(FULL,2)));
    assert.equal(list.length,13);
+   const oldGrant=client(f,FULL,version,true,null);
+   const oldPublic=(await oldGrant('tools/list')).result.tools;
+   assert.ok(!oldPublic.some((t:any)=>t.name==='scene_manage'));
+   assert.ok(oldPublic.some((t:any)=>t.name==='memory_manage'));
+   const oldHelp=result(await oldGrant('tools/call',{name:'get_help',arguments:{tool:'memory_manage'}}));
+   assert.ok(oldHelp.operations.some((x:any)=>x.name==='memory_create'));
+   assert.ok(!oldHelp.operations.some((x:any)=>x.name==='memory_record'||x.name==='memory_forget'));
+   assert.equal(code(await oldGrant('tools/call',{name:'get_help',arguments:{tool:'memory_query',operation:'memory_evidence_candidates'}})),'UNKNOWN_OPERATION');
+   const freshHelp=result(await rpc('tools/call',{name:'get_help',arguments:{tool:'memory_manage'}}));
+   assert.ok(freshHelp.operations.some((x:any)=>x.name==='memory_record'));
    assert.ok(!list.some((t:any)=>t.name==='create_record'||t.name==='memory_list'));
    const group=list.find((t:any)=>t.name==='knowledge_manage');
    assert.deepEqual(Object.keys(group.inputSchema.properties),['operation','args']);

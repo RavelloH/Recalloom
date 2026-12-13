@@ -248,7 +248,7 @@ const inputSchemas=new Map<z.ZodTypeAny,unknown>([...strictJson.keys()].map(sche
 
 /** `area` selects the OAuth scope family: notes (knowledge), memory, or any (help). */
 type ToolArea='notes'|'memory'|'any';
-type ToolContext={memory:(write:boolean)=>Promise<MemoryAccess>;notesRead?:boolean};
+type ToolContext={memory:(write:boolean)=>Promise<MemoryAccess>;notesRead?:boolean;managementVersion?:number};
 type ToolDefinition={schema:z.ZodTypeAny;write:boolean;area?:ToolArea;action:(env:Env,actor:string,input:any,ctx:ToolContext)=>Promise<unknown>};
 const toolDefinitions:Record<RecalloomToolName,ToolDefinition>={
   get_help:{schema:toolSchemas.get_help,write:false,area:'any',action:(env,actor,x)=>Promise.resolve(getHelp(x.topic,{component:x.component,node:x.node,kind:x.kind}))},
@@ -396,12 +396,16 @@ const groupGuidance:Record<GroupName,{title:string;description:string;readOnly:b
 };
 const isGroup=(name:string):name is GroupName=>Object.hasOwn(groups,name);
 export const isMcpTool=(name:string):boolean=>Object.hasOwn(toolDefinitions,name)||isGroup(name);
-const allowedOperation=(scopes:readonly string[],name:RecalloomToolName)=>canUse(scopes,toolArea(name),toolDefinitions[name].write);
-export function publicToolNames(scopes:readonly string[]):string[]{
- return [...HIGH_FREQUENCY.filter(n=>allowedOperation(scopes,n)),...Object.keys(groups).filter(n=>groups[n as GroupName].some(op=>allowedOperation(scopes,op)))];
+const managementOperations=new Set<RecalloomToolName>(['memory_record','memory_archive','memory_restore','memory_edit','memory_restructure','memory_identity','memory_archive_repair','memory_confirm_evidence','memory_evidence_candidates','memory_forget','memory_scene_create','memory_scene_edit','memory_scene_members','memory_scene_checkpoint','memory_scene_forget']);
+/** Discovery only; domain services independently enforce renewed consent on execution. */
+export function operationAvailable(scopes:readonly string[],name:RecalloomToolName,managementVersion?:number){
+ return canUse(scopes,toolArea(name),toolDefinitions[name].write)&&(!managementOperations.has(name)||managementVersion===2&&scopes.includes('memory:write'));
 }
-function operationHelp(scopes:readonly string[],tool:string,operation?:string){
- const available=isGroup(tool)?groups[tool].filter(n=>allowedOperation(scopes,n)):Object.hasOwn(toolDefinitions,tool)&&allowedOperation(scopes,tool as RecalloomToolName)?[tool as RecalloomToolName]:[];
+export function publicToolNames(scopes:readonly string[],managementVersion?:number):string[]{
+ return [...HIGH_FREQUENCY.filter(n=>operationAvailable(scopes,n,managementVersion)),...Object.keys(groups).filter(n=>groups[n as GroupName].some(op=>operationAvailable(scopes,op,managementVersion)))];
+}
+function operationHelp(scopes:readonly string[],tool:string,operation?:string,managementVersion?:number){
+ const available=isGroup(tool)?groups[tool].filter(n=>operationAvailable(scopes,n,managementVersion)):Object.hasOwn(toolDefinitions,tool)&&operationAvailable(scopes,tool as RecalloomToolName,managementVersion)?[tool as RecalloomToolName]:[];
  if(!available.length)throw new StorageError('UNKNOWN_OPERATION','Unknown or unauthorized tool; call get_help for help.');
  const selected=operation??(!isGroup(tool)?tool:undefined);
  if(selected){
@@ -439,7 +443,7 @@ export async function runTool(env:Env,scopes:readonly string[],actor:string,name
     const expanded=schemaHasIds(strict)?await expandShortIds(env,area==='memory'?'memory':'knowledge',strict,raw,()=>memory(write),archiveLookup):raw;
     const data=definition.schema.parse(expanded);
     const helpInput=name==='get_help'?data as z.infer<typeof toolSchemas.get_help>:undefined;
-    const value=helpInput?.tool?operationHelp(scopes,helpInput.tool,helpInput.operation):await definition.action(env,actor,data,{...ctx,memory,notesRead:scopes.includes('notes:read')});
+    const value=helpInput?.tool?operationHelp(scopes,helpInput.tool,helpInput.operation,ctx.managementVersion):await definition.action(env,actor,data,{...ctx,memory,notesRead:scopes.includes('notes:read')});
     if(write)ctx.onWrite?.();
     return {ok:true,value};
   }catch(error) {
@@ -454,7 +458,7 @@ export async function runTool(env:Env,scopes:readonly string[],actor:string,name
 /** `memory` builds a trusted MemoryAccess from the verified OAuth token; it is absent
  * for callers that cannot hold Memory scopes. Tools outside the caller's read scopes are
  * neither listed nor callable. */
-export function createRecalloomServer(env:Env,scopes:string[],actor='oauth-client',onWrite?:()=>void,requestedTool?:string,memory:ToolContext['memory']=noMemory,compact=false) {
+export function createRecalloomServer(env:Env,scopes:string[],actor='oauth-client',onWrite?:()=>void,requestedTool?:string,memory:ToolContext['memory']=noMemory,compact=false,managementVersion?:number) {
   const mcp=new McpServer({name:'recalloom',version:'0.1.0'}, {instructions:SERVER_INSTRUCTIONS,capabilities:{tools:{},resources:{}}});
   // Same canonical Markdown as get_help: MCP clients may discover/read these
   // static resources without accessing D1, Vectorize, or user records.
@@ -471,14 +475,14 @@ export function createRecalloomServer(env:Env,scopes:string[],actor='oauth-clien
     if(outcome.ok)return {content:[{type:'text' as const,text:JSON.stringify(outcome.value)}],structuredContent:{result:outcome.value} as any};
     return {content:[{type:'text' as const,text:JSON.stringify(outcome.error)}],structuredContent:outcome.error as any,isError:true};
   };
-  const names=requestedTool?[requestedTool]:compact?publicToolNames(scopes):TOOL_NAMES;
+  const names=requestedTool?[requestedTool]:compact?publicToolNames(scopes,managementVersion):TOOL_NAMES;
   for(const name of names){
     if(isGroup(name)){
       if(!groups[name].some(op=>canRead(scopes,toolArea(op))))continue;
       const guidance=groupGuidance[name];
       mcp.registerTool(name,{title:guidance.title,description:guidance.description,inputSchema:inputSchemas.get(compactSchema) as any,
         annotations:{readOnlyHint:guidance.readOnly,destructiveHint:guidance.destructive,idempotentHint:guidance.readOnly}},async(raw:any)=>
-        result(await runGroupedOperation(env,scopes,actor,name,raw,{memory,onWrite})));
+        result(await runGroupedOperation(env,scopes,actor,name,raw,{memory,onWrite,managementVersion})));
       continue;
     }
     if(!Object.hasOwn(toolDefinitions,name))continue;
@@ -493,7 +497,7 @@ export function createRecalloomServer(env:Env,scopes:string[],actor='oauth-clien
       // Tool annotations are advisory. Auth scope checks and revision controls remain authoritative.
       annotations:{readOnlyHint:!write,destructiveHint:write&&guidance.destructive,idempotentHint:!write||name==='mutate_tasks'}
     },async (raw:any)=>{
-      return result(await runTool(env,scopes,actor,operation,raw,{memory,onWrite}));
+      return result(await runTool(env,scopes,actor,operation,raw,{memory,onWrite,managementVersion}));
     });
   }
   return mcp;

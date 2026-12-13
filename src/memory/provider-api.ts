@@ -9,7 +9,7 @@ import {memoryErrorStatus} from './web-routes.js';
 import {StorageError} from '../types.js';
 import {MCP_MAX_REQUEST_BODY_SIZE} from '../mcp-http.js';
 import {knowledgeCall,knowledgeHelp,knowledgeSearch,boundResult} from '../provider-knowledge.js';
-import {runTool,toolInfo,TOOL_NAMES} from '../mcp.js';
+import {runTool,toolInfo,TOOL_NAMES,operationAvailable} from '../mcp.js';
 import type {RecalloomToolName} from '../mcp-guidance.js';
 
 /* Provider REST v1, served under the existing OAuth resource (/mcp/...), so Provider
@@ -59,7 +59,7 @@ export async function handleProviderRequest(request:Request,env:Env,auth:OAuthCa
   // Deliberate host-agent operations use the same registry, not the Curator plan protocol.
   if((path==='memory/call'||path==='memory/help')&&request.method==='POST'){
    if(!scopes.includes('memory:read'))return error('INSUFFICIENT_SCOPE',403);
-   const allowed=(name:RecalloomToolName)=>name==='memory_evidence_candidates'?managementVersion===2:!toolInfo(name).write||scopes.includes('memory:write')&&(!['memory_record','memory_archive','memory_restore','memory_edit','memory_restructure','memory_identity','memory_archive_repair','memory_confirm_evidence','memory_forget','memory_scene_create','memory_scene_edit','memory_scene_members','memory_scene_checkpoint','memory_scene_forget'].includes(name)||managementVersion===2);
+   const allowed=(name:RecalloomToolName)=>operationAvailable(scopes,name,managementVersion);
    if(path==='memory/help'){
     const input=activeMemoryHelp.parse(await readJson(request));
     const visible=activeMemoryOperations.filter(allowed);
