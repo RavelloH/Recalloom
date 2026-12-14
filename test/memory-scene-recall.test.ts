@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {memoryFixture} from './memory-fixture.js';
 import {createScene,editScene,manageSceneMembers,namedSceneCandidates,sceneLookupTerms,sceneTermMatches} from '../src/memory/scenes.js';
-import {contextSearch} from '../src/memory/recall.js';
+import {contextSearch,estimateTokens} from '../src/memory/recall.js';
 import {appendInteractions,requestCandidates,commitCandidates} from '../src/memory/curation.js';
 import {exportMemorySnapshot,importMemorySnapshot} from '../src/memory/snapshot.js';
 
@@ -117,5 +117,47 @@ test('ordinary recall stays at two D1 round trips when ANN entries have no scene
   assert.equal(result.items.length,2);
   assert.deepEqual(result.scenes,[]);assert.deepEqual(result.sceneChoices,[]);
   assert.equal(embeddings,1);assert.equal(trips,2);assert.equal(statements,9);
+ }finally{f.sql.close();}
+});
+
+test('large checkpoints across three scenes stay within the optional injection budget',async()=>{
+ const f=memoryFixture();
+ try{
+  const ids:string[]=[];
+  const text='已完成合成测试细节'.repeat(100);
+  const large=Array.from({length:8},()=>({text,sourceIds:[]}));
+  const put=f.sql.prepare("INSERT INTO memory_checkpoints(scope_id,scene_id,approval_json,verified_json,reported_json,next_json,state_revision,updated_at) VALUES('owner',?,?,?,?,?,1,'t')");
+  for(const name of ['Alpha','Beta','Gamma']){
+   const s=await createScene(f.env,f.owner,scene(name));ids.push(s.id);
+   put.run(s.id,JSON.stringify({text,sourceIds:[]}),JSON.stringify(large),JSON.stringify(large),JSON.stringify(large.map(v=>({...v,status:'confirmed'}))));
+  }
+  const r=await contextSearch(f.env,f.owner,{query:'Review these projects',sceneIds:ids,budgetTokens:300},{knowledge:false});
+  assert.equal(r.scenes.length,3);
+  assert.ok(r.budget.usedTokens<=300);
+  assert.ok(r.degraded.includes('scene_context_budget_limited'));
+  assert.ok(!r.degraded.includes('required_constraints_over_budget'));
+  assert.doesNotMatch(r.rendered,/已完成合成测试细节/);
+  for(const id of ids)assert.ok(r.rendered.includes(id),'each selected scene retains an ID when its share permits');
+  assert.ok(r.scenes.every(s=>s.checkpoint?.verified.length===8),'structured scene details remain intact');
+  assert.ok(estimateTokens(r.rendered)<300,'large optional checkpoint text cannot dominate the prompt');
+ }finally{f.sql.close();}
+});
+
+test('mandatory rule reserves space before optional checkpoint content and other memories',async()=>{
+ const f=memoryFixture();
+ try{
+  const s=await createScene(f.env,f.owner,scene('Alpha'));
+  const text='禁止执行合成危险操作'.repeat(40);
+  await f.source('budget-must',text);
+  const rule=(await f.create('budget-must-mut','budget-must',text,{type:'constraint',title:'Required rule',normativeForce:'must_not',cardinality:'none'})).items[0]!.id;
+  await f.source('budget-other','Alpha optional context');
+  const other=(await f.create('budget-other-mut','budget-other','Alpha optional context',{title:'Alpha optional context',cardinality:'none'})).items[0]!.id;
+  f.sql.prepare("INSERT INTO memory_checkpoints(scope_id,scene_id,reported_json,state_revision,updated_at) VALUES('owner',?,?,1,'t')").run(s.id,JSON.stringify([{text:'Optional checkpoint progress',sourceIds:[]}]));
+  const r=await contextSearch(f.env,f.owner,{query:'Alpha',budgetTokens:300,exclude:[rule+'@1']},{knowledge:false});
+  assert.ok(r.items.some(i=>i.id===rule),'hard rule retained despite exclusion and budget');
+  assert.ok(!r.items.some(i=>i.id===other),'optional item cannot consume a required rule allocation');
+  assert.doesNotMatch(r.rendered,/Optional checkpoint progress/);
+  assert.ok(r.degraded.includes('required_constraints_over_budget'));
+  assert.ok(r.degraded.includes('scene_context_budget_limited'));
  }finally{f.sql.close();}
 });

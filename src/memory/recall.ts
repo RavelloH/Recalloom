@@ -239,7 +239,10 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
 
  // Budgeted assembly. Unused share flows to later sections.
  const budget=input.budgetTokens,items:RecallItem[]=[],seen=new Set<string>();
- let used=0,carry=0;
+ let used=0,carry=0,requiredRemaining=0;
+ const requiredIds=new Set<string>();
+ const isHard=(r:EntryRow)=>r.normative_force==='must'||r.normative_force==='must_not';
+ const itemCost=(r:EntryRow)=>estimateTokens(trustLabel(trustOf(r,a.actorId))+r.title+r.content)+12;
  const toItem=(r:EntryRow,section:RecallItem['section']):RecallItem=>({id:r.id,semanticRevision:r.semantic_revision,section,type:r.type,title:r.title,
   subjectId:r.subject_id,normativeForce:r.normative_force,content:r.content,...(scores.has(r.id)?{score:Number(scores.get(r.id)!.toFixed(4))}:{}),
   validity:JSON.parse(r.time_json),trust:trustOf(r,a.actorId)});
@@ -247,11 +250,14 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
   let allowance=Math.floor(budget*share)+carry,spent=0;
   for(const r of rows){
    if(seen.has(r.id))continue;
-   const hard=r.normative_force==='must'||r.normative_force==='must_not';
+   const hard=isHard(r);
    if(excluded.has(r.id+'@'+r.semantic_revision)&&!hard)continue;
    // The trust label is part of what the model reads, so it counts against the budget.
-   const cost=estimateTokens(trustLabel(trustOf(r,a.actorId))+r.title+r.content)+12;
-   if(spent+cost>allowance&&!hard)continue;
+   const cost=itemCost(r);
+   // Reserve space for required constraints in later sections. Only required
+   // constraints themselves may exceed the estimated Memory budget.
+   if(!hard&&(spent+cost>allowance||used+spent+cost+requiredRemaining>budget))continue;
+   if(requiredIds.delete(r.id))requiredRemaining-=cost;
    seen.add(r.id);items.push(toItem(r,section));spent+=cost;
   }
   used+=spent;carry=Math.max(0,allowance-spent);
@@ -271,9 +277,13 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
  // must_not always applies. Other constraints are dropped only when clearly unrelated;
  // without vector evidence every applicable constraint is kept (fail safe).
  const applicable=constraints.filter(r=>r.normative_force==='must_not'||r.normative_force==='must'||!vectorBacked||(scores.get(r.id)??0)>=gates.constraintFloor);
+ // Reserve the unique hard rules before spending on optional checkpoint text.
+ for(const r of [...sceneData.refRows,...applicable,...memoryRows])if(isHard(r)&&!requiredIds.has(r.id)){requiredIds.add(r.id);requiredRemaining+=itemCost(r);}
  // Constraints a resumed scene's checkpoint points at are applicable regardless of similarity.
  fill(sceneData.refRows,'scene',SHARES.scene);
- const sceneBlock=renderScenes(sceneData.scenes,Math.min(200,Math.floor(budget*0.1)),options.knowledge?Math.min(80,Math.floor(budget*0.04)):0);used+=estimateTokens(sceneBlock);carry=Math.max(0,carry-estimateTokens(sceneBlock));
+ const sceneAllowance=Math.min(carry,Math.max(0,budget-used-requiredRemaining));
+ const sceneBlock=renderScenes(sceneData.scenes,Math.min(200,Math.floor(budget*0.1)),options.knowledge?Math.min(80,Math.floor(budget*0.04)):0,sceneAllowance,()=>degraded.push('scene_context_budget_limited'));
+ used+=estimateTokens(sceneBlock);carry=Math.max(0,carry-estimateTokens(sceneBlock));
  // Constraints: hard rules first, then those relevant to this turn, then recency.
  fill([...applicable].sort((x,y)=>(FORCE_ORDER[x.normative_force]!-FORCE_ORDER[y.normative_force]!)||((scores.get(y.id)??0)-(scores.get(x.id)??0))),'constraint',SHARES.constraint);
  fill(core,'core',SHARES.core);
@@ -307,26 +317,36 @@ export function trustLabel(t:RecallTrust){
 /** Neutralize the block delimiters and line structure inside stored text. */
 const safe=(text:string)=>text.replace(/<(\/?)recalloom-memory/gi,'＜$1recalloom-memory').replace(/\s*\n\s*/g,' ').replace(/^#+\s*/,'');
 /** Where each resumed scene stands. Approval is not permission; proposals are marked. */
-export function renderScenes(scenes:SceneSummary[],reportedBudget=200,resourceBudget=0){
- let remainingReports=reportedBudget,remainingResources=resourceBudget,resourceCount=0;
- return scenes.map(s=>{
-  const cp=s.checkpoint,lines=[`## Scene: ${safe(s.name)}${s.kind==='goal'?' (goal: '+(s.goalStatus??'active')+')':''} (${s.id})`];
-  if(s.externalRef)lines.push('- Task system: '+safe(s.externalRef)+' (the task system is authoritative for progress)');
-  if(cp?.approval)lines.push('- Prior approval (not proof of execution or current authorization; confirm before acting): '+safe(cp.approval.text));
-  for(const v of cp?.verified??[])lines.push('- Verified: '+safe(v.text));
+export function renderScenes(scenes:SceneSummary[],reportedBudget=200,resourceBudget=0,totalBudget=Infinity,onOmitted?:()=>void){
+ let remainingReports=reportedBudget,remainingResources=resourceBudget,resourceCount=0,remaining=totalBudget,limited=false;
+ const blocks=scenes.map((s,i)=>{
+  const cp=s.checkpoint,lines:string[]=[];
+  // Divide the remaining scene share so an oversized first checkpoint cannot
+  // crowd out every other scene. Unused space is carried to the next one.
+  let room=Math.floor(remaining/(scenes.length-i)),spent=0,omitted=false;
+  const put=(line:string)=>{const cost=estimateTokens(line)+1;if(cost>room-spent){omitted=true;return false;}lines.push(line);spent+=cost;return true;};
+  const header='## Scene: '+safe(s.name)+(s.kind==='goal'?' (goal: '+(s.goalStatus??'active')+')':'')+' ('+s.id+')';
+  if(!put(header)&&!put('## Scene ('+s.id+')')){limited=true;return '';}
+  if(s.externalRef)put('- Task system: '+safe(s.externalRef)+' (the task system is authoritative for progress)');
+  if(cp?.approval)put('- Prior approval (not proof of execution or current authorization; confirm before acting): '+safe(cp.approval.text));
+  for(const v of cp?.verified??[])put('- Verified: '+safe(v.text));
   const reports=cp?.reported??[];
   let skipped=0;
-  for(const v of reports){const line='- Agent-reported progress (unverified; check before relying): '+safe(v.text),cost=estimateTokens(line)+1;if(cost>remainingReports){skipped++;continue;}lines.push(line);remainingReports-=cost;}
-  if(skipped){const hint='- Additional unverified reports omitted; read the scene for details.';const cost=estimateTokens(hint)+1;if(cost<=remainingReports){lines.push(hint);remainingReports-=cost;}}
-  for(const n of cp?.next??[])lines.push((n.status==='confirmed'?'- Next step (user-confirmed): ':'- Next step (proposal only): ')+safe(n.text));
+  for(const v of reports){const line='- Agent-reported progress (unverified; check before relying): '+safe(v.text),cost=estimateTokens(line)+1;if(cost>remainingReports||!put(line)){skipped++;continue;}remainingReports-=cost;}
+  if(skipped){const hint='- Additional unverified reports omitted; read the scene for details.';const cost=estimateTokens(hint)+1;if(cost<=remainingReports&&put(hint))remainingReports-=cost;}
+  for(const n of cp?.next??[])put((n.status==='confirmed'?'- Next step (user-confirmed): ':'- Next step (proposal only): ')+safe(n.text));
   for(const ref of cp?.resourceRefs??[]){
    if(resourceCount>=3||remainingResources<=0)break;
    if(!/^record:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ref))continue;
    const line='- Linked knowledge record (read current record by ID; pointer may be stale): '+ref.slice(7),cost=estimateTokens(line)+1;
-   if(cost<=remainingResources){lines.push(line);remainingResources-=cost;resourceCount++;}
+   if(cost<=remainingResources&&put(line)){remainingResources-=cost;resourceCount++;}
   }
+  if(omitted){limited=true;put('- More scene details omitted; read the scene for details.');}
+  remaining-=spent;
   return lines.join('\n');
- }).join('\n');
+ });
+ if(limited)onOmitted?.();
+ return blocks.filter(Boolean).join('\n');
 }
 /** Shorten a long path from the left, keeping the file name intact. */
 function fitPath(path:string,maxTokens:number){
