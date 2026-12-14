@@ -98,8 +98,8 @@ function historyGuard(env:Env,scope:string,identity:string|null,time:Interval){
  )`,scope,identity,start,start,end,end)];
 }
 async function receipt(env:Env,a:MemoryAccess,plan:MemoryPlan,digest:string):Promise<Receipt|null>{
- const r=await q(env,'SELECT actor_id,payload_hash,receipt_json FROM memory_mutations WHERE scope_id=? AND mutation_id=?',a.scopeId,plan.mutationId)
-  .first<{actor_id:string;payload_hash:string;receipt_json:string}>();
+ const [result]=await readScopeBatch(env,a,[q(env,'SELECT actor_id,payload_hash,receipt_json FROM memory_mutations WHERE scope_id=? AND mutation_id=?',a.scopeId,plan.mutationId)]);
+ const r=result!.results[0] as {actor_id:string;payload_hash:string;receipt_json:string}|undefined;
  if(!r)return null;
  if(r.actor_id!==a.actorId||r.payload_hash!==digest)throw new MemoryError('IDEMPOTENCY_CONFLICT');
  return JSON.parse(r.receipt_json) as Receipt;

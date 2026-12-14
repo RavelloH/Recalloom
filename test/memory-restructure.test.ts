@@ -57,7 +57,7 @@ test('split is atomic; preview expires on membership changes and transaction rac
   const s=await createScene(f.env,f.owner,{requestId:'split-scene-001',kind:'persistent',name:'Project'});
   const args={requestId:'split-test-001',mode:'split',originals:[original(id)],outputs:[output('First'),output('Second')],reason:'Separate topics'};
   const preview=await restructureMemory(f.env,a,args);
-  f.onBatch(()=>f.sql.prepare("INSERT INTO memory_scene_members(scope_id,scene_id,entry_id,created_at) VALUES('owner',?,?,'t')").run(s.id,id));
+  f.onWriteBatch(()=>f.sql.prepare("INSERT INTO memory_scene_members(scope_id,scene_id,entry_id,created_at) VALUES('owner',?,?,'t')").run(s.id,id));
   await assert.rejects(restructureMemory(f.env,a,{...args,dryRun:false,previewToken:preview.previewToken}),err('STALE_REVISION'));
   assert.equal(f.count('memory_entries'),1);
   await assert.rejects(restructureMemory(f.env,a,{...args,dryRun:false,previewToken:preview.previewToken}),err('PREVIEW_CHANGED'));

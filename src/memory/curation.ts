@@ -2,7 +2,7 @@ import {z} from 'zod';
 import type {Env} from '../types.js';
 import {embed} from '../indexing.js';
 import {sha256} from '../version.js';
-import {MemoryError,now,q,guard,requireScope,scopeGuard,sessionKey,type MemoryAccess} from './access.js';
+import {MemoryError,now,q,guard,requireScope,readScopeBatch,scopeGuard,sessionKey,type MemoryAccess} from './access.js';
 import {commitMemoryMutation,type Receipt} from './store.js';
 import {memoryQueryProjection} from './indexing.js';
 import {buildCuratorPrompt,parseCuratorReplyFull,curatorPlan,curatorScenePlan,CURATOR_PROMPT_VERSION,type CuratorCandidate,type CuratorSource,type CuratorScene,type ScenePlan,type MemoryRef,type SceneRef} from './curator.js';
@@ -182,8 +182,8 @@ export async function commitCandidates(env:Env,a:MemoryAccess,raw:unknown){
  if(!set||set.grant_id!==(a.grantId??null))throw new MemoryError('CANDIDATES_NOT_FOUND');
  const mutationId='cs:'+input.candidateSetId;
  if(set.committed_mutation){
-  const saved=await q(env,'SELECT receipt_json FROM memory_mutations WHERE scope_id=? AND mutation_id=?',a.scopeId,mutationId).first<{receipt_json:string}>();
-  if(saved)return {...JSON.parse(saved.receipt_json) as Receipt,replayed:true};
+  const saved=await readReceipt(env,a,mutationId).catch(e=>{if(e instanceof MemoryError&&e.code==='MUTATION_NOT_FOUND')return null;throw e;});
+  if(saved){const {committedAt:_,...rest}=saved;return {...rest,replayed:true};}
  }
  if(set.expires_at<now())throw new MemoryError('STALE_CANDIDATES');
  // A reply written under another protocol version is never read under this one's
@@ -342,8 +342,8 @@ function bookkeeping(env:Env,a:MemoryAccess,session:string,setId:string,mutation
 }
 
 export async function readReceipt(env:Env,a:MemoryAccess,mutationId:string){
- await requireScope(env,a);
- const row=await q(env,'SELECT actor_id,receipt_json,committed_at FROM memory_mutations WHERE scope_id=? AND mutation_id=?',a.scopeId,mutationId).first<{actor_id:string;receipt_json:string;committed_at:string}>();
+ const [result]=await readScopeBatch(env,a,[q(env,'SELECT actor_id,receipt_json,committed_at FROM memory_mutations WHERE scope_id=? AND mutation_id=?',a.scopeId,mutationId)]);
+ const row=result!.results[0] as {actor_id:string;receipt_json:string;committed_at:string}|undefined;
  if(!row||row.actor_id!==a.actorId)throw new MemoryError('MUTATION_NOT_FOUND');
  return {...JSON.parse(row.receipt_json) as Receipt,committedAt:row.committed_at};
 }

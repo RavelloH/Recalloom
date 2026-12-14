@@ -1,3 +1,4 @@
+import {readRequestBody} from '@modelcontextprotocol/server';
 import {z} from 'zod';
 import type {Env} from '../types.js';
 import {MemoryError} from './access.js';
@@ -28,10 +29,9 @@ const error=(code:string,status:number)=>json({code},status);
 
 async function readJson(request:Request,max=MAX_BODY){
  if(!(request.headers.get('content-type')??'').toLowerCase().startsWith('application/json'))throw new MemoryError('INVALID_CONTENT_TYPE');
- if(Number(request.headers.get('content-length')??0)>max)throw new MemoryError('PAYLOAD_TOO_LARGE');
- const text=await request.text();
- if(new TextEncoder().encode(text).length>max)throw new MemoryError('PAYLOAD_TOO_LARGE');
- try{return JSON.parse(text) as unknown;}catch{throw new MemoryError('INVALID_JSON');}
+ const body=await readRequestBody(request,max);
+ if(body.tooLarge)throw new MemoryError('PAYLOAD_TOO_LARGE');
+ try{return JSON.parse(body.text) as unknown;}catch{throw new MemoryError('INVALID_JSON');}
 }
 
 export async function handleProviderRequest(request:Request,env:Env,auth:OAuthCaller,actorId:string,onWrite?:()=>void,managementVersion?:number):Promise<Response>{

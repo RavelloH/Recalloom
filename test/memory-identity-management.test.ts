@@ -53,7 +53,7 @@ test('identity changes reject historical timelines and alias races, and detect h
   await assert.rejects(reclassifyMemoryIdentity(f.env,a,id,{...args(1),dryRun:false,previewToken:p.previewToken}),err('HISTORY_CONFLICT'));
   const free=args(1,{subjectId:'Free',requestId:'identity-test-free'});
   const fp=await reclassifyMemoryIdentity(f.env,a,id,free) as any;
-  f.onBatch(()=>f.sql.prepare("INSERT INTO memory_key_aliases(scope_id,kind,alias,canonical,created_at) VALUES('owner','subject','free','other','t')").run());
+  f.onWriteBatch(()=>f.sql.prepare("INSERT INTO memory_key_aliases(scope_id,kind,alias,canonical,created_at) VALUES('owner','subject','free','other','t')").run());
   await assert.rejects(reclassifyMemoryIdentity(f.env,a,id,{...free,dryRun:false,previewToken:fp.previewToken}),err('STALE_REVISION'));
   assert.equal((await readMemoryEntry(f.env,a,id)).state_revision,1);
   await assert.rejects(reclassifyMemoryIdentity(f.env,a,id,{...free,dryRun:false,previewToken:fp.previewToken}),err('PREVIEW_CHANGED'));

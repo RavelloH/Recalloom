@@ -3,7 +3,7 @@ import type {Env} from '../types.js';
 import {sha256} from '../version.js';
 import {memoryTypes} from './model.js';
 import {unknownInterval} from './time.js';
-import {MemoryError,now,q,guard,requireScope,scopeGuard,batchOrExplain,requireMemoryManagement,type MemoryAccess} from './access.js';
+import {MemoryError,now,q,guard,requireScope,readScopeBatch,scopeGuard,batchOrExplain,requireMemoryManagement,type MemoryAccess} from './access.js';
 import {containsCredential} from './evidence-policy.js';
 import {enqueueMemoryIndex} from './indexing.js';
 
@@ -28,7 +28,8 @@ export async function restructureMemory(env:Env,a:MemoryAccess,raw:unknown){
  const mutationId='restructure:'+await sha256(JSON.stringify([a.grantId??'owner',a.actorId,x.requestId]));
  const digest=await sha256(JSON.stringify([x.mode,x.originals,x.outputs,x.reason]));
  const lookup=async()=>{
-  const saved=await q(env,'SELECT actor_id,payload_hash,receipt_json FROM memory_mutations WHERE scope_id=? AND mutation_id=?',a.scopeId,mutationId).first<{actor_id:string;payload_hash:string;receipt_json:string}>();
+  const [result]=await readScopeBatch(env,a,[q(env,'SELECT actor_id,payload_hash,receipt_json FROM memory_mutations WHERE scope_id=? AND mutation_id=?',a.scopeId,mutationId)]);
+  const saved=result!.results[0] as {actor_id:string;payload_hash:string;receipt_json:string}|undefined;
   if(!saved)return null;
   if(saved.actor_id!==a.actorId||saved.payload_hash!==digest)throw new MemoryError('IDEMPOTENCY_CONFLICT');
   return JSON.parse(saved.receipt_json);

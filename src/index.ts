@@ -1,6 +1,6 @@
 import {mainSecret,hasMainSecret} from './auth-secret.js';
 import OAuthProvider, { AuthorizationError, CimdFetchError } from '@cloudflare/workers-oauth-provider';
-import { createMcpHandler } from '@modelcontextprotocol/server';
+import { createMcpHandler, readRequestBody } from '@modelcontextprotocol/server';
 import { createRecalloomServer,isMcpTool } from './mcp.js';
 import {handleMcpRequest,MCP_MAX_REQUEST_BODY_SIZE} from './mcp-http.js';
 import { processIndexJobs } from './search.js';
@@ -72,10 +72,9 @@ async function authorize(request:Request,env:Env):Promise<Response>{
       return res;
     }
     if(!checkOrigin(request))return page('授权失败','<h1>授权来源无效</h1>',403);
-    const declaredLength=Number(request.headers.get('content-length')??0);
-    if(declaredLength>8192)return page('授权失败','<h1>授权表单过大</h1>',413);
-    const rawBody=await request.text();
-    if(new TextEncoder().encode(rawBody).length>8192)return page('授权失败','<h1>授权表单过大</h1>',413);
+    const read=await readRequestBody(request,8192);
+    if(read.tooLarge)return page('授权失败','<h1>授权表单过大</h1>',413);
+    const rawBody=read.text;
     if(!(request.headers.get('content-type')??'').startsWith('application/x-www-form-urlencoded'))
       return page('授权失败','<h1>授权表单格式不正确</h1>',400);
     const form=new URLSearchParams(rawBody);
