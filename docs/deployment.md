@@ -60,6 +60,8 @@ Worker 创建后，在其 **Settings → Variables and Secrets** 中添加运行
 
 不要把密钥放进 GitHub 仓库、Build Variables 或公开配置文件。连接仓库后，对 `main` 分支的提交会触发构建和部署。若需要自定义域名，可在 Worker 中配置 Custom Domain，并按需将 `MCP_BASE_URL` 设为公共站点的 Origin（不包含 `/mcp`）。
 
+已有实例升级 Memory V2 前，请先阅读 [升级与验收](memory-v2-upgrade.md)，准备备份并核对自动部署和回滚边界。
+
 ## 3. 连接 MCP 客户端
 
 部署完成后，在支持 Streamable HTTP MCP 和 OAuth 的客户端中添加：
