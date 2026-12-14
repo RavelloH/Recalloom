@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {spawn,execFileSync} from 'node:child_process';
 import {existsSync,mkdirSync,mkdtempSync,rmSync} from 'node:fs';
 import {createServer} from 'node:net';
+import {randomBytes} from 'node:crypto';
 import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
@@ -26,12 +27,16 @@ const suite=[
 const optionalSuites=['settings-index-storage-e2e.mjs','editor-format-library-e2e.mjs','editor-rmd-ui-composition-e2e.mjs','astryx-page-primitives-e2e.mjs','archive-management-e2e.mjs','knowledge-graph-e2e.mjs','rmd-help-web-e2e.mjs',
  'web-panels-ui-e2e.mjs','alert-dialog-e2e.mjs','web-ui-e2e.mjs','record-workspace-e2e.mjs','view-transitions-e2e.mjs','shared-title-e2e.mjs','shared-sources-e2e.mjs','mobile-sidebar-e2e.mjs','scroll-navigation-e2e.mjs','recent-card-layout-e2e.mjs','home-recent-updates-e2e.mjs','home-activity-layout-e2e.mjs','activity-analytics-e2e.mjs','editor-tablet-sticky-e2e.mjs','editor-undo-clean-e2e.mjs','editor-concurrent-session-e2e.mjs','editor-merge-e2e.mjs','editor-merge-manual-e2e.mjs','editor-performance-e2e.mjs','tasks-workspace-e2e.mjs','tasks-drag-motion-e2e.mjs'];
 optionalSuites.push('oauth-flow-e2e.mjs','oauth-consent-ui-e2e.mjs','help-examples-e2e.mjs','tags-management-e2e.mjs','smart-tags-e2e.mjs','workspace-browsing-e2e.mjs','smart-collections-e2e.mjs','feed-ui-e2e.mjs','memory-web-api-e2e.mjs','memory-provider-e2e.mjs','memory-ui-e2e.mjs');
-const requested=process.argv.slice(2);
+const ephemeralAuth=process.argv.includes('--ephemeral-auth');
+const requested=process.argv.slice(2).filter(x=>x!=='--ephemeral-auth');
 const chosen=requested.length?requested.map(name=>name.replace(/^scripts[\\/]/,'')):suite;
 for(const name of chosen)
  assert.ok(suite.includes(name)||optionalSuites.includes(name),'Unknown E2E suite: '+name);
 assert.ok(existsSync(wrangler),'Install dependencies before running E2E tests');
-assert.ok(existsSync(join(root,'.dev.vars')),'Provide a local .dev.vars with MCP_AUTH_SECRET');
+if(ephemeralAuth){
+ assert.ok(!existsSync(join(root,'.dev.vars'))&&!existsSync(join(root,'.env')),'Ephemeral auth requires a worktree without local secret configuration');
+}else assert.ok(existsSync(join(root,'.dev.vars')),'Provide a local .dev.vars or use --ephemeral-auth');
+const fixtureSecret=ephemeralAuth?randomBytes(32).toString('hex'):undefined;
 assert.ok(existsSync(join(root,'dist','web','index.html')),'Build the web assets first: pnpm build:web');
 
 function freeLocalPort(){
@@ -114,7 +119,8 @@ try{
  let logs='';
  worker=spawn(process.execPath,[
   wrangler,'dev','--ip','127.0.0.1','--port',String(port),'--local',
-  '--persist-to',stateDir,'--var','WEB_AUTH_RATE_LIMIT_ENABLED:'+limit,'--var','INDEX_BACKGROUND_ENABLED:false'
+  '--persist-to',stateDir,'--var','WEB_AUTH_RATE_LIMIT_ENABLED:'+limit,'--var','INDEX_BACKGROUND_ENABLED:false',
+  ...(fixtureSecret?['--var','MAIN_SECRET:'+fixtureSecret]:[])
  ],{cwd:root,env:process.env,stdio:['ignore','pipe','pipe'],windowsHide:true});
  for(const stream of [worker.stdout,worker.stderr])
   stream?.on('data',chunk=>{logs=(logs+String(chunk)).slice(-12000);});
@@ -125,7 +131,7 @@ try{
   if(interrupted)throw new Error('E2E interrupted');
   console.log('E2E ['+(index+1)+'/'+chosen.length+'] '+name);
   const result=await run(process.execPath,[join(root,'scripts',name)],{
-   env:{...process.env,RECALLOOM_TEST_BASE:base,RECALLOOM_TEST_STATE:stateDir}
+   env:{...process.env,RECALLOOM_TEST_BASE:base,RECALLOOM_TEST_STATE:stateDir,...(fixtureSecret?{RECALLOOM_E2E_EPHEMERAL_AUTH:'true',RECALLOOM_TEST_SECRET:fixtureSecret}:{})}
   });
   if(result.code!==0)
    throw new Error('Browser suite failed: '+name+' (exit '+result.code+')');
