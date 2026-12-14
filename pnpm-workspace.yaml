@@ -14,3 +14,9 @@ minimumReleaseAgeExclude:
   - '@astryxdesign/theme-neutral@0.7.17-canary.g8d68f1b'
 patchedDependencies:
   tiptap-extension-code-block-shiki@1.2.0: patches/tiptap-extension-code-block-shiki@1.2.0.patch
+
+overrides:
+  dompurify: 3.5.1
+  katex: 0.18.10
+  'miniflare>undici': 7.30.5
+  'miniflare>ws': 8.23.2
