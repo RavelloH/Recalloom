@@ -12,8 +12,7 @@ import { webApi } from './web-api.js';
 import { cleanupWebAuth,checkOrigin,oauthProofContext,consumeCapProof,allowOAuthApproval } from './web-auth.js';
 import { rememberOAuthActor } from './web-activity.js';
 import type { Env } from './types.js';
-import {webHmacHex} from './web-keys.js';
-import { page, escapeHtml, consentPage, consentRedirect } from './auth-page.js';
+import { page, escapeHtml, consentPage, consentRedirect, consentPageSignature } from './auth-page.js';
 import {OAUTH_SCOPES,validateScopeSelection,initialScopeSelection} from './oauth-scopes.js';
 import {oauthMemoryAccess} from './memory/auth.js';
 import {handleProviderRequest,PROVIDER_PREFIX} from './memory/provider-api.js';
@@ -52,7 +51,7 @@ function safeEqual(a:string,b:string):boolean{
   for(let i=0;i<Math.max(x.length,y.length);i++)mismatch|=(x[i]??0)^(y[i]??0);
   return mismatch===0;
 }
-const consentSignature=(request:Request,env:Env,handle:string)=>webHmacHex(mainSecret(env),'proof',JSON.stringify(['oauth-consent-page',handle,new URL(request.url).pathname+new URL(request.url).search]));
+const consentSignature=(request:Request,env:Env,handle:string)=>consentPageSignature(request,mainSecret(env),handle);
 async function authorize(request:Request,env:Env):Promise<Response>{
   if(request.method!=='GET'&&request.method!=='POST')return new Response('Method not allowed',{status:405});
   if(!hasMainSecret(env))return new Response('MAIN_SECRET is not configured (MCP_AUTH_SECRET fallback is supported)',{status:503});

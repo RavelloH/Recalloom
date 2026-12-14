@@ -182,6 +182,14 @@ async function main(){
   assert.doesNotMatch(memoryConsent.body,/value="notes:write" checked/,'a Memory-aware notes:read request is not widened to notes:write');
   const memoryHandle=/<input type="hidden" name="handle" value="([^"]+)"/.exec(memoryConsent.body)?.[1];assert.ok(memoryHandle);
   const memoryHeaders={cookie:(memoryConsent.headers.get('set-cookie')??'').split(';')[0],origin:base};
+  // A pre-upgrade page was signed without a privilege-contract version. It must
+  // never grant Memory V2 management even when its handle and callback are valid.
+  const proofKey=createHmac('sha256',secret).update('recalloom:web:v1:proof').digest();
+  const legacySignature=createHmac('sha256',proofKey).update(JSON.stringify(['oauth-consent-page',memoryHandle,memoryPath])).digest('hex');
+  assert.notEqual(legacySignature,signatureOf(memoryConsent));
+  const staleApproval=await formPost(memoryPath,new URLSearchParams([['handle',memoryHandle],['consentSignature',legacySignature],['decision','approve'],['scope','memory:read'],['scope','memory:write']]),memoryHeaders);
+  status(staleApproval,403,'stale pre-V2 consent contract rejected before proof or grant creation');
+  assert.match(staleApproval.body,/授权请求已改变/);
   const approveMemory=async scopes=>formPost(memoryPath,new URLSearchParams([['handle',memoryHandle],['consentSignature',signatureOf(memoryConsent)],
     ['capToken',await capProof(memoryHandle)],['secret',secret],['decision','approve'],...scopes.map(s=>['scope',s])]),memoryHeaders);
   status(await approveMemory(['memory:write']),400,'Memory write without Memory read is rejected');

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { consentForm, consentPage, consentRedirect, page } from '../src/auth-page.js';
+import { consentForm, consentPage, consentRedirect, page, consentPageSignature, OAUTH_CONSENT_VERSION } from '../src/auth-page.js';
 
 test('OAuth consent CSP permits verified client redirect origin (including redirect after POST)', () => {
   const response=page('授权','<form method="post"></form>',200,'https://chatgpt.com');
@@ -83,4 +83,19 @@ test('browser consent starts a new document navigation with the SDK destination 
  assert.match(html,/http-equiv="refresh"/);
  assert.match(html,/code=fixture&#38;state=demo/);
  assert.equal(consentRedirect(headers,false).status,302);
+});
+
+import {webHmacHex} from '../src/web-keys.js';
+
+test('consent form signature binds the displayed privilege contract; stale pre-V2 forms fail closed',async()=>{
+ const request=new Request('https://recalloom.example/authorize?state=fixture&scope=memory%3Awrite');
+ const handle='fixture-consent',key='local-synthetic-test-key';
+ const url=new URL(request.url);
+ const legacy=await webHmacHex(key,'proof',JSON.stringify(['oauth-consent-page',handle,url.pathname+url.search]));
+ const signed=await consentPageSignature(request,key,handle);
+ assert.equal(OAUTH_CONSENT_VERSION,2);
+ assert.notEqual(signed,legacy);
+ assert.equal(signed,await consentPageSignature(new Request(request.url,{method:'POST'}),key,handle));
+ assert.notEqual(signed,await consentPageSignature(request,key,'different-handle'));
+ assert.notEqual(signed,await consentPageSignature(new Request(request.url+'&state=changed'),key,handle));
 });
