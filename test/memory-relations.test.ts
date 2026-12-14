@@ -43,7 +43,7 @@ test('typed scene record links require notes read and management consent; no rec
   await assert.rejects(editSceneCheckpoint(f.env,a,s.id,{expectedStateRevision:2,expectedCheckpointRevision:1,resourceRefs:['https://example.test']},true),err('INSUFFICIENT_SCOPE'));
   await assert.rejects(editSceneCheckpoint(f.env,a,s.id,{expectedStateRevision:2,expectedCheckpointRevision:1,resourceRecordIds:[otherRecord]},true),err('RESOURCE_NOT_FOUND'));
   record(f,otherRecord,'Temporary record');
-  f.onBatch(()=>f.sql.prepare("UPDATE records SET status='archived' WHERE id=?").run(otherRecord));
+  f.onWriteBatch(()=>f.sql.prepare("UPDATE records SET status='archived' WHERE id=?").run(otherRecord));
   await assert.rejects(editSceneCheckpoint(f.env,a,s.id,{expectedStateRevision:2,expectedCheckpointRevision:1,resourceRecordIds:[otherRecord]},true),err('STALE_REVISION'));
   assert.deepEqual((await readScene(f.env,a,s.id)).checkpoint?.resourceRefs,['record:'+recordId]);
   // Without notes:read an agent may still remove an existing pointer.

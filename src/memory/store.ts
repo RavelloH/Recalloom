@@ -3,7 +3,7 @@ import type {Env} from '../types.js';
 import {sha256} from '../version.js';
 import {memoryIdSchema,memoryKeySchema,memoryPlanSchema,memoryTypes,normativeForces,effectiveNormativeForce,type MemoryOperation,type MemoryPlan,type NormativeForce} from './model.js';
 import {instantSchema,intervalSchema,unknownInterval,type Interval} from './time.js';
-import {MemoryError,now,q,guard,requireScope,scopeGuard,batchOrExplain,requireMemoryManagement,canManageMemory,type MemoryAccess} from './access.js';
+import {MemoryError,now,q,guard,requireScope,readScopeBatch,scopeGuard,batchOrExplain,requireMemoryManagement,canManageMemory,type MemoryAccess} from './access.js';
 import {enqueueMemoryIndex} from './indexing.js';
 import {attributedReport,evaluateOperation,containsCredential,type PolicyTarget} from './evidence-policy.js';
 export {MemoryError,type MemoryAccess} from './access.js';
@@ -255,8 +255,8 @@ export async function commitMemoryMutation(env:Env,a:MemoryAccess,input:unknown,
  return result;
 }
 export async function readMemoryEntry(env:Env,a:MemoryAccess,id:string,includeArchived=false){
- await requireScope(env,a);
- const row=await q(env,SELECT_ENTRY+" WHERE e.scope_id=? AND e.id=? AND (e.status<>'withdrawn' OR ?=1) AND EXISTS(SELECT 1 FROM memory_scopes scope WHERE scope.id=e.scope_id AND scope.epoch=? AND scope.status='active')",a.scopeId,id,Number(includeArchived&&canManageMemory(a)),a.scopeEpoch).first<Row>();
+ const [result]=await readScopeBatch(env,a,[q(env,SELECT_ENTRY+" WHERE e.scope_id=? AND e.id=? AND (e.status<>'withdrawn' OR ?=1)",a.scopeId,id,Number(includeArchived&&canManageMemory(a)))]);
+ const row=result!.results[0] as Row|undefined;
  if(!row)throw new MemoryError('MEMORY_NOT_FOUND');
  if(await sha256(row.content)!==row.content_sha256)throw new MemoryError('MEMORY_CONTENT_CORRUPT');
  const {time_json,...rest}=row;
@@ -275,22 +275,21 @@ async function hydrateRevision(row:RevisionRow){
 }
 /** Explicit audit read. Never use this function as a default current recall. */
 export async function readMemoryRevision(env:Env,a:MemoryAccess,id:string,semanticRevision:number){
- await requireScope(env,a);
- const row=await q(env,SELECT_REVISION+` WHERE r.scope_id=? AND r.entry_id=? AND r.semantic_revision=? AND e.status<>'withdrawn'
- AND scope.epoch=? AND scope.status='active'`,a.scopeId,id,semanticRevision,a.scopeEpoch).first<RevisionRow>();
+ const [result]=await readScopeBatch(env,a,[q(env,SELECT_REVISION+` WHERE r.scope_id=? AND r.entry_id=? AND r.semantic_revision=? AND e.status<>'withdrawn'`,a.scopeId,id,semanticRevision)]);
+ const row=result!.results[0] as RevisionRow|undefined;
  if(!row)throw new MemoryError('MEMORY_NOT_FOUND');
  return hydrateRevision(row);
 }
 export async function findMemoryAt(env:Env,a:MemoryAccess,subjectId:string,attributeKey:string,at:string){
- await requireScope(env,a);const instant=instantSchema.parse(at);
+ const instant=instantSchema.parse(at);
  // One authoritative read with bounded result count; no per-revision D1
  // fan-out (important for the free plan's per-invocation query ceiling).
- const rows=(await q(env,SELECT_REVISION+` WHERE s.scope_id=? AND e.subject_id=? AND e.attribute_key=? AND e.status IN ('active','retired')
- AND scope.epoch=? AND scope.status='active' AND s.disposition IN ('current','valid_history')
+ const [result]=await readScopeBatch(env,a,[q(env,SELECT_REVISION+` WHERE s.scope_id=? AND e.subject_id=? AND e.attribute_key=? AND e.status IN ('active','retired')
+ AND s.disposition IN ('current','valid_history')
  AND (s.start_kind='unbounded' OR (s.start_kind='known' AND s.valid_from<=?))
  AND (s.end_kind='unbounded' OR (s.end_kind='known' AND s.valid_until>?))
- ORDER BY s.valid_from DESC,s.entry_id,s.semantic_revision LIMIT 20`,a.scopeId,subjectId,attributeKey,a.scopeEpoch,instant,instant).all<RevisionRow>()).results;
- return Promise.all(rows.map(hydrateRevision));
+ ORDER BY s.valid_from DESC,s.entry_id,s.semantic_revision LIMIT 20`,a.scopeId,subjectId,attributeKey,instant,instant)]);
+ return Promise.all((result!.results as RevisionRow[]).map(hydrateRevision));
 }
 
 const trustInput=z.object({

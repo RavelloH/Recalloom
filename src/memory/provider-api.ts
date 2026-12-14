@@ -84,7 +84,7 @@ export async function handleProviderRequest(request:Request,env:Env,auth:OAuthCa
   if(path==='mutations/candidates'&&request.method==='POST')return json(await requestCandidates(env,await write(),await readJson(request)));
   if(path==='mutations/commit'&&request.method==='POST')return json(await commitCandidates(env,await write(),await readJson(request)));
   const scene=/^scenes\/([0-9a-f-]{36})$/.exec(path);
-  if(scene&&request.method==='GET')return json(await readScene(env,await oauthMemoryAccess(env,auth,actorId,false),scene[1]!));
+  if(scene&&request.method==='GET')return json(await readScene(env,await oauthMemoryAccess(env,auth,actorId,false,managementVersion),scene[1]!));
   const receipt=/^mutations\/(cs:[0-9a-f-]{36})$/.exec(path);
   if(receipt&&request.method==='GET')return json(await readReceipt(env,await oauthMemoryAccess(env,auth,actorId,false),receipt[1]!));
   return error('NOT_FOUND',404);

@@ -31,6 +31,13 @@ export function assertScopeRow(a:MemoryAccess,row:{epoch:number;grant_ok:number|
 export async function requireScope(env:Env,a:MemoryAccess){
  assertScopeRow(a,await scopeRead(env,a).first<{epoch:number;grant_ok:number|null}>());
 }
+/** Read data and authorization in one D1 snapshot. No private rows escape if the
+ * grant was revoked or scope replaced before the batch starts. */
+export async function readScopeBatch(env:Env,a:MemoryAccess,statements:D1PreparedStatement[]){
+ const results=await env.DB.batch([...statements,scopeRead(env,a)]);
+ assertScopeRow(a,results.at(-1)?.results[0] as {epoch:number;grant_ok:number|null}|undefined);
+ return results.slice(0,-1);
+}
 /** Transactional re-check of scope epoch and, for OAuth clients, the grant. */
 export const scopeGuard=(env:Env,a:MemoryAccess)=>a.grantId
  ?guard(env,SCOPE_OK+' AND '+GRANT_OK,a.scopeId,a.scopeEpoch,a.scopeId,a.grantId)

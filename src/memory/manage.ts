@@ -3,7 +3,7 @@ import type {Env} from '../types.js';
 import {sha256} from '../version.js';
 import {intervalSchema} from './time.js';
 import {memoryKeySchema,memoryTypes,normativeForces} from './model.js';
-import {MemoryError,now,q,guard,requireScope,scopeGuard,batchOrExplain,canManageMemory,requireMemoryManagement,type MemoryAccess} from './access.js';
+import {MemoryError,now,q,guard,requireScope,readScopeBatch,scopeGuard,batchOrExplain,canManageMemory,requireMemoryManagement,type MemoryAccess} from './access.js';
 import {retireMemoryVectors} from './indexing.js';
 
 /* Explicit management. Archive is reversible; permanent deletion requires owner or renewed agent authorization and is never a Curator operation. */
@@ -27,12 +27,12 @@ type ListRow={id:string;type:string;title:string;subject_id:string|null;attribut
  updated_at:string;last_verified_at:string|null;excerpt:string};
 /** Bounded, cursor-paged listing ordered by most recent change. Literal query matches title or body. */
 export async function listMemoryEntries(env:Env,a:MemoryAccess,raw:unknown){
- const input=listMemoryInput.parse(raw);await requireScope(env,a);
- // Withdrawn entries are visible only to the owner's management view, never to agents.
- if(!canManageMemory(a)&&(input.status==='withdrawn'||input.status==='archived'||input.status==='all'))throw new MemoryError('OWNER_REQUIRED');
+ const input=listMemoryInput.parse(raw);
+ // Archived entries require renewed management consent or owner access.
+ if(!canManageMemory(a)&&(input.status==='withdrawn'||input.status==='archived'||input.status==='all')){await requireScope(env,a);throw new MemoryError('OWNER_REQUIRED');}
  const status=input.status==='archived'?'withdrawn':input.status;
  const after=decodeCursor(input.cursor),like=input.query?'%'+input.query.replace(/[\\%_]/g,m=>'\\'+m)+'%':null;
- const rows=(await q(env,`SELECT e.id,e.type,e.title,e.subject_id,e.attribute_key,e.qualifier_key,e.cardinality,e.status,e.archived_from,e.freshness,e.core_policy,
+ const [result]=await readScopeBatch(env,a,[q(env,`SELECT e.id,e.type,e.title,e.subject_id,e.attribute_key,e.qualifier_key,e.cardinality,e.status,e.archived_from,e.freshness,e.core_policy,
    e.normative_force,e.state_revision,e.semantic_revision,e.body_revision,e.updated_at,e.last_verified_at,substr(c.content,1,240) AS excerpt
   FROM memory_entries e JOIN memory_revisions c ON c.scope_id=e.scope_id AND c.entry_id=e.id AND c.semantic_revision=e.semantic_revision
   WHERE e.scope_id=? AND (?='all' OR e.status=?) AND (? IS NULL OR e.type=?) AND (? IS NULL OR e.normative_force=?)
@@ -40,7 +40,8 @@ export async function listMemoryEntries(env:Env,a:MemoryAccess,raw:unknown){
    AND (? IS NULL OR e.updated_at<? OR (e.updated_at=? AND e.id<?))
   ORDER BY e.updated_at DESC,e.id DESC LIMIT ?`,a.scopeId,status,status,input.type??null,input.type??null,
   input.normativeForce??null,input.normativeForce??null,like,like,like,after?.u??null,after?.u??null,after?.u??null,after?.i??null,input.limit+1)
-  .all<ListRow>()).results;
+  ]);
+ const rows=result!.results as ListRow[];
  const page=rows.slice(0,input.limit),last=page.at(-1);
  return {items:page.map(r=>({id:r.id,type:r.type,title:r.title,subjectId:r.subject_id,attributeKey:r.attribute_key,qualifierKey:r.qualifier_key,
   cardinality:r.cardinality,status:r.status,lifecycle:r.status==='withdrawn'?'archived':'normal',assertionStatus:r.status==='withdrawn'?r.archived_from:r.status,freshness:r.freshness,corePolicy:r.core_policy,normativeForce:r.normative_force,
@@ -54,18 +55,23 @@ type HistoryRow={semantic_revision:number;body_revision:number;change_kind:strin
 /** Full audit history of one entry, including corrected errors (labelled by disposition).
  * Each revision stores its full body; bodies are verified against stored hashes. */
 export async function memoryEntryHistory(env:Env,a:MemoryAccess,id:string,limit=20){
- await requireScope(env,a);
- const current=await q(env,'SELECT status FROM memory_entries WHERE scope_id=? AND id=?',a.scopeId,id).first<{status:string}>();
- if(!current||(!canManageMemory(a)&&current.status==='withdrawn'))throw new MemoryError('MEMORY_NOT_FOUND');
- const rows=(await q(env,`SELECT r.semantic_revision,r.body_revision,r.change_kind,r.snapshot_json,r.actor_id,r.reason,r.mutation_id,r.recorded_at,
+ const pageSize=Math.min(Math.max(limit,1),50);
+ const [currentResult,revisionsResult,sourcesResult,eventsResult]=await readScopeBatch(env,a,[
+ q(env,'SELECT status FROM memory_entries WHERE scope_id=? AND id=?',a.scopeId,id),
+ q(env,`SELECT r.semantic_revision,r.body_revision,r.change_kind,r.snapshot_json,r.actor_id,r.reason,r.mutation_id,r.recorded_at,
    s.disposition,s.time_json,r.content,r.content_sha256
   FROM memory_revisions r JOIN memory_assertions s ON s.scope_id=r.scope_id AND s.entry_id=r.entry_id AND s.semantic_revision=r.semantic_revision
-  WHERE r.scope_id=? AND r.entry_id=? ORDER BY r.semantic_revision DESC LIMIT ?`,a.scopeId,id,Math.min(Math.max(limit,1),50)).all<HistoryRow>()).results;
- const sources=(await q(env,`SELECT v.semantic_revision,s.id,s.source_kind,s.basis,s.observed_at,s.recorded_at
+  WHERE r.scope_id=? AND r.entry_id=? ORDER BY r.semantic_revision DESC LIMIT ?`,a.scopeId,id,pageSize),
+ q(env,`SELECT v.semantic_revision,s.id,s.source_kind,s.basis,s.observed_at,s.recorded_at
   FROM memory_evidence v JOIN memory_sources s ON s.scope_id=v.scope_id AND s.id=v.source_id WHERE v.scope_id=? AND v.entry_id=?
-  ORDER BY v.semantic_revision,s.id`,a.scopeId,id).all<{semantic_revision:number;id:string;source_kind:string;basis:string;observed_at:string|null;recorded_at:string}>()).results;
- const events=(await q(env,'SELECT kind,actor_id,reason,recorded_at FROM memory_events WHERE scope_id=? AND entry_id=? ORDER BY seq DESC LIMIT 20',a.scopeId,id)
-  .all<{kind:string;actor_id:string;reason:string;recorded_at:string}>()).results;
+  AND v.semantic_revision IN (SELECT semantic_revision FROM memory_revisions WHERE scope_id=? AND entry_id=? ORDER BY semantic_revision DESC LIMIT ?)
+  ORDER BY v.semantic_revision,s.id`,a.scopeId,id,a.scopeId,id,pageSize),
+ q(env,'SELECT kind,actor_id,reason,recorded_at FROM memory_events WHERE scope_id=? AND entry_id=? ORDER BY seq DESC LIMIT 20',a.scopeId,id)]);
+ const current=currentResult!.results[0] as {status:string}|undefined;
+ if(!current||(!canManageMemory(a)&&current.status==='withdrawn'))throw new MemoryError('MEMORY_NOT_FOUND');
+ const rows=revisionsResult!.results as HistoryRow[];
+ const sources=sourcesResult!.results as {semantic_revision:number;id:string;source_kind:string;basis:string;observed_at:string|null;recorded_at:string}[];
+ const events=eventsResult!.results as {kind:string;actor_id:string;reason:string;recorded_at:string}[];
  const revisions=await Promise.all(rows.map(async r=>{
   const content=r.content;
   if(await sha256(content)!==r.content_sha256)throw new MemoryError('MEMORY_CONTENT_CORRUPT');

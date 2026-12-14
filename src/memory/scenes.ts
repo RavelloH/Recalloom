@@ -3,7 +3,7 @@ import type {Env} from '../types.js';
 import {sha256} from '../version.js';
 import {memoryIdSchema} from './model.js';
 import {containsCredential} from './evidence-policy.js';
-import {MemoryError,now,q,guard,requireScope,scopeGuard,batchOrExplain,requireMemoryManagement,canManageMemory,type MemoryAccess} from './access.js';
+import {MemoryError,now,q,guard,requireScope,readScopeBatch,scopeGuard,batchOrExplain,requireMemoryManagement,canManageMemory,type MemoryAccess} from './access.js';
 
 /* Scenes (projects, topics, goals) and their checkpoints. Scenes organize memories; they
  * are not sessions, tags or folders. Assignment is explicit: the Curator must name a
@@ -30,18 +30,16 @@ export async function loadScenes(env:Env,scopeId:string,where:string,...args:unk
 
 export async function listScenes(env:Env,a:MemoryAccess,raw:unknown){
  const input=z.object({status:z.enum(['active','dormant','archived','all']).default('active'),limit:z.number().int().min(1).max(100).default(50)}).strict().parse(raw);
- await requireScope(env,a);
- const scenes=await loadScenes(env,a.scopeId,"AND (?='all' OR s.status=?) ORDER BY s.updated_at DESC LIMIT ?",input.status,input.status,input.limit);
- const counts=new Map((await q(env,'SELECT scene_id,count(*) n FROM memory_scene_members WHERE scope_id=? AND scene_id IN (SELECT value FROM json_each(?)) GROUP BY scene_id',a.scopeId,JSON.stringify(scenes.map(s=>s.id))).all<{scene_id:string;n:number}>()).results.map(r=>[r.scene_id,r.n]));
- return {items:scenes.map(s=>({...s,memories:counts.get(s.id)??0}))};
+ const [result]=await readScopeBatch(env,a,[q(env,"SELECT x.*,(SELECT count(*) FROM memory_scene_members m WHERE m.scope_id=? AND m.scene_id=x.id) AS memories FROM ("+SELECT_SCENE+" AND (?='all' OR s.status=?) ORDER BY s.updated_at DESC LIMIT ?) x",a.scopeId,a.scopeId,input.status,input.status,input.limit)]);
+ return {items:(result!.results as (SceneRow&{memories:number})[]).map(row=>({...sceneFromRow(row),memories:row.memories}))};
 }
 export async function readScene(env:Env,a:MemoryAccess,id:string){
- await requireScope(env,a);
- const [scene]=await loadScenes(env,a.scopeId,'AND s.id=?',id);
- if(!scene)throw new MemoryError('SCENE_NOT_FOUND');
- const members=(await q(env,`SELECT e.id,e.type,e.title,e.normative_force,e.status FROM memory_scene_members m JOIN memory_entries e ON e.scope_id=m.scope_id AND e.id=m.entry_id
-  WHERE m.scope_id=? AND m.scene_id=? AND (e.status IN ('active','retired') OR ?=1) ORDER BY e.updated_at DESC LIMIT 100`,a.scopeId,id,Number(canManageMemory(a))).all<Record<string,unknown>>()).results;
- return {...scene,members};
+ const [sceneResult,membersResult]=await readScopeBatch(env,a,[q(env,SELECT_SCENE+' AND s.id=?',a.scopeId,id),
+ q(env,`SELECT e.id,e.type,e.title,e.normative_force,e.status FROM memory_scene_members m JOIN memory_entries e ON e.scope_id=m.scope_id AND e.id=m.entry_id
+  WHERE m.scope_id=? AND m.scene_id=? AND (e.status IN ('active','retired') OR ?=1) ORDER BY e.updated_at DESC LIMIT 100`,a.scopeId,id,Number(canManageMemory(a)))]);
+ const row=sceneResult!.results[0] as SceneRow|undefined;
+ if(!row)throw new MemoryError('SCENE_NOT_FOUND');
+ return {...sceneFromRow(row),members:membersResult!.results as Record<string,unknown>[]};
 }
 
 const statusInput=z.object({expectedStateRevision:z.number().int().min(1),status:z.enum(['active','dormant','archived']).optional(),
@@ -277,10 +275,11 @@ export async function namedSceneCandidates(env:Env,scopeId:string,text:string,re
 
 export const sceneHistoryInput=z.object({stream:z.enum(['scene','checkpoint']).default('scene'),beforeRevision:z.number().int().positive().optional(),limit:z.number().int().min(1).max(100).default(30)}).strict();
 export async function sceneHistory(env:Env,a:MemoryAccess,id:string,raw:unknown){
- const input=sceneHistoryInput.parse(raw);await requireScope(env,a);
- const exists=await q(env,'SELECT 1 AS found FROM memory_scenes WHERE scope_id=? AND id=?',a.scopeId,id).first();
- if(!exists)throw new MemoryError('SCENE_NOT_FOUND');
- const rows=(await q(env,'SELECT revision,recorded_at,change_json FROM memory_scene_history WHERE scope_id=? AND scene_id=? AND stream=? AND revision<? ORDER BY revision DESC LIMIT ?',a.scopeId,id,input.stream,input.beforeRevision??Number.MAX_SAFE_INTEGER,input.limit+1).all<{revision:number;recorded_at:string;change_json:string}>()).results;
+ const input=sceneHistoryInput.parse(raw);
+ const [exists,result]=await readScopeBatch(env,a,[q(env,'SELECT 1 AS found FROM memory_scenes WHERE scope_id=? AND id=?',a.scopeId,id),
+ q(env,'SELECT revision,recorded_at,change_json FROM memory_scene_history WHERE scope_id=? AND scene_id=? AND stream=? AND revision<? ORDER BY revision DESC LIMIT ?',a.scopeId,id,input.stream,input.beforeRevision??Number.MAX_SAFE_INTEGER,input.limit+1)]);
+ if(!exists!.results.length)throw new MemoryError('SCENE_NOT_FOUND');
+ const rows=result!.results as {revision:number;recorded_at:string;change_json:string}[];
  const page=rows.slice(0,input.limit);
  return {id,stream:input.stream,retention:100,items:page.map(r=>({revision:r.revision,recordedAt:r.recorded_at,change:JSON.parse(r.change_json)})),nextBeforeRevision:rows.length>input.limit?page.at(-1)!.revision:null};
 }

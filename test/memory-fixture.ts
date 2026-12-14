@@ -8,7 +8,7 @@ import {commitMemoryMutation,registerMemorySource,MemoryError,type MemoryAccess}
 export function memoryFixture(through?:string){
  const sql=new DatabaseSync(':memory:');sql.exec('PRAGMA foreign_keys=ON');
  for(const file of readdirSync('migrations').filter(n=>n.endsWith('.sql')&&(!through||n<=through)).sort())sql.exec(readFileSync('migrations/'+file,'utf8'));
- let beforeBatch:(()=>void)|undefined;
+ let beforeBatch:(()=>void)|undefined,beforeWriteBatch:(()=>void)|undefined;
  const prepare=(query:string)=>{let args:unknown[]=[];return {
   query,get args(){return args;},bind(...values:unknown[]){args=values;return this;},
   async all(){return {results:sql.prepare(query).all(...args as never[])};},
@@ -17,6 +17,7 @@ export function memoryFixture(through?:string){
  };};
  const DB={prepare,async batch(statements:ReturnType<typeof prepare>[]){
   const callback=beforeBatch;beforeBatch=undefined;callback?.();
+  if(statements.some(s=>!/^\s*(?:SELECT|WITH)\b/i.test(s.query))){const write=beforeWriteBatch;beforeWriteBatch=undefined;write?.();}
   // Like D1: one transaction; SELECT statements return rows, others return change counts.
   sql.exec('BEGIN');try{const results=[];for(const s of statements)results.push(/^\s*(?:SELECT|WITH)\b/i.test(s.query)?{...await s.all(),meta:{changes:0}}:await s.run());sql.exec('COMMIT');return results;}catch(e){sql.exec('ROLLBACK');throw e;}
  }};
@@ -29,6 +30,6 @@ export function memoryFixture(through?:string){
   op:'create',type:'fact',title:'Atlas RAM',content,subjectId:'atlas',attributeKey:'ram',cardinality:'single',sourceIds:[sourceId],...opts
  }]});
  const count=(table:string,where='1')=>Number(sql.prepare(`SELECT count(*) n FROM ${table} WHERE ${where}`).get()!.n);
- return {sql,env,owner,other,source,create,count,onBatch:(callback:()=>void)=>{beforeBatch=callback;}};
+ return {sql,env,owner,other,source,create,count,onBatch:(callback:()=>void)=>{beforeBatch=callback;},onWriteBatch:(callback:()=>void)=>{beforeWriteBatch=callback;}};
 }
 export const memoryErr=(code:string)=>(e:unknown)=>e instanceof MemoryError&&e.code===code;
