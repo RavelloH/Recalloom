@@ -1,3 +1,5 @@
+import {webHmacHex} from './web-keys.js';
+
 /**
  * The form submits to /authorize on this origin. Browsers also enforce form-action
  * on the redirect chain after an OAuth 302; include the validated client callback
@@ -40,7 +42,7 @@ export function consentForm(
     + box('notes:read', '读取知识库', '搜索、读取记录、任务及历史版本。')
     + box('notes:write', '写入知识库', '创建、编辑、移动及管理记录和任务。需要读取知识库。')
     + box('memory:read', '读取记忆', '读取正式记忆条目、有效期及审计历史。')
-    + box('memory:write', '写入记忆', '提交经证据约束的记忆更新。不能永久删除。需要读取记忆。')
+    + box('memory:write', '管理记忆', '允许客户端主动创建、编辑和管理记忆；完整管理能力包括归档、恢复、永久删除及场景管理。需要读取记忆。')
     + '</fieldset>';
   const publisher = clientDomain
     ? '<p>客户端域名：<strong>' + escapeHtml(clientDomain) + '</strong></p>'
@@ -100,4 +102,12 @@ export function consentRedirect(headers:Headers,browser:boolean):Response{
  out.set('x-content-type-options','nosniff');
  out.set('content-security-policy',"default-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'");
  return new Response('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="0;url='+escaped+'"><title>正在返回客户端</title></head><body><p>正在返回客户端。</p><p><a rel="noreferrer" href="'+escaped+'">如果没有自动跳转，请点击继续。</a></p></body></html>',{status:200,headers:out});
+}
+
+/** Bind the form to the displayed consent contract, not just its handle and URL.
+ * Bump when a scope gains additional privileges or its consent semantics change. */
+export const OAUTH_CONSENT_VERSION=2;
+export function consentPageSignature(request:Request,masterSecret:string,handle:string){
+ const url=new URL(request.url);
+ return webHmacHex(masterSecret,'proof',JSON.stringify(['oauth-consent-page',OAUTH_CONSENT_VERSION,handle,url.pathname+url.search]));
 }

@@ -49,7 +49,8 @@ async function setup(knowledgeDocs:number){
   f.sql.prepare("INSERT INTO record_contents(record_id,content,revision,content_sha256) VALUES(?,'x',1,'h')").run(id);
   await knowledge.index.upsert([{id:'k'+n,values:embedding('Atlas 主机内存多少'),metadata:{record_id:id,revision:1}}]);
  }
- // Count only recall traffic from here on.
+ // Count only recall traffic from here on, excluding setup embeddings.
+ counts.embeddings=0;
  const prepare=env.DB.prepare,batch=env.DB.batch;
  env.DB={prepare(query:string){const s=prepare(query);
    for(const m of ['all','first','run'] as const){const orig=s[m].bind(s);s[m]=async()=>{if(!s.inBatch){counts.roundTrips++;counts.statements++;}return orig();};}

@@ -2,7 +2,7 @@ import {z} from 'zod';
 import type {Env} from '../types.js';
 import {embed} from '../indexing.js';
 import {requireScope,scopeRead,assertScopeRow,q,sessionKey,type MemoryAccess} from './access.js';
-import {loadScenes,type SceneSummary} from './scenes.js';
+import {loadScenes,namedSceneCandidates,namedSceneQuery,matchNamedScenes,sceneFromRow,scenesForMemories,type SceneRow,type SceneSummary} from './scenes.js';
 import {memoryQueryProjection} from './indexing.js';
 import {recordPathsQuery} from '../record-paths.js';
 import {shortIdMap,displayId} from '../short-id.js';
@@ -49,7 +49,7 @@ const currentSelect=(from="memory_entries e",extra="")=>`SELECT e.id,e.type,e.ti
  WHERE e.scope_id=? AND e.status='active' AND a.disposition='current' AND (a.start_kind<>'known' OR a.valid_from<=strftime('%Y-%m-%dT%H:%M:%fZ','now')) AND (a.end_kind<>'known' OR a.valid_until>strftime('%Y-%m-%dT%H:%M:%fZ','now'))`;
 const SELECT_CURRENT=currentSelect();
 /** Content-free continuation ("继续", "go on"): only these may need a project choice. */
-const CONTINUATION=/^(继续|接着|接着来|然后呢?|下一步|继续吧|好的?继续|go on|continue|carry on|proceed|next|keep going)[\s。.!！?？…]*$/i;
+const CONTINUATION=/^(?:(?:很好|好的?|不错|非常好)[，,。!！\s]*)?(继续(?:推进|吧)?|接着|接着来|然后呢?|下一步|go on|continue|carry on|proceed|next|keep going)[\s。.!！?？…]*$/i;
 const FORCE_ORDER:Record<string,number>={must_not:0,must:1,should:2,prefer:3,none:4};
 const SHARES={core:0.14,constraint:0.22,scene:0.22,memory:0.42};
 /** Calibrated for EmbeddingGemma 2 (512d). Internal seam for tests with other embedders. */
@@ -109,18 +109,31 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
   return {memory,knowledge};
  })().catch(()=>undefined);
 
- // Scenes: explicit IDs, else the session's current scene. Never guessed from similarity.
+ // Common non-continuation queries resolve named scenes in the final hydration batch.
+ // Explicit/continuation lookups can depend on the session pointer and remain separate.
+ const simpleSceneLookup=!(input.sceneIds?.length)&&!CONTINUATION.test(input.query.trim());
+ const namedQuery=simpleSceneLookup?namedSceneQuery(env,a.scopeId,input.query):undefined;
  const sceneTask=(async()=>{
-  let ids=input.sceneIds??[];
-  if(!ids.length&&input.sessionId){
-   const row=await q(env,'SELECT current_scene_id FROM memory_sessions WHERE scope_id=? AND id=?',a.scopeId,await sessionKey(a,input.sessionId)).first<{current_scene_id:string|null}>();
-   if(row?.current_scene_id)ids=[row.current_scene_id];
+  let scenes:SceneSummary[]=[],choices:SceneSummary[]=[];
+  const explicit=input.sceneIds??[],continuation=CONTINUATION.test(input.query.trim());
+  if(explicit.length)scenes=await loadScenes(env,a.scopeId,"AND s.status<>'archived' AND s.id IN (SELECT value FROM json_each(?))",JSON.stringify(explicit));
+  else if(!simpleSceneLookup){
+   const named=await namedSceneCandidates(env,a.scopeId,input.query);
+   if(named.length===1)scenes=named;
+   else if(named.length>1)choices=named.slice(0,3);
+   else if(continuation){
+    const prior=input.previousMessage?await namedSceneCandidates(env,a.scopeId,input.previousMessage):[];
+    if(prior.length===1)scenes=prior;
+    else if(prior.length>1)choices=prior.slice(0,3);
+    else if(input.sessionId){
+     const row=await q(env,'SELECT current_scene_id FROM memory_sessions WHERE scope_id=? AND id=?',a.scopeId,await sessionKey(a,input.sessionId)).first<{current_scene_id:string|null}>();
+     if(row?.current_scene_id)scenes=await loadScenes(env,a.scopeId,"AND s.status<>'archived' AND s.id=?",row.current_scene_id);
+    }
+    if(!scenes.length&&!choices.length)choices=await loadScenes(env,a.scopeId,"AND s.status='active' AND s.kind='goal' ORDER BY s.updated_at DESC LIMIT 3");
+   }
   }
-  const scenes=ids.length?await loadScenes(env,a.scopeId,"AND s.status<>'archived' AND s.id IN (SELECT value FROM json_each(?))",JSON.stringify(ids)):[];
-  // A short message with no known scene: offer choices, do not resume one blindly.
-  const choices=!scenes.length&&CONTINUATION.test(input.query.trim())?(await loadScenes(env,a.scopeId,"AND s.status='active' AND s.kind='goal' ORDER BY s.updated_at DESC LIMIT 3")):[];
   const refs=[...new Set(scenes.flatMap(s=>s.checkpoint?.constraintRefs??[]))];
-  const refRows=refs.length?(await q(env,SELECT_CURRENT+" AND e.freshness<>'unverified' AND e.normative_force<>'none' AND e.id IN (SELECT value FROM json_each(?))",a.scopeId,JSON.stringify(refs)).all<EntryRow>()).results:[];
+  const refRows=refs.length?(await q(env,SELECT_CURRENT+" AND e.freshness='verified' AND e.normative_force<>'none' AND e.id IN (SELECT value FROM json_each(?))",a.scopeId,JSON.stringify(refs)).all<EntryRow>()).results:[];
   mark('scenes');return {scenes,choices,refRows};
  })();
  const [vectors,sceneData]=await Promise.all([withDeadline(vectorTask,deadline),sceneTask]);
@@ -168,7 +181,7 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
  const liveFrom=`json_each(?) h
     CROSS JOIN memory_entries e ON e.id=json_extract(h.value,'$.entry')
     CROSS JOIN memory_index_jobs j ON j.scope_id=e.scope_id AND j.entry_id=e.id`;
- const liveQuery=q(env,currentSelect(liveFrom,',h.value AS hit')+`
+ const liveQuery=q(env,currentSelect(liveFrom,',h.value AS hit, EXISTS(SELECT 1 FROM memory_scene_members sm WHERE sm.scope_id=e.scope_id AND sm.entry_id=e.id) AS has_scene')+`
     AND j.state='done' AND j.published_generation=json_extract(h.value,'$.gen')
     AND EXISTS(SELECT 1 FROM json_each(j.vector_ids) v WHERE v.value=json_extract(h.value,'$.id'))`,
     JSON.stringify(hits),a.scopeId);
@@ -177,12 +190,21 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
  const pathQuery=recordPathsQuery(env,[...knowledgeHits.keys()]);
  // Use a single D1 batch for final hydration and the revocation fence, rather
  // than separate cross-region round trips for Memory, Knowledge and scope.
- const [liveResult,literalResult,knowledgeResult,coreResult,constraintResult,fence,pathResult]=await env.DB.batch([
-  liveQuery,literalQuery(hits.length>0),knowledgeQuery,coreQuery,constraintQuery,scopeRead(env,a),pathQuery
+ const [liveResult,literalResult,knowledgeResult,coreResult,constraintResult,fence,pathResult,namedResult]=await env.DB.batch([
+  liveQuery,literalQuery(hits.length>0),knowledgeQuery,coreQuery,constraintQuery,scopeRead(env,a),pathQuery,...(namedQuery?[namedQuery]:[])
  ]);
  assertScopeRow(a,fence!.results[0] as {epoch:number;grant_ok:number|null}|undefined);
+ if(namedResult){
+  const matched=matchNamedScenes(input.query,(namedResult.results as SceneRow[]).map(sceneFromRow));
+  if(matched.length===1)sceneData.scenes=matched;
+  else if(matched.length>1)sceneData.choices=matched.slice(0,3);
+  const refs=[...new Set(sceneData.scenes.flatMap(s=>s.checkpoint?.constraintRefs??[]))];
+  if(refs.length){const [refResult,check]=await env.DB.batch([q(env,SELECT_CURRENT+" AND e.freshness='verified' AND e.normative_force<>'none' AND e.id IN (SELECT value FROM json_each(?))",a.scopeId,JSON.stringify(refs)),scopeRead(env,a)]);assertScopeRow(a,check!.results[0] as {epoch:number;grant_ok:number|null}|undefined);sceneData.refRows=refResult!.results as EntryRow[];}
+  mark('scenes');
+ }
  const core=coreResult!.results as EntryRow[],constraints=constraintResult!.results as EntryRow[];
- const live=liveResult!.results as (EntryRow&{hit:string})[];
+ const live=liveResult!.results as (EntryRow&{hit:string;has_scene:number})[];
+ const linkedEntries=new Set(live.filter(r=>r.has_scene).map(r=>r.id));
  const rows=new Map<string,EntryRow>();
  for(const row of live){const h=JSON.parse(row.hit) as typeof hits[number];scores.set(h.entry,Math.max(scores.get(h.entry)??0,h.score));rows.set(row.id,row);}
  if(live.length!==hits.length)degraded.push('stale_vector_filtered');
@@ -217,7 +239,10 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
 
  // Budgeted assembly. Unused share flows to later sections.
  const budget=input.budgetTokens,items:RecallItem[]=[],seen=new Set<string>();
- let used=0,carry=0;
+ let used=0,carry=0,requiredRemaining=0;
+ const requiredIds=new Set<string>();
+ const isHard=(r:EntryRow)=>r.normative_force==='must'||r.normative_force==='must_not';
+ const itemCost=(r:EntryRow)=>estimateTokens(trustLabel(trustOf(r,a.actorId))+r.title+r.content)+12;
  const toItem=(r:EntryRow,section:RecallItem['section']):RecallItem=>({id:r.id,semanticRevision:r.semantic_revision,section,type:r.type,title:r.title,
   subjectId:r.subject_id,normativeForce:r.normative_force,content:r.content,...(scores.has(r.id)?{score:Number(scores.get(r.id)!.toFixed(4))}:{}),
   validity:JSON.parse(r.time_json),trust:trustOf(r,a.actorId)});
@@ -225,11 +250,14 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
   let allowance=Math.floor(budget*share)+carry,spent=0;
   for(const r of rows){
    if(seen.has(r.id))continue;
-   const hard=r.normative_force==='must'||r.normative_force==='must_not';
+   const hard=isHard(r);
    if(excluded.has(r.id+'@'+r.semantic_revision)&&!hard)continue;
    // The trust label is part of what the model reads, so it counts against the budget.
-   const cost=estimateTokens(trustLabel(trustOf(r,a.actorId))+r.title+r.content)+12;
-   if(spent+cost>allowance&&!hard)continue;
+   const cost=itemCost(r);
+   // Reserve space for required constraints in later sections. Only required
+   // constraints themselves may exceed the estimated Memory budget.
+   if(!hard&&(spent+cost>allowance||used+spent+cost+requiredRemaining>budget))continue;
+   if(requiredIds.delete(r.id))requiredRemaining-=cost;
    seen.add(r.id);items.push(toItem(r,section));spent+=cost;
   }
   used+=spent;carry=Math.max(0,allowance-spent);
@@ -241,16 +269,25 @@ export async function contextSearch(env:Env,a:MemoryAccess,raw:unknown,options:{
 
  const top=Math.max(0,...memoryRows.map(r=>scores.get(r.id)??0));
  if(vectorBacked)memoryRows=memoryRows.filter(r=>{const s=scores.get(r.id)??0;return literalIds.has(r.id)||(s>=gates.memoryFloor&&s>=top-gates.memorySpread);});
+ // Member hits suggest a possible scene, never auto-resume or inject its checkpoint.
+ if(!sceneData.scenes.length&&!sceneData.choices.length&&!input.sceneIds?.length&&vectorBacked&&Date.now()<deadline){
+  const related=memoryRows.filter(r=>r.freshness==='verified'&&!literalIds.has(r.id)).map(r=>r.id).slice(0,12).filter(id=>linkedEntries.has(id));
+  if(related.length>=2){const [candidates,fence]=await Promise.all([scenesForMemories(env,a.scopeId,related),scopeRead(env,a).first<{epoch:number;grant_ok:number|null}>()]);assertScopeRow(a,fence??undefined);sceneData.choices=candidates;}
+ }
  // must_not always applies. Other constraints are dropped only when clearly unrelated;
  // without vector evidence every applicable constraint is kept (fail safe).
  const applicable=constraints.filter(r=>r.normative_force==='must_not'||r.normative_force==='must'||!vectorBacked||(scores.get(r.id)??0)>=gates.constraintFloor);
+ // Reserve the unique hard rules before spending on optional checkpoint text.
+ for(const r of [...sceneData.refRows,...applicable,...memoryRows])if(isHard(r)&&!requiredIds.has(r.id)){requiredIds.add(r.id);requiredRemaining+=itemCost(r);}
  // Constraints a resumed scene's checkpoint points at are applicable regardless of similarity.
  fill(sceneData.refRows,'scene',SHARES.scene);
- const sceneBlock=renderScenes(sceneData.scenes);used+=estimateTokens(sceneBlock);carry=Math.max(0,carry-estimateTokens(sceneBlock));
+ const sceneAllowance=Math.min(carry,Math.max(0,budget-used-requiredRemaining));
+ const sceneBlock=renderScenes(sceneData.scenes,Math.min(200,Math.floor(budget*0.1)),options.knowledge?Math.min(80,Math.floor(budget*0.04)):0,sceneAllowance,()=>degraded.push('scene_context_budget_limited'));
+ used+=estimateTokens(sceneBlock);carry=Math.max(0,carry-estimateTokens(sceneBlock));
  // Constraints: hard rules first, then those relevant to this turn, then recency.
  fill([...applicable].sort((x,y)=>(FORCE_ORDER[x.normative_force]!-FORCE_ORDER[y.normative_force]!)||((scores.get(y.id)??0)-(scores.get(x.id)??0))),'constraint',SHARES.constraint);
  fill(core,'core',SHARES.core);
- fill(memoryRows.sort((x,y)=>Number(literalIds.has(y.id))-Number(literalIds.has(x.id))||(scores.get(y.id)??0)-(scores.get(x.id)??0)),'memory',SHARES.memory);
+ fill(memoryRows.sort((x,y)=>Number(literalIds.has(y.id))-Number(literalIds.has(x.id))||Number(y.core_policy==='relevant')-Number(x.core_policy==='relevant')||(scores.get(y.id)??0)-(scores.get(x.id)??0)),'memory',SHARES.memory);
  if(used>budget)degraded.push('required_constraints_over_budget');
  // Display IDs are computed locally: no extra D1 round trip on the recall path.
  const ids=shortIdMap([...items.map(i=>i.id),...knowledgeCandidates.map(k=>k.id)]);
@@ -280,15 +317,36 @@ export function trustLabel(t:RecallTrust){
 /** Neutralize the block delimiters and line structure inside stored text. */
 const safe=(text:string)=>text.replace(/<(\/?)recalloom-memory/gi,'＜$1recalloom-memory').replace(/\s*\n\s*/g,' ').replace(/^#+\s*/,'');
 /** Where each resumed scene stands. Approval is not permission; proposals are marked. */
-export function renderScenes(scenes:SceneSummary[]){
- return scenes.map(s=>{
-  const cp=s.checkpoint,lines=[`## Scene: ${safe(s.name)}${s.kind==='goal'?' (goal: '+(s.goalStatus??'active')+')':''} (${s.id})`];
-  if(s.externalRef)lines.push('- Task system: '+safe(s.externalRef)+' (the task system is authoritative for progress)');
-  if(cp?.approval)lines.push('- Prior approval (not proof of execution or current authorization; confirm before acting): '+safe(cp.approval.text));
-  for(const v of cp?.verified??[])lines.push('- Verified: '+safe(v.text));
-  for(const n of cp?.next??[])lines.push((n.status==='confirmed'?'- Next step (user-confirmed): ':'- Next step (proposal only): ')+safe(n.text));
+export function renderScenes(scenes:SceneSummary[],reportedBudget=200,resourceBudget=0,totalBudget=Infinity,onOmitted?:()=>void){
+ let remainingReports=reportedBudget,remainingResources=resourceBudget,resourceCount=0,remaining=totalBudget,limited=false;
+ const blocks=scenes.map((s,i)=>{
+  const cp=s.checkpoint,lines:string[]=[];
+  // Divide the remaining scene share so an oversized first checkpoint cannot
+  // crowd out every other scene. Unused space is carried to the next one.
+  let room=Math.floor(remaining/(scenes.length-i)),spent=0,omitted=false;
+  const put=(line:string)=>{const cost=estimateTokens(line)+1;if(cost>room-spent){omitted=true;return false;}lines.push(line);spent+=cost;return true;};
+  const header='## Scene: '+safe(s.name)+(s.kind==='goal'?' (goal: '+(s.goalStatus??'active')+')':'')+' ('+s.id+')';
+  if(!put(header)&&!put('## Scene ('+s.id+')')){limited=true;return '';}
+  if(s.externalRef)put('- Task system: '+safe(s.externalRef)+' (the task system is authoritative for progress)');
+  if(cp?.approval)put('- Prior approval (not proof of execution or current authorization; confirm before acting): '+safe(cp.approval.text));
+  for(const v of cp?.verified??[])put('- Verified: '+safe(v.text));
+  const reports=cp?.reported??[];
+  let skipped=0;
+  for(const v of reports){const line='- Agent-reported progress (unverified; check before relying): '+safe(v.text),cost=estimateTokens(line)+1;if(cost>remainingReports||!put(line)){skipped++;continue;}remainingReports-=cost;}
+  if(skipped){const hint='- Additional unverified reports omitted; read the scene for details.';const cost=estimateTokens(hint)+1;if(cost<=remainingReports&&put(hint))remainingReports-=cost;}
+  for(const n of cp?.next??[])put((n.status==='confirmed'?'- Next step (user-confirmed): ':'- Next step (proposal only): ')+safe(n.text));
+  for(const ref of cp?.resourceRefs??[]){
+   if(resourceCount>=3||remainingResources<=0)break;
+   if(!/^record:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ref))continue;
+   const line='- Linked knowledge record (read current record by ID; pointer may be stale): '+ref.slice(7),cost=estimateTokens(line)+1;
+   if(cost<=remainingResources&&put(line)){remainingResources-=cost;resourceCount++;}
+  }
+  if(omitted){limited=true;put('- More scene details omitted; read the scene for details.');}
+  remaining-=spent;
   return lines.join('\n');
- }).join('\n');
+ });
+ if(limited)onOmitted?.();
+ return blocks.filter(Boolean).join('\n');
 }
 /** Shorten a long path from the left, keeping the file name intact. */
 function fitPath(path:string,maxTokens:number){
@@ -326,7 +384,7 @@ export function renderContext(items:RecallItem[],knowledgeLines:string[],sceneBl
  section('Core memories',items.filter(i=>i.section==='core'));
  if(sceneBlock)parts.push(sceneBlock);
  section('Scene constraints',items.filter(i=>i.section==='scene'));
- if(sceneChoices.length)parts.push('## Ambiguous continuation target','Possible targets; ask the user to confirm rather than choosing one yourself: '+sceneChoices.map(s=>safe(s.name)).join('; '));
+ if(sceneChoices.length)parts.push('## Ambiguous continuation target / possible scene targets','Possible targets; ask the user to confirm rather than choosing one yourself: '+sceneChoices.map(s=>safe(s.name)).join('; '));
  section('Applicable constraints',items.filter(i=>i.section==='constraint'));
  section('Relevant memories',items.filter(i=>i.section==='memory'));
  if(knowledgeLines.length)parts.push(KNOWLEDGE_HEADER,...knowledgeLines);

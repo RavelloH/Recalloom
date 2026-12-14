@@ -1,6 +1,6 @@
 import type {Env} from './types.js';
 import {StorageError} from './types.js';
-import {MemoryError,scopeRead,assertScopeRow,type MemoryAccess} from './memory/access.js';
+import {MemoryError,scopeRead,assertScopeRow,canManageMemory,type MemoryAccess} from './memory/access.js';
 
 /* Short IDs. Every stable ID is a random v4 UUID, so its first 8 hex digits are 32 random
  * bits. Inputs accept a full UUID or a unique prefix of at least 8 hex digits; model-facing
@@ -29,12 +29,12 @@ export type IdFamily='knowledge'|'memory';
 const KNOWLEDGE_TABLES=['records','folders','tasks','feed_items','smart_collections'];
 const MEMORY_TABLES=['memory_entries','memory_scenes'];
 
-function rangeSql(family:IdFamily,limit:number){
+function rangeSql(family:IdFamily,limit:number,includeArchived=false){
  const tables=family==='memory'?MEMORY_TABLES:KNOWLEDGE_TABLES;
  // Lower- and upper-case ranges: IDs are generated lower-case, but imported data could
  // differ and the BINARY range comparison is case-sensitive.
  return tables.map(t=>{
-  const scope=family==='memory'?`scope_id=? AND ${t==='memory_entries'?"status<>'withdrawn' AND ":''}`:'';
+  const scope=family==='memory'?`scope_id=? AND ${t==='memory_entries'&&!includeArchived?"status<>'withdrawn' AND ":''}`:'';
   return `SELECT id FROM (SELECT id FROM ${t} WHERE ${scope}((id>=? AND id<?) OR (id>=? AND id<?)) LIMIT ${limit})`;
  }).join(' UNION ');
 }
@@ -45,12 +45,12 @@ function rangeArgs(family:IdFamily,prefix:string,access?:MemoryAccess){
 }
 
 /** Resolve prefixes in one D1 round trip. Unique → full ID; otherwise a StorageError. */
-export async function resolveShortIds(env:Env,family:IdFamily,prefixes:string[],access?:MemoryAccess){
+export async function resolveShortIds(env:Env,family:IdFamily,prefixes:string[],access?:MemoryAccess,includeArchived=false){
  const unique=[...new Set(prefixes)];
  const resolved=new Map<string,string>();
  if(!unique.length)return resolved;
  if(family==='memory'&&!access)throw new MemoryError('INSUFFICIENT_SCOPE');
- const statements=unique.map(p=>env.DB.prepare(rangeSql(family,2)).bind(...rangeArgs(family,p,access)));
+ const statements=unique.map(p=>env.DB.prepare(rangeSql(family,2,Boolean(includeArchived&&access&&canManageMemory(access)))).bind(...rangeArgs(family,p,access)));
  // Validate the trusted scope and grant in the same snapshot as the lookup, before
  // returning either resolved IDs or ambiguity details. Archived scenes remain readable.
  if(family==='memory')statements.push(scopeRead(env,access!));
@@ -148,7 +148,7 @@ export function widenIdSchema<T>(schema:T):T{
 
 /** Returns a copy of `raw` with every short ID in a UUID-typed field expanded. Full UUIDs
  * and inputs without short IDs return without touching D1. */
-export async function expandShortIds(env:Env,family:IdFamily,schema:Json,raw:unknown,memoryAccess?:()=>Promise<MemoryAccess>):Promise<unknown>{
+export async function expandShortIds(env:Env,family:IdFamily,schema:Json,raw:unknown,memoryAccess?:()=>Promise<MemoryAccess>,includeArchived=false):Promise<unknown>{
  if(!raw||typeof raw!=='object')return raw;
  const probe:Ref[]=[];
  collect(schema,raw,schema,null,'',probe);
@@ -156,7 +156,7 @@ export async function expandShortIds(env:Env,family:IdFamily,schema:Json,raw:unk
  const copy=structuredClone(raw);
  const refs:Ref[]=[];
  collect(schema,copy,schema,null,'',refs);
- const resolved=await resolveShortIds(env,family,refs.map(r=>r.value),family==='memory'?await memoryAccess?.():undefined);
+ const resolved=await resolveShortIds(env,family,refs.map(r=>r.value),family==='memory'?await memoryAccess?.():undefined,includeArchived);
  // anyOf/oneOf may report the same field twice; apply each (holder,key,kind) once.
  const done=new Map<any,Set<string>>();
  for(const ref of refs){

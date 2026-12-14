@@ -52,10 +52,10 @@ try{
  await drawer.getByText('已结束',{exact:true}).waitFor();
  await page.screenshot({path:out+'/detail.png'});
  // Withdraw, then find and restore it under "已撤回".
- await drawer.getByRole('button',{name:'撤回'}).click();
+ await drawer.getByRole('button',{name:'归档'}).click();
  await drawer.waitFor({state:'detached'});
  assert.equal(await page.getByText('Atlas 内存',{exact:true}).count(),0,'withdrawn memory leaves the current list');
- await page.getByRole('combobox',{name:/^状态/}).click();await page.getByRole('option',{name:'已撤回'}).click();
+ await page.getByRole('combobox',{name:/^状态/}).click();await page.getByRole('option',{name:'已归档'}).click();
  await page.getByText('Atlas 内存',{exact:true}).first().click();
  await page.getByRole('dialog',{name:'记忆详情'}).getByRole('button',{name:'恢复'}).click();
  await page.getByRole('combobox',{name:/^状态/}).click();await page.getByRole('option',{name:'当前有效'}).click();
@@ -86,13 +86,13 @@ try{
   await post('/memory/snapshot/import',{bundle:{format:'recalloom-memory-snapshot-v1',exportedAt:now,scopeId:'ui-e2e',watermark:{entries:1,latestUpdate:now},sha256:sha(JSON.stringify(data)),data},dryRun:false});
   await page.goto(base+'/memory');
   const row=page.locator('.memory-row',{hasText:'Zephyr 迁移'});
-  await row.getByText('未验证 · Agent 报告',{exact:true}).waitFor();
+  await row.getByText('未验证',{exact:true}).waitFor();
   await page.screenshot({path:out+'/unverified-list.png'});
   await row.click();
   const drawer=page.getByRole('dialog',{name:'记忆详情'});
-  await drawer.getByText(/^Agent 报告，未经确认：/).waitFor();
+  await drawer.getByText(/^未经确认：/).waitFor();
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true,'no horizontal overflow');
-  await drawer.locator('.memory-history').getByText('未验证 · Agent 报告',{exact:true}).waitFor();
+  await drawer.locator('.memory-history').getByText('未验证',{exact:true}).waitFor();
   await page.waitForTimeout(600);await page.screenshot({path:out+'/unverified.png'});
   await drawer.getByRole('button',{name:'确认属实'}).click();
   const confirmBox=page.getByRole('alertdialog');await confirmBox.waitFor();
@@ -104,9 +104,100 @@ try{
   await page.keyboard.press('Escape');await drawer.waitFor({state:'detached'});
   await page.waitForFunction(()=>![...document.querySelectorAll('.memory-row')].some(e=>e.textContent?.includes('Zephyr 迁移')&&e.textContent.includes('未验证')));
  }
+
+ // Memory V2 advanced management: use actual controls, not direct mutations.
+ {
+  const first=(await post('/memory/entries',{requestId:id(),type:'experience',title:'UI 整理原始甲',content:'第一条合成整理经验'})).items[0].id;
+  const second=(await post('/memory/entries',{requestId:id(),type:'experience',title:'UI 整理原始乙',content:'第二条合成整理经验'})).items[0].id;
+  await page.reload();
+  await page.getByText('UI 整理原始甲',{exact:true}).first().click();
+  const panel=page.getByRole('dialog',{name:'记忆详情'});
+  await panel.getByRole('button',{name:'编辑身份键'}).click();
+  await panel.getByLabel('主体',{exact:true}).fill('ui_pipeline');
+  await panel.getByLabel('属性',{exact:true}).fill('method');
+  await panel.getByRole('combobox',{name:/^基数/}).click();
+  await page.getByRole('option',{name:'多值',exact:true}).click();
+  await panel.getByLabel('修改原因').fill('验收身份预览');
+  await panel.getByRole('button',{name:'预览并保存'}).click();
+  let confirm=page.getByRole('alertdialog');
+  await confirm.getByRole('button',{name:'保存身份'}).click();
+  await panel.getByText('ui_pipeline / method',{exact:true}).waitFor();
+  await panel.getByRole('button',{name:'编辑属性'}).click();
+  await panel.getByRole('combobox',{name:/^召回策略/}).click();
+  await page.getByRole('option',{name:'相关时优先',exact:true}).click();
+  await panel.getByLabel('修改原因').fill('验收召回策略');
+  await panel.getByRole('button',{name:'保存属性'}).click();
+  await panel.getByRole('button',{name:'编辑属性'}).waitFor();
+  await panel.locator('.memory-badges').getByText('相关时优先',{exact:true}).waitFor();
+  await panel.getByRole('button',{name:'合并 / 拆分',exact:true}).click();
+  await panel.getByLabel('其他记忆的完整 ID（每行一个）').fill(second);
+  await panel.getByLabel('标题',{exact:true}).fill('UI 合并结果');
+  await panel.getByLabel('正文',{exact:true}).fill('两条独立的合成整理经验');
+  await panel.getByLabel('整理原因').fill('验收合并预览');
+  await panel.getByRole('button',{name:'预览并整理'}).click();
+  confirm=page.getByRole('alertdialog');await confirm.getByRole('button',{name:'执行整理'}).click();
+  await panel.waitFor({state:'detached'});
+  await page.getByText('UI 合并结果',{exact:true}).first().click();
+  await panel.getByText('派生记忆',{exact:true}).waitFor();
+  await panel.getByRole('button',{name:'查询派生关系'}).click();
+  await panel.getByText(/UI 整理原始甲 · withdrawn/).waitFor();
+  await panel.getByText(/UI 整理原始乙 · withdrawn/).waitFor();
+  await panel.getByRole('button',{name:'合并 / 拆分',exact:true}).click();
+  await panel.getByRole('combobox',{name:/^整理方式/}).click();
+  await page.getByRole('option',{name:'拆分',exact:true}).click();
+  await panel.getByLabel('标题',{exact:true}).nth(0).fill('UI 拆分结果甲');
+  await panel.getByLabel('标题',{exact:true}).nth(1).fill('UI 拆分结果乙');
+  await panel.getByLabel('正文',{exact:true}).nth(0).fill('拆分后的第一条经验');
+  await panel.getByLabel('正文',{exact:true}).nth(1).fill('拆分后的第二条经验');
+  await panel.getByLabel('整理原因').fill('验收拆分预览');
+  await panel.getByRole('button',{name:'预览并整理'}).click();
+  await page.getByRole('alertdialog').getByRole('button',{name:'执行整理'}).click();
+  await panel.waitFor({state:'detached'});
+  await page.getByText('UI 拆分结果甲',{exact:true}).first().click();
+  await panel.getByRole('button',{name:'查询派生关系'}).click();
+  await panel.getByText(/UI 合并结果 · withdrawn/).waitFor();
+  await page.keyboard.press('Escape');await panel.waitFor({state:'detached'});
+  await page.getByRole('combobox',{name:/^状态/}).click();await page.getByRole('option',{name:'已归档'}).click();
+  await page.getByText('UI 整理原始甲',{exact:true}).first().click();
+  await panel.getByRole('button',{name:'查询派生关系'}).click();
+  await panel.getByRole('combobox',{name:/^方向/}).click();
+  await page.getByRole('option',{name:'直接派生记忆',exact:true}).click();
+  await panel.getByText(/UI 合并结果 · withdrawn/).waitFor();
+  await page.keyboard.press('Escape');await panel.waitFor({state:'detached'});
+  await page.getByRole('combobox',{name:/^状态/}).click();await page.getByRole('option',{name:'当前有效'}).click();
+  void first;
+ }
+
  // Scenes and status views.
+ const linkedRecord=await post('/records',{name:'UI 场景验收.md',kind:'document',content:'仅用于隔离场景验收的合成正文'});
  await page.getByRole('radio',{name:'场景与目标'}).click();
- await page.getByText('没有场景').waitFor();
+ await page.getByRole('button',{name:'创建场景'}).click();
+ const create=page.getByRole('dialog',{name:'创建场景'});
+ await create.getByLabel('名称',{exact:true}).fill('UI 验收项目');
+ await create.getByLabel('描述',{exact:true}).fill('隔离环境中的场景管理验收');
+ await create.getByLabel('别名（用顿号或逗号分隔）').fill('UI验收, 浏览器验收');
+ await create.getByRole('button',{name:'创建',exact:true}).click();
+ const scene=page.getByRole('dialog',{name:'场景管理'});
+ await scene.getByLabel('名称',{exact:true}).waitFor();
+ await scene.getByLabel('添加成员（完整记忆 ID）').fill(atlas);
+ await scene.getByRole('button',{name:'添加',exact:true}).click();
+ await scene.getByText(/Atlas 内存/).waitFor();
+ await scene.getByLabel('Agent 报告的进展（未验证，每行一项）').fill('隔离环境验证了场景编辑');
+ await scene.getByRole('button',{name:'保存报告进展'}).click();
+ await scene.getByRole('button',{name:'保存报告进展'}).waitFor();
+ await scene.getByRole('button',{name:'查看历史'}).click();
+ await scene.getByText('版本 3',{exact:true}).waitFor();
+ await scene.getByLabel('完整记录 ID（每行一个）').fill(linkedRecord.id);
+ const linked=page.waitForResponse(r=>r.url().includes('/checkpoint')&&r.request().method()==='POST'&&r.ok());
+ await scene.getByRole('button',{name:'保存知识库关联'}).click();await linked;
+ await scene.getByRole('button',{name:'清除资源引用'}).waitFor();
+ await scene.getByRole('combobox',{name:/^历史类型/}).click();
+ await page.getByRole('option',{name:'检查点',exact:true}).click();
+ await scene.getByText('版本 2',{exact:true}).waitFor();
+ await scene.getByText(/资源变更/).waitFor();
+ await scene.getByRole('button',{name:'关闭',exact:true}).click();
+ await page.getByText('UI 验收项目',{exact:true}).waitFor();
+ await page.getByText('别名：UI验收、浏览器验收',{exact:true}).waitFor();
  await page.getByRole('radio',{name:'状态与备份'}).click();
  await page.getByText('当前记忆').waitFor();
  await page.getByRole('button',{name:'下载记忆备份'}).waitFor();
@@ -131,7 +222,7 @@ try{
  await page.screenshot({path:out+'/mobile-evidence.png',fullPage:true});
  assert.deepEqual(errors,[]);
  void atlas;
- console.log('PASS Memory UI E2E: list, force badge, unverified badge/banner/confirm, detail history, supersede, withdraw/restore, forget with preview, scenes, status, backup controls, mobile dark');
+ console.log('PASS Memory UI E2E: list, force badge, unverified badge/banner/confirm, detail history, supersede, withdraw/restore, forget with preview, identity, core policy, merge/split, bidirectional lineage, scenes/resource links, status, backup controls, mobile dark');
 }catch(error){
  await page.screenshot({path:out+'/failure.png',fullPage:true}).catch(()=>{});
  console.error('DEBUG combobox:',JSON.stringify(await page.evaluate(()=>[...document.querySelectorAll('[role=combobox]')].map(e=>({name:e.getAttribute('aria-label')??e.textContent,

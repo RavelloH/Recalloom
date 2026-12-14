@@ -182,6 +182,14 @@ async function main(){
   assert.doesNotMatch(memoryConsent.body,/value="notes:write" checked/,'a Memory-aware notes:read request is not widened to notes:write');
   const memoryHandle=/<input type="hidden" name="handle" value="([^"]+)"/.exec(memoryConsent.body)?.[1];assert.ok(memoryHandle);
   const memoryHeaders={cookie:(memoryConsent.headers.get('set-cookie')??'').split(';')[0],origin:base};
+  // A pre-upgrade page was signed without a privilege-contract version. It must
+  // never grant Memory V2 management even when its handle and callback are valid.
+  const proofKey=createHmac('sha256',secret).update('recalloom:web:v1:proof').digest();
+  const legacySignature=createHmac('sha256',proofKey).update(JSON.stringify(['oauth-consent-page',memoryHandle,memoryPath])).digest('hex');
+  assert.notEqual(legacySignature,signatureOf(memoryConsent));
+  const staleApproval=await formPost(memoryPath,new URLSearchParams([['handle',memoryHandle],['consentSignature',legacySignature],['decision','approve'],['scope','memory:read'],['scope','memory:write']]),memoryHeaders);
+  status(staleApproval,403,'stale pre-V2 consent contract rejected before proof or grant creation');
+  assert.match(staleApproval.body,/授权请求已改变/);
   const approveMemory=async scopes=>formPost(memoryPath,new URLSearchParams([['handle',memoryHandle],['consentSignature',signatureOf(memoryConsent)],
     ['capToken',await capProof(memoryHandle)],['secret',secret],['decision','approve'],...scopes.map(s=>['scope',s])]),memoryHeaders);
   status(await approveMemory(['memory:write']),400,'Memory write without Memory read is rejected');
@@ -198,7 +206,9 @@ async function main(){
     body:JSON.stringify({jsonrpc:'2.0',id,method,params})});
   status(await memoryMcp(10,'initialize',{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'memory-e2e',version:'1.0'}}),200,'Memory-only MCP initializes');
   const memoryTools=await memoryMcp(11,'tools/list',{});status(memoryTools,200,'Memory-only tools/list');
-  assert.match(memoryTools.body,/"memory_list"/);assert.doesNotMatch(memoryTools.body,/"browse"|"create_folder"/,'knowledge tools hidden without notes:read');
+  assert.match(memoryTools.body,/"memory_query"/);assert.doesNotMatch(memoryTools.body,/"memory_list"|"memory_manage"|"browse"|"create_folder"/,'knowledge tools hidden without notes:read');
+  const grouped=await memoryMcp(120,'tools/call',{name:'memory_query',arguments:{operation:'memory_list',args:{}}});status(grouped,200,'grouped list call');assert.match(grouped.body,/\\"items\\":\[/);assert.doesNotMatch(grouped.body,/"isError":true/);
+  const help=await memoryMcp(121,'tools/call',{name:'get_help',arguments:{tool:'memory_query',operation:'memory_list'}});status(help,200,'hidden operation schema');assert.match(help.body,/inputSchema/);
   const memoryList=await memoryMcp(12,'tools/call',{name:'memory_list',arguments:{}});status(memoryList,200,'memory_list call');
   assert.match(memoryList.body,/\\"items\\":\[/,'Memory list works through the real OAuth grant');
   assert.doesNotMatch(memoryList.body,/"isError":true/,'Memory list is not an error');

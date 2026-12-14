@@ -31,6 +31,7 @@
     "bench:recall": "tsx scripts/memory-recall-bench.ts",
     "test:web": "node scripts/web-api-e2e.mjs",
     "test:oauth": "node scripts/oauth-flow-e2e.mjs",
+    "test:memory:oauth-upgrade": "node scripts/memory-oauth-upgrade-e2e.mjs",
     "db:local": "wrangler d1 migrations apply recalloom --local",
     "db:remote": "wrangler d1 migrations apply recalloom --remote",
     "build:web": "node scripts/ensure-build-deps.mjs --repair && node scripts/stage-cap-wasm.mjs && vite build",

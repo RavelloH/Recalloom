@@ -1,0 +1,22 @@
+// Read-only aggregate analytics for the isolated RC1, never production.
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const config=JSON.parse(readFileSync('wrangler.deploy.jsonc','utf8').replace(/^\uFEFF/,''));
+const name='recalloom-memory-v2-rc1';
+assert.equal(config.name,name);
+assert.equal(config.d1_databases?.length,1);
+assert.equal(config.d1_databases[0].database_name,name);
+assert.ok(config.vectorize?.every(x=>x.index_name.startsWith(name+'-')));
+const [start,end=new Date().toISOString()]=process.argv.slice(2);
+assert.ok(start&&Number.isFinite(Date.parse(start))&&Number.isFinite(Date.parse(end))&&Date.parse(start)<Date.parse(end),'Provide ISO start and optional end');
+assert.ok(Date.parse(end)-Date.parse(start)<=86400000,'Use a bounded 24-hour window');
+const accountTag=process.env.CLOUDFLARE_ACCOUNT_ID;
+assert.match(accountTag??'',/^[a-f0-9]{32}$/i,'Set account ID');
+assert.ok(process.env.CLOUDFLARE_API_TOKEN,'Cloudflare analytics token required');
+const query='query Metrics($accountTag:string!,$start:string!,$end:string!,$script:string!,$db:string!){viewer{accounts(filter:{accountTag:$accountTag}){workersInvocationsAdaptive(limit:10,filter:{scriptName:$script,datetime_geq:$start,datetime_leq:$end}){sum{requests errors subrequests} quantiles{cpuTimeP50 cpuTimeP95 cpuTimeP99} dimensions{status}} d1AnalyticsAdaptiveGroups(limit:10,filter:{databaseId:$db,datetime_geq:$start,datetime_leq:$end}){sum{readQueries writeQueries rowsRead rowsWritten} quantiles{queryBatchTimeMsP90}}}}}';
+const res=await fetch('https://api.cloudflare.com/client/v4/graphql',{method:'POST',headers:{authorization:'Bearer '+process.env.CLOUDFLARE_API_TOKEN,'content-type':'application/json'},body:JSON.stringify({query,variables:{accountTag,start:new Date(start).toISOString(),end:new Date(end).toISOString(),script:name,db:config.d1_databases[0].database_id}}),signal:AbortSignal.timeout(20000)});
+assert.equal(res.ok,true,'Analytics HTTP '+res.status);
+const result=await res.json();
+assert.ok(!result.errors?.length,'Analytics API returned errors');
+const a=result.data?.viewer?.accounts?.[0];assert.ok(a,'No account analytics response');
+console.log(JSON.stringify({worker:name,start,end,workers:a.workersInvocationsAdaptive.map(x=>({status:x.dimensions.status,...x.sum,cpuTimeUs:x.quantiles})),d1:a.d1AnalyticsAdaptiveGroups,note:'Aggregated/sampled observations, not a per-recall cost measurement. Missing observations are not zero.'},null,2));

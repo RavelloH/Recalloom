@@ -1,7 +1,7 @@
 import {mainSecret,hasMainSecret} from './auth-secret.js';
 import OAuthProvider, { AuthorizationError, CimdFetchError } from '@cloudflare/workers-oauth-provider';
-import { createMcpHandler } from '@modelcontextprotocol/server';
-import { createRecalloomServer } from './mcp.js';
+import { createMcpHandler, readRequestBody } from '@modelcontextprotocol/server';
+import { createRecalloomServer,isMcpTool } from './mcp.js';
 import {handleMcpRequest,MCP_MAX_REQUEST_BODY_SIZE} from './mcp-http.js';
 import { processIndexJobs } from './search.js';
 import {cleanupIndexVectors} from './indexing.js';
@@ -11,10 +11,8 @@ import {processVectorDeleteJobs} from './lifecycle.js';
 import { webApi } from './web-api.js';
 import { cleanupWebAuth,checkOrigin,oauthProofContext,consumeCapProof,allowOAuthApproval } from './web-auth.js';
 import { rememberOAuthActor } from './web-activity.js';
-import {TOOL_GUIDANCE,type RecalloomToolName} from './mcp-guidance.js';
 import type { Env } from './types.js';
-import {webHmacHex} from './web-keys.js';
-import { page, escapeHtml, consentPage, consentRedirect } from './auth-page.js';
+import { page, escapeHtml, consentPage, consentRedirect, consentPageSignature } from './auth-page.js';
 import {OAUTH_SCOPES,validateScopeSelection,initialScopeSelection} from './oauth-scopes.js';
 import {oauthMemoryAccess} from './memory/auth.js';
 import {handleProviderRequest,PROVIDER_PREFIX} from './memory/provider-api.js';
@@ -53,7 +51,7 @@ function safeEqual(a:string,b:string):boolean{
   for(let i=0;i<Math.max(x.length,y.length);i++)mismatch|=(x[i]??0)^(y[i]??0);
   return mismatch===0;
 }
-const consentSignature=(request:Request,env:Env,handle:string)=>webHmacHex(mainSecret(env),'proof',JSON.stringify(['oauth-consent-page',handle,new URL(request.url).pathname+new URL(request.url).search]));
+const consentSignature=(request:Request,env:Env,handle:string)=>consentPageSignature(request,mainSecret(env),handle);
 async function authorize(request:Request,env:Env):Promise<Response>{
   if(request.method!=='GET'&&request.method!=='POST')return new Response('Method not allowed',{status:405});
   if(!hasMainSecret(env))return new Response('MAIN_SECRET is not configured (MCP_AUTH_SECRET fallback is supported)',{status:503});
@@ -74,10 +72,9 @@ async function authorize(request:Request,env:Env):Promise<Response>{
       return res;
     }
     if(!checkOrigin(request))return page('授权失败','<h1>授权来源无效</h1>',403);
-    const declaredLength=Number(request.headers.get('content-length')??0);
-    if(declaredLength>8192)return page('授权失败','<h1>授权表单过大</h1>',413);
-    const rawBody=await request.text();
-    if(new TextEncoder().encode(rawBody).length>8192)return page('授权失败','<h1>授权表单过大</h1>',413);
+    const read=await readRequestBody(request,8192);
+    if(read.tooLarge)return page('授权失败','<h1>授权表单过大</h1>',413);
+    const rawBody=read.text;
     if(!(request.headers.get('content-type')??'').startsWith('application/x-www-form-urlencoded'))
       return page('授权失败','<h1>授权表单格式不正确</h1>',400);
     const form=new URLSearchParams(rawBody);
@@ -116,7 +113,7 @@ async function authorize(request:Request,env:Env):Promise<Response>{
       .bind(actorId,details.clientName.trim().slice(0,200)||'Unnamed Agent',new Date().toISOString()).run();
     const {redirectTo}=await oauth.completeAuthorization({
       request:approved.request,userId:'owner',metadata:{},scope:approved.request.scope,
-      props:{actorId,clientName:details.clientName.trim().slice(0,200)}
+      props:{actorId,clientName:details.clientName.trim().slice(0,200),...(approved.request.scope.includes('memory:write')?{memoryManagementVersion:2}:{})}
     });
     await env.OAUTH_KV.delete(attemptsKey);
     approved.headers.set('location',redirectTo);
@@ -134,10 +131,10 @@ function provider(env:Env,request:Request){
         const pathname=new URL(mcpRequest.url).pathname;
         const scopes=ctx.auth?.scope??[];
         if(pathname.startsWith(PROVIDER_PREFIX)){
-          const props=ctx.props&&typeof ctx.props==='object'?ctx.props as {actorId?:string}:{};
+          const props=ctx.props&&typeof ctx.props==='object'?ctx.props as {actorId?:string;memoryManagementVersion?:number}:{};
           // Knowledge writes through the Provider proxy wake the index scheduler like MCP writes.
           const response=await handleProviderRequest(mcpRequest,requestEnv,ctx.auth??{},'grant:'+String(props.actorId??'unknown'),
-            ()=>ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('Provider knowledge indexing failed',e))));
+            ()=>ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('Provider indexing failed',e))),props.memoryManagementVersion);
           // Provider commits register index jobs; wake the shared scheduler like Web writes do.
           if(mcpRequest.method==='POST'&&pathname.endsWith('/mutations/commit')&&response.status<400)
             ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('Memory indexing failed',e)));
@@ -146,16 +143,11 @@ function provider(env:Env,request:Request){
         if(pathname!=='/mcp')return new Response('Not Found',{status:404});
         // Knowledge-only, Memory-only and combined grants are all valid; tools check their own area.
         if(!scopes.includes('notes:read')&&!scopes.includes('memory:read'))return Response.json({error:'insufficient_scope'},{status:403});
-        const props=ctx.props&&typeof ctx.props==='object'?ctx.props as {actorId?:string;clientName?:string}:{};
+        const props=ctx.props&&typeof ctx.props==='object'?ctx.props as {actorId?:string;clientName?:string;memoryManagementVersion?:number}:{};
         if(props.actorId)ctx.waitUntil(rememberOAuthActor(requestEnv,props.actorId,ctx.auth?.clientId,props.clientName).catch(e=>console.error('Agent name sync failed',e)));
-        // The modern SDK validates Mcp-Method/Mcp-Name against the body before
-        // invoking this factory. Discovery and legacy clients keep the full catalog.
-        const name=mcpRequest.headers.get('Mcp-Name');
-        const requestedTool=mcpRequest.headers.get('MCP-Protocol-Version')==='2026-07-28'&&mcpRequest.headers.get('Mcp-Method')==='tools/call'&&name&&Object.hasOwn(TOOL_GUIDANCE,name)?name as RecalloomToolName:undefined;
         const actor='grant:'+String(props.actorId??'unknown');
-        const memory=(write:boolean)=>oauthMemoryAccess(requestEnv,ctx.auth??{},actor,write);
-        const handler=createMcpHandler(()=>createRecalloomServer(requestEnv,scopes,actor,()=>ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('MCP indexing failed',e))),requestedTool,memory),{legacy:'stateless',maxRequestBodySize:MCP_MAX_REQUEST_BODY_SIZE});
-        return handleMcpRequest(handler,mcpRequest);
+        const memory=(write:boolean)=>oauthMemoryAccess(requestEnv,ctx.auth??{},actor,write,props.memoryManagementVersion);
+        return handleMcpRequest(name=>createMcpHandler(()=>createRecalloomServer(requestEnv,scopes,actor,()=>ctx.waitUntil(scheduleIndexWork(requestEnv).catch(e=>console.error('MCP indexing failed',e))),name&&isMcpTool(name)?name:undefined,memory,true,props.memoryManagementVersion),{legacy:'stateless',maxRequestBodySize:MCP_MAX_REQUEST_BODY_SIZE}),mcpRequest);
       }
     },
     defaultHandler:{

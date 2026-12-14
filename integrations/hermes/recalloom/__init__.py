@@ -142,6 +142,7 @@ class RecalloomMemoryProvider(MemoryProvider):
         self._read = self._write = False
         self._scope: Optional[list[str]] = None
         self._operations: Optional[dict[str, bool]] = None  # operation -> writes
+        self._memory_operations: Optional[dict[str, bool]] = None
         self._turn: dict[str, Any] = {}
         self._last_recall: Optional[RecallStatus] = None
         self._lock = threading.Lock()
@@ -355,10 +356,11 @@ class RecalloomMemoryProvider(MemoryProvider):
             scope = cached_scope(home / 'recalloom' / 'token.json', _load_config(home).get('client_id', ''))
         tools = [{'name': 'recalloom_memory_search', 'description': 'Search the user\'s long-term Recalloom memory. Returns relevant memories as data.',
                   'parameters': {'type': 'object', 'properties': {'query': {'type': 'string'}}, 'required': ['query']}}]
-        tools.append({'name': 'recalloom_remember', 'description': 'Flag that the user explicitly asked you to remember a fact about themselves '
-                          '(a preference, decision, constraint or personal fact). A background curator records it later from the '
-                          'user\'s own words; it is not saved yet. Not for work results, research or troubleshooting lessons.',
-                          'parameters': {'type': 'object', 'properties': {'note': {'type': 'string'}}, 'required': []}})
+        tools.append({'name': 'recalloom_memory', 'description': 'Manage and inspect long-term Memory. '
+                      'Use operation help with args {} for available operations, or args {operation: name} for its schema. '
+                      'If authorized, memory_record records durable agent observations, experiences or inferences; remember queues an explicit user request for the curator. '
+                      'Unverified content is not user-confirmed. Read back before retrying OUTCOME_UNKNOWN.',
+                      'parameters': {'type': 'object', 'properties': {'operation': {'type': 'string'}, 'args': {'type': 'object'}}, 'required': ['operation']}})
         if knowledge_access(scope) != 'none':
             tools.extend(KNOWLEDGE_TOOLS)
         return tools
@@ -372,6 +374,12 @@ class RecalloomMemoryProvider(MemoryProvider):
                 return json.dumps({'rendered': result.get('rendered', ''), 'degraded': result.get('degraded', [])}, ensure_ascii=False)
             except RecalloomError as error:
                 return json.dumps({'error': error.code})
+        if tool_name == 'recalloom_memory':
+            if self._turn.get('bot'):
+                return json.dumps({'error': 'MEMORY_DISABLED_FOR_BOT_TURNS'})
+            if args.get('operation') == 'remember':
+                return self.handle_tool_call('recalloom_remember', args.get('args') or {})
+            return self._active_memory_tool(args)
         if tool_name in ('recalloom_knowledge_search', 'recalloom_knowledge', 'recalloom_knowledge_help'):
             return self._knowledge_tool(tool_name, args)
         if tool_name == 'recalloom_remember' and self._outbox and self._write:
@@ -382,6 +390,45 @@ class RecalloomMemoryProvider(MemoryProvider):
             return json.dumps({'queued': True, 'saved': False,
                                'note': 'Queued for the curator; not saved yet. Do not tell the user it is saved or recorded.'})
         return json.dumps({'error': 'UNKNOWN_TOOL'})
+
+    # --- deliberate Memory operations (separate from background curation) -----------
+    def _active_memory_tool(self, args: dict[str, Any]) -> str:
+        if not self._client:
+            return json.dumps({'error': 'NOT_INITIALIZED'})
+        if self._turn.get('bot'):
+            return json.dumps({'error': 'MEMORY_DISABLED_FOR_BOT_TURNS'})
+        operation = str(args.get('operation') or '')
+        body = args.get('args', {})
+        if not isinstance(body, dict) or not operation:
+            return json.dumps({'error': 'INVALID_ARGUMENT', 'message': 'operation and object args are required'})
+        if operation == 'help':
+            try:
+                result = self._client.call('POST', 'memory/help', body, timeout=KNOWLEDGE_READ_TIMEOUT)
+                if not body:
+                    self._memory_operations = {o['name']: bool(o.get('write')) for o in result.get('operations') or [] if isinstance(o, dict) and o.get('name')}
+                return json.dumps(result, ensure_ascii=False)
+            except RecalloomError as error:
+                return self._error(error)
+        if self._memory_operations is None:
+            try:
+                listing = self._client.call('POST', 'memory/help', {}, timeout=KNOWLEDGE_READ_TIMEOUT)
+                self._memory_operations = {o['name']: bool(o.get('write')) for o in listing.get('operations') or [] if isinstance(o, dict) and o.get('name')}
+            except RecalloomError as error:
+                if error.status == 404:
+                    return json.dumps({'error': 'MEMORY_MANAGEMENT_UNAVAILABLE', 'message': 'This server has no active Memory API. Use remember to queue user evidence.'})
+            except (ValueError, KeyError, TypeError):
+                pass
+        writes = (self._memory_operations or {}).get(operation, True)
+        if writes and not self._write:
+            return json.dumps({'error': 'INSUFFICIENT_SCOPE'})
+        try:
+            result = self._client.call('POST', 'memory/call', {'operation': operation, 'args': body},
+                                       timeout=KNOWLEDGE_WRITE_TIMEOUT if writes else KNOWLEDGE_READ_TIMEOUT, idempotent=not writes)
+            return json.dumps(result, ensure_ascii=False)
+        except RecalloomError as error:
+            if writes and (error.transient or error.code in ('NETWORK', 'DEADLINE_EXCEEDED')):
+                return json.dumps(OUTCOME_UNKNOWN)
+            return self._error(error)
 
     # --- knowledge -----------------------------------------------------------------
     def _operation_writes(self, operation: str) -> bool:

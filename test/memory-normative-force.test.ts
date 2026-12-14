@@ -6,7 +6,7 @@ import {cases,prepare,score} from '../scripts/memory-normative-eval.js';
 test('v9 explicitly reserves global hard force and preserves owner-selected levels',()=>{
  const p=buildCuratorPrompt([],[],{});
  assert.equal(p.version,CURATOR_PROMPT_VERSION);
- assert.equal(p.version,'curator-v9');
+ assert.equal(p.version,'curator-v12');
  const system=p.messages[0].content;
  assert.match(system,/Default enduring requirements.*to should/);
  assert.match(system,/EVERY turn, even in unrelated tasks/);

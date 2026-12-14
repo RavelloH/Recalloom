@@ -1,3 +1,4 @@
+import {readRequestBody} from '@modelcontextprotocol/server';
 import { smartTagStatus, restoreIgnoredTag, acceptAutoTags } from './tags/smart.js';
 import { Hono } from 'hono';
 import { z, ZodError } from 'zod';
@@ -48,11 +49,9 @@ const parseQuery=<T extends z.ZodTypeAny>(url:string,schema:T):z.infer<T>=>{
 };
 async function jsonBody<T extends z.ZodTypeAny>(req:Request,schema:T,max=520000):Promise<z.infer<T>>{
   if(!(req.headers.get('content-type')??'').toLowerCase().startsWith('application/json'))throw new StorageError('INVALID_CONTENT_TYPE');
-  const length=Number(req.headers.get('content-length')??0);
-  if(length>max)throw new StorageError('PAYLOAD_TOO_LARGE');
-  const data=await req.text();
-  if(new TextEncoder().encode(data).length>max)throw new StorageError('PAYLOAD_TOO_LARGE');
-  try{return schema.parse(JSON.parse(data));}
+  const read=await readRequestBody(req,max);
+  if(read.tooLarge)throw new StorageError('PAYLOAD_TOO_LARGE');
+  try{return schema.parse(JSON.parse(read.text));}
   catch(e){if(e instanceof SyntaxError)throw new StorageError('INVALID_JSON');throw e;}
 }
 const body=<T extends z.ZodTypeAny>(schema:T,max?:number)=>(req:Request)=>jsonBody(req,schema,max);

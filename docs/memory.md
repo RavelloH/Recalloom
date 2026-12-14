@@ -8,12 +8,12 @@ Memory 是独立于知识库的长期记忆领域：Agent 在对话中自动积�
 
 | 概念 | 说明 |
 | --- | --- |
-| 记忆条目 | 一句自包含的陈述，类型为事实、事件、决定、偏好、约束、经验或意图之一；类型不可变。可带主体/属性键形成“单值身份”，同一身份同时只能有一个当前值。 |
+| 记忆条目 | 一句自包含的陈述，类型为事实、事件、决定、偏好、约束、经验或意图之一；证据式版本保留类型；显式属性编辑可按管理规则调整类型。可带主体/属性键形成“单值身份”，同一身份同时只能有一个当前值。 |
 | 约束力 | `must_not`/`must`/`should`/`prefer`/`none`，与类型正交。召回的约束通道按约束力选取。默认长期要求使用 `should`，灵活偏好使用 `prefer`，描述性记忆使用 `none`；`must` / `must_not` 仅用于极少数明确、长期、跨话题不可妥协的全局规则，会绕过相关性、预算与去重。项目内的严格要求仍保留原文及范围，不因措辞强烈而常驻。服务端对“不要、禁止、never”等表达做确定性兜底，至少视为 `should`。 |
 | 语义版本 | 每次 `correct`（原内容错误）、`supersede`（现实变化）、`refine`（更精确）、`invalidate`（结束）都生成一个不可变版本，保存完整正文、有效期、处置和证据。`reinforce` 只追加证据。被纠正的旧版本永远不会作为历史事实返回。 |
-| 证据 | 每个版本引用来源：用户陈述、用户纠正、可信观测可以建立或改变记忆；助手报告与外部内容不能。 |
+| 证据 | 每个版本引用来源：用户陈述、用户纠正、可信观测可建立或改变已验证记忆；主动记录的 Agent 观察、推断、外部内容以及报告型经历保持未验证。 |
 | 有效期 | 已知 / 未知 / 无界端点分开记录；自然日按来源时区换算为半开区间；未知不当作无界。 |
-| 场景与目标 | 跨会话的项目、主题或目标，与记忆多对多。只能显式挂载，相似度不会合并或归属。 |
+| 场景与目标 | 跨会话的项目、主题或目标，与记忆多对多。可显式管理成员；相似度仅建议场景，不自动合并或归属。 |
 | Checkpoint | 场景当前状态中只有记忆才知道的部分：批准范围（不等于执行许可）、已验证结论、下一步（区分助手建议与用户确认）、约束引用。进度与待办以任务系统为准。 |
 
 ## 授权
@@ -24,11 +24,11 @@ OAuth 范围：`notes:read`、`notes:write`、`memory:read`、`memory:write`。�
 | --- | --- | --- |
 | 知识库读写（默认） | `notes:read notes:write` | 现有 MCP 客户端，行为不变 |
 | 知识库只读 | `notes:read` | |
-| 记忆 Provider | `notes:read memory:read memory:write` | Hermes 记忆 Provider（只读知识）：可读知识、记忆只经归纳写入 |
+| 记忆 Provider | `notes:read memory:read memory:write` | Hermes 记忆 Provider（只读知识）：可读知识、证据式归纳；重新授权后可主动管理记忆 |
 | 记忆 Provider + 知识维护 | 全部四项 | Hermes 授权脚本的默认请求：主 Agent 可自主维护知识库 |
 | 完整访问 | 全部四项 | |
 
-撤销单个 OAuth 授权只隔离该客户端（包括正在进行的写入），不影响其他客户端。撤回、恢复、永久遗忘、场景删除与备份导入导出只对网页登录的所有者开放。
+撤销单个 OAuth 授权只隔离该客户端（包括正在进行的写入），不影响其他客户端。新版明确同意的 memory:write 授权可主动归档、恢复、编辑及预览后遗忘/删除场景；旧授权保持原权限。原始证据正文、Memory 备份导入导出和诊断仍仅所有者可用。详见下方 Memory V2 说明。
 
 ## 部署
 
@@ -80,7 +80,7 @@ pnpm exec wrangler vectorize create-metadata-index recalloom-memory --property-n
 
 行为：每轮对话先写入 profile 内的本地 SQLite（`$HERMES_HOME/recalloom/outbox.sqlite3`），再由插件自己的后台线程上传与归纳，不占用 Hermes 的共享后台队列；满 5 轮、空闲 60 秒、约 8k token、压缩前、会话结束或调用 `recalloom_remember` 时触发一批。模型回复在提交前持久化，网络重试不会重复调用模型。cron、flush、子代理会话与机器人发言不读不写。轮换后的刷新令牌保存在 `$HERMES_HOME/recalloom/token.json`（0600）。
 
-**知识协作（V1.1）**：主 Agent 通过 3 个工具使用知识库，能力与 MCP 对齐而不逐个注册 40 余个工具：`recalloom_knowledge_search`（紧凑搜索）、`recalloom_knowledge`（`{operation, args}`，执行同名 MCP 知识工具）、`recalloom_knowledge_help`（按需返回某操作的参数）。Memory 写入工具不经此入口开放，正式 Memory 仍只由 Curator 归纳。可能产生写入的操作只在新连接上发送一次；无回执时返回 `OUTCOME_UNKNOWN`，要求先回读再决定是否重试。授权时返回的 scope 保存在 `token.json`，下一次初始化据此选择系统提示与工具：有 `notes:write` 时提示 Agent 自主沉淀知识、遵循文件夹说明与 README 的组织规范、可自主创建与重组文件夹并事后告知用户，永久删除仍需预览与用户明确同意；只有 `notes:read` 时只提示搜索与阅读；无 `notes:read` 时不注册知识工具。scope 未知（首次运行、尚未刷新令牌）时按只读处理，服务端始终独立校验。自动召回的知识入口按 `recordId@revision` 记录在本地 outbox，与 Memory 去重账本分开，上下文被替换（压缩、重置、分支）时一并清空。每轮最多发送最近注入的 300 个知识版本引用；更早的入口可能再次被召回，重新注入后移至窗口最新端。该限制避免无限增长的请求，不承诺超长会话完全无重复。
+**知识协作（V1.1）**：主 Agent 通过 3 个工具使用知识库，能力与 MCP 对齐而不逐个注册 40 余个工具：`recalloom_knowledge_search`（紧凑搜索）、`recalloom_knowledge`（`{operation, args}`，执行同名 MCP 知识工具）、`recalloom_knowledge_help`（按需返回某操作的参数）。Memory 操作不经知识入口开放；新版主 Agent 可通过 recalloom_memory 主动管理，自动归纳仍走独立 Curator 协议。可能产生写入的操作只在新连接上发送一次；无回执时返回 `OUTCOME_UNKNOWN`，要求先回读再决定是否重试。授权时返回的 scope 保存在 `token.json`，下一次初始化据此选择系统提示与工具：有 `notes:write` 时提示 Agent 自主沉淀知识、遵循文件夹说明与 README 的组织规范、可自主创建与重组文件夹并事后告知用户，永久删除仍需预览与用户明确同意；只有 `notes:read` 时只提示搜索与阅读；无 `notes:read` 时不注册知识工具。scope 未知（首次运行、尚未刷新令牌）时按只读处理，服务端始终独立校验。自动召回的知识入口按 `recordId@revision` 记录在本地 outbox，与 Memory 去重账本分开，上下文被替换（压缩、重置、分支）时一并清空。每轮最多发送最近注入的 300 个知识版本引用；更早的入口可能再次被召回，重新注入后移至窗口最新端。该限制避免无限增长的请求，不承诺超长会话完全无重复。
 
 `token.json` 同时保存访问令牌及其过期时间，新进程（如 CLI 单次会话、重启）无需再刷新；同一 profile 被多个进程使用时（gateway 与 CLI），刷新失败会先重读文件采用对方已轮换的令牌再重试一次。授权后的第一个会话若尚无缓存 scope，初始化时会同步刷新一次（最多 2.5 秒）以选择正确的提示。插件在 gateway 进程内加载后会一直使用内存中的模块：更新插件文件后需重启 gateway 才会生效（初始化日志 `Recalloom provider <build> initialized` 可确认加载的版本）。归纳线程使用独立连接，不会占用每轮召回的连接；会话结束时若归纳模型调用尚未返回，本地 outbox 保持打开，回复照常保存，不会重复调用模型；归纳线程实际退出时负责关闭其 SQLite outbox 和连接，正常关闭与延迟关闭使用同一资源归属。不同客户端或 profile 必须各自使用独立授权，共用一个刷新令牌会因轮换互相失效。
 
@@ -90,7 +90,7 @@ pnpm exec wrangler vectorize create-metadata-index recalloom-memory --property-n
 
 ## 备份、遗忘与诊断
 
-- **备份**：记忆页面“状态与备份”下载 `recalloom-memory-snapshot-v1`（或 `GET /api/memory/snapshot`）。它独立于知识库快照，包含个人记忆正文，不包含 OAuth 凭据与向量。导入默认预览，全部成功或全部不写；目标实例中已遗忘的条目与证据不会因旧备份复活，导入后向量自动重建。
+- **备份**：记忆页面“状态与备份”下载 `recalloom-memory-snapshot-v3`（仍可导入 v1/v2）（或 `GET /api/memory/snapshot`）。它独立于知识库快照，包含个人记忆正文，不包含 OAuth 凭据与向量。导入默认预览，全部成功或全部不写；目标实例中已遗忘的条目与证据不会因旧备份复活，导入后向量自动重建。
 - **撤回**：可恢复，立即从所有召回中消失。
 - **永久遗忘**：先预览，再同步删除正文、全部版本、断言、仅被它使用的证据，并排队删除向量；被其他记忆引用的证据保留。仅保存 ID 的墓碑阻止重放与导入复活。已发送给模型的上下文和外部备份无法撤回。
 - **诊断**：`GET /api/memory/diagnostics` 与记忆页面只显示计数与状态（记忆、约束、待归纳消息、暂缓项、索引任务与失败、授权数），不包含正文。Provider 的本地计数（批次、模型调用与耗时、召回次数/耗时/失败）见插件 `diagnostics()`。
@@ -136,7 +136,7 @@ Memory 也记录用户与 Agent 共同做过的事：Agent 报告的执行结果
 
 The regular MCP interface exposes memory_list, memory_read, memory_history, memory_search, memory_scene_list and memory_scene_read under memory:read. memory_create, memory_update, memory_reinforce and memory_invalidate additionally require memory:write. Direct writes require a stable requestId and evidenceText (an actual explicit user statement, attested by the authorized client, not an independently verified transcript); existing entry mutations require expectedStateRevision. A repeated identical request returns the original receipt. Corrections, supersession and retirement preserve audit history. The server derives grant, actor and source ID, and uses the existing mutation and index pipeline. Memory search returns memory only; use the separate knowledge search for documents. Existing grants are not expanded automatically.
 
-Owner-only Web boundaries remain: raw evidence bodies, withdrawal and restoration, permanent forgetting, scene lifecycle changes, memory diagnostics and snapshots. The current MCP direct write path registers evidence before the mutation; if a mutation fails, uncited evidence can remain. Do not submit unnecessary private text.
+Owner-only boundaries remain: raw evidence bodies, Memory diagnostics and snapshots. Renewed management grants additionally expose the active operations documented below. The current MCP direct write path registers evidence before the mutation; if a mutation fails, uncited evidence can remain. Do not submit unnecessary private text.
 
 ### Short IDs
 
@@ -145,3 +145,54 @@ Every MCP and Provider ID argument accepts a full UUID or a unique prefix of at 
 Exceptions and compatibility: `mutate_tasks` `taskId` and `beforeTaskId` accept a full task UUID or a `clientId` from the same batch, not a prefix, because a short hex `clientId` would be indistinguishable from a prefix. Tools whose schema contains UUID fields advertise a prefix pattern instead of `format: uuid` and validate after expansion, so malformed arguments to those tools return a tool result with `isError` and `INVALID_ARGUMENT` details rather than a JSON-RPC `-32602` protocol error. Older knowledge vectors without `revision` metadata cannot be checked for staleness and remain eligible as pointers; current indexing always records the revision.
 
 Memory 短 ID 解析使用已验证的访问作用域，并在同一 D1 batch 中重新检查授权/epoch；已撤回条目不进入候选或歧义详情。已归档但可读取的场景保持可见。完整 UUID 不增加短 ID 查询。
+
+## Memory V2：主动管理与场景恢复
+
+### 授权与可信边界
+
+OAuth 仍使用原有四个 scope。新版授权页明确说明记忆管理能力，服务端在新签发的 `memory:write` 授权中保存管理契约版本 2。旧 access/refresh token 继续支持原有的证据式写入，但刷新不会自动获得新增管理权限。需要主动管理的客户端应重新走授权流程；只读客户端无需重新授权。撤销授权与清空作用域的 epoch 检查覆盖关键读取、写入及幂等回执。
+
+- `memory_record`：主动记录观察、报告、推断或外部信息。全部标记为未验证；不凭空生成用户证据，不授予强制约束或单值身份。使用稳定 requestId，正文与来源进入同一版本和索引体系。常见凭据格式会被拒绝，但检测不保证识别全部秘密。
+- 自动 Curator 继续使用证据协议，不调用主动管理入口。报告型经历与强证据区分；新批准、已验证进展及确认的下一步需要证据。服务端不能独立证明客户端转述真实或模型语义归因正确。
+- Provider `POST memory/help`（可选 operation）发现当前授权可用的操作与参数；`POST memory/call` 接收 {operation, args}。工具层结果为 {result} 或 {error}，与 MCP 共享注册表和校验。capabilities.memoryManagement 指示新版主动管理权限。Hermes 主 Agent 使用 `recalloom_memory`，旧 remember handler 保留；知识入口仍独立。可能已执行但无回执的操作先回读，不盲目重试。
+- 原始证据正文、Memory 快照与诊断、账号与 OAuth 管理仍为所有者能力。新增任意外部资源链接也仅限所有者；新增类型化知识记录指针另需 notes:read。
+
+### 记忆生命周期与整理
+
+归档与断言状态独立。兼容字段 status 仍使用 withdrawn；archived_from 保存原 active/retired/disputed，恢复时检查当前身份唯一性和历史有效期重叠。不明旧归档保持未知，使用 memory_archive_repair 显式修复为待复核争议状态，不自动恢复为事实。正常召回和默认读取排除归档，管理授权可显式读归档与历史。归档本身不重新嵌入。
+
+memory_edit 支持属性、类型、召回策略与文本编辑。非证据式文本/标题变更降为未验证，不提高规范权威或保留 pin；单值身份正文的证据式变更另走原协议。corePolicy=none 为普通，relevant 仅在相关候选中优先，pinned 仅用于已验证活动记忆的有限核心通道。
+
+memory_restructure 支持预览后合并 2–5 条或拆分为 2–5 条：原条目归档，新条目未验证，保存派生关系、共享证据与场景关系。保护单值身份、约束与 pinned 条目；原语义历史不改写。memory_lineage 提供分页的直接来源及派生条目追踪。身份重分类通过 memory_identity 预览冲突并按版本提交，不覆盖其他身份历史。memory_evidence_candidates 与 memory_confirm_evidence 只允许使用已存在、匹配正文的用户来源进行显式证据确认，检查作用域、来源和版本；不将 Agent 自报当作证明。
+
+永久遗忘需要先归档，dryRun=true 预览影响、取得用户明确同意后，再带 previewToken 和 confirm=FORGET 执行。预览绑定授权、epoch、版本及有关引用集，并在事务内复查；它是状态指纹，不是独立的用户同意证明。删除正文、历史和独占来源，保留其他条目共享的证据，向量异步清理；ID 墓碑阻止旧备份复活。外部副本和已经进入模型上下文的数据无法撤回。自动 Curator 不执行永久删除。
+
+### 场景、Checkpoint 与召回
+
+`scene_manage` 支持独立创建项目或目标（即使尚无成员）、编辑属性与生命周期、成员管理、Checkpoint 编辑和预览删除。场景归档恢复保持原生命周期；删除场景保留成员记忆并写入场景墓碑。变更采用 scene/Checkpoint 版本 CAS。场景历史记录为有限的元数据变更摘要，不是旧正文恢复机制。
+
+Checkpoint 区分历史批准、已验证进展、未验证报告、确认/提议的下一步和约束引用。历史批准不是本次执行授权；任务系统对任务进度仍具权威。管理工具可清除或重排已有可信项、记录未验证报告和提议，不能制造新可信批准、结果或用户确认。类型化 resourceRecordIds 为完整 UUID，存储 record:<uuid> 指针，需 notes:read 和管理授权。指针不复制知识正文、不授予访问权；归档/删除知识可能留下失效指针。
+
+名称和最多 12 个别名使用派生索引。召回优先显式场景 ID、唯一当前名称或别名；短续接先看上一条用户消息，再看会话场景。歧义返回选项，不注入对应 Checkpoint。至少两个已验证相关的 ANN 成员命中可建议场景，不自动恢复。查询键、候选和建议数均有限；共享别名高扇出可能访问较多索引行。没有额外的场景向量或生成模型调用。
+
+场景正文共享剩余 Memory 估算预算，多个场景分配空间；已验证进展、历史批准、下一步、报告和资源指针均计入。报告另限 200 tokens/10%，资源指针最多三个且限 80 tokens/4%（需知识读取权限）。省略整条而非截断，scene_context_budget_limited 指示总额度不足；完整结构化内容仍可按需读取。强制约束预留并允许必要的预算溢出，required_constraints_over_budget 指示该情况。估算预算不等于精确 tokenizer，也不限制整个结构化响应。
+
+### 备份与迁移
+
+0038 记录记忆归档来源并保守回填；0039 记录场景归档来源与场景墓碑；0040 建立别名索引；0041 增加报告及场景历史；0042 增加派生关系与证据哈希索引。保留已有正文、证据、有效期、授权及向量代际数据，不要求为归档或属性变更重嵌入全部记忆。快照格式为 v3，兼容导入 v1/v2 和缺少新增可选字段的旧 v3；旧版本应用不可假定能导入新版快照。预览及事务拒绝活数据与墓碑冲突；导入不得复活被遗忘记录。迁移前的数据库级备份仍是必要的灾备手段。
+
+升级与回滚操作参见 [Memory V2 升级与验收](memory-v2-upgrade.md)。
+
+### 可重复验收
+
+| 测试 | 命令或入口 |
+| --- | --- |
+| 全量与工程检查 | `pnpm check`、`pnpm test`、`pnpm build:web`、`pnpm bundle:check` |
+| 带历史数据的本地升级 | `node --import tsx scripts/memory-v2-upgrade-e2e.ts` |
+| 真实 OAuth SDK 跨运行时刷新 | `pnpm test:memory:oauth-upgrade` |
+| 浏览器、API、Provider 隔离验收 | `node scripts/run-editor-e2e.mjs --ephemeral-auth oauth-flow-e2e.mjs oauth-consent-ui-e2e.mjs memory-web-api-e2e.mjs memory-provider-e2e.mjs memory-ui-e2e.mjs rmd-security-e2e.mjs rmd-visual-e2e.mjs`（先构建 Web；无 .dev.vars/.env 的工作树，真实登录流程、临时密钥与 D1/KV） |
+| 普通召回与万级场景 | `node --import tsx scripts/memory-recall-bench.ts`、`node --import tsx scripts/memory-scene-scale-bench.ts`（本地模拟向量；不代表云端计费） |
+| Curator 配对评测 | `node --import tsx scripts/memory-v2-curator-eval.ts`（prepare/mock/score，真实模型回复另行生成；mock 不是模型质量实测） |
+| 真实嵌入组件 | `node --import tsx scripts/memory-embedding-live-eval.ts`（合成语料、真实 Workers AI、本地精确余弦；需要既有 API 权限） |
+
+云端 Vectorize 数据面可能晚于 mutation 处理状态。组件诊断的 `--vectorize-rc1` 只允许完全为空的隔离候选索引，精确追踪并删除测试 ID、确认删除变更完成；不用于正式实例。RC 指标脚本只读指定候选实例的聚合数据，初始化与稳态召回需分窗采集。真实向量组件测试不等于完整应用召回或实际模型归纳质量。

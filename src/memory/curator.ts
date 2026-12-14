@@ -9,10 +9,10 @@ import {REPORT_TYPES,isReportEntry,containsCredential} from './evidence-policy.j
  * maps handles to real IDs and revisions, converts time, checks evidence, and turns
  * anything it cannot apply safely into a deferred item instead of failing the batch. */
 
-export const CURATOR_PROMPT_VERSION='curator-v9';
+export const CURATOR_PROMPT_VERSION='curator-v12';
 
 export type CuratorSource={id:string;role:'user'|'assistant'|'observed'|'external'|'inferred';text:string;at:string;timeZone:string};
-export type CuratorScene={handle:string;id:string;name:string;kind:'persistent'|'goal';goalStatus:string|null;checkpointRevision:number|null;
+export type CuratorScene={handle:string;id:string;name:string;aliases?:string[];kind:'persistent'|'goal';goalStatus:string|null;checkpointRevision:number|null;stateRevision?:number;
  checkpoint:{approval:string|null;verified:string[];next:string[]}|null};
 export type CuratorCandidate={handle:string;id:string;stateRevision:number;type:string;title:string;content:string;
  subjectId:string|null;attributeKey:string|null;cardinality:string;normativeForce:string;validity:Interval;
@@ -42,14 +42,14 @@ Operations (one per target per batch; cite sourceIds from messages):
 - defer: unresolved evidence/conflict; short reason. Do not defer a reported incident merely because it violates a rule. Nothing worthwhile: {"ops":[]}.
 - time: expression as stated; from/to YYYY-MM-DD relative to message date; toInclusive is a JSON boolean, only with to. For an event without an explicit date, omit time. Never invent.
 
-Scenes: attach only when messages explicitly concern the scene; create only a named user project/goal. Never guess the active scene. Checkpoints contain explicit user approval with limits (not a request or instruction), verified user/observed results, next steps (assistant suggestions = proposals), and constraint refs. Never widen approval without explicit user authorization; conflicting requests leave it unchanged. Reported work is an episode, not verified. Omit unchanged fields.
+Scenes: actively create or reuse a scene for a clearly identified ongoing user project or durable goal, even when the user did not ask to create a scene and there are no new memory operations. Cite the user's words identifying it. Reuse matching existing names or aliases; shared aliases are ambiguous. Do not create scenes for isolated questions, generic topics or ambiguous continuations. Never include credentials or secrets in scene names or checkpoint text. Attach only relevant memories. Never guess the active scene. Checkpoints contain explicit user approval with limits (not a request or instruction), verified user/observed results, next steps (assistant suggestions = proposals), and constraint refs. Never widen approval without explicit user authorization; conflicting requests leave it unchanged. Reported work is an episode, not verified. Omit unchanged fields; do not clear existing next steps with an empty array.
 {"scenes":[{"scene":"s1","memories":["#0","c2"]},{"scene":"new","name":"...","kind":"goal"|"persistent","memories":["#1"],"sourceIds":["m1"]}],"checkpoints":[{"scene":"s1","approval":{"text":"...","sourceIds":["m1"]},"verified":[{"text":"...","sourceIds":["m3"]}],"next":[{"text":"...","by":"user"|"assistant","sourceIds":["m4"]}],"constraints":["#2","c3"]}],"ops":[{"op":"create","type":"fact","title":"...","content":"...","reason":"...","subject":"...","attribute":"...","cardinality":"single","sourceIds":["m1"],"time":{"expression":"...","from":"2026-12-01"}},{"op":"create","type":"episode","title":"...","content":"The agent reported: ...","sourceIds":["m2"]},{"op":"supersede","target":"c1","content":"...","reason":"...","sourceIds":["m3"]},{"op":"reinforce","target":"c2","sourceIds":["m4"]},{"op":"defer","sourceIds":["m5"],"reason":"..."}]}
 "#0" is the first ops item; "new:<name>" references a newly created scene.`;
 
 /** The exact messages to send to the auxiliary model. Candidate bodies are data. */
 export function buildCuratorPrompt(candidates:CuratorCandidate[],sources:CuratorSource[],keys:Record<string,string[]>,scenes:CuratorScene[]=[]){
  const user={
-  scenes:scenes.map(s=>({handle:s.handle,name:s.name,kind:s.kind,goalStatus:s.goalStatus??undefined,checkpoint:s.checkpoint??undefined})),
+  scenes:scenes.map(s=>({handle:s.handle,name:s.name,aliases:s.aliases?.length?s.aliases:undefined,kind:s.kind,goalStatus:s.goalStatus??undefined,checkpoint:s.checkpoint??undefined})),
   now:sources.at(-1)?.at??new Date().toISOString(),
   memories:candidates.map(c=>({handle:c.handle,type:c.type,title:c.title,content:c.content,subject:c.subjectId??undefined,attribute:c.attributeKey??undefined,
    cardinality:c.cardinality,normativeForce:c.normativeForce==='none'?undefined:c.normativeForce,
@@ -196,6 +196,8 @@ const MAX_NEW_SCENES=2;
  * or observed evidence; next items backed only by the assistant stay "proposed". */
 export function curatorScenePlan(rawScenes:unknown[],rawCheckpoints:unknown[],scenes:CuratorScene[],candidates:CuratorCandidate[],sources:CuratorSource[],indexMap:Map<number,number>):ScenePlan{
  const byHandle=new Map(scenes.map(s=>[s.handle,s])),byName=new Map(scenes.map(s=>[s.name.toLowerCase(),s])),entries=new Map(candidates.map(c=>[c.handle,c.id]));
+ const aliasMatches=new Map<string,CuratorScene[]>();for(const s of scenes)for(const alias of s.aliases??[]){const k=alias.toLowerCase();const list=aliasMatches.get(k)??[];if(!list.some(x=>x.id===s.id))list.push(s);aliasMatches.set(k,list);}
+ const namedScene=(name:string)=>{const k=name.toLowerCase(),matches=[...new Map([...(byName.has(k)?[byName.get(k)!]:[]),...(aliasMatches.get(k)??[])].map(s=>[s.id,s])).values()];return matches.length===1?matches[0]:undefined;};
  const bySource=new Map(sources.map(s=>[s.id,s])),plan:ScenePlan={creates:[],attach:[],checkpoints:[],deferred:[]};
  const created=new Map<string,SceneRef>();
  const strong=(ids:string[],roles:string[])=>ids.length>0&&ids.every(id=>roles.includes(bySource.get(id)?.role??''));
@@ -206,10 +208,10 @@ export function curatorScenePlan(rawScenes:unknown[],rawCheckpoints:unknown[],sc
  const resolve=(ref:string,raw:z.infer<typeof sceneOp>|null):SceneRef|null=>{
   if(byHandle.has(ref))return {existing:byHandle.get(ref)!.id};
   // An exact (case-insensitive) existing name is an explicit reference too.
-  const named=byName.get(ref.toLowerCase());if(named)return {existing:named.id};
+  const named=namedScene(ref);if(named)return {existing:named.id};
   const name=ref.startsWith('new:')?ref.slice(4).trim():ref==='new'?raw?.name:undefined;
   if(!name)return null;
-  const existing=byName.get(name.toLowerCase());if(existing)return {existing:existing.id};
+  const existing=namedScene(name);if(existing)return {existing:existing.id};
   return created.get(name.toLowerCase())??null;
  };
  rawScenes.forEach((raw,index)=>{
@@ -219,6 +221,9 @@ export function curatorScenePlan(rawScenes:unknown[],rawCheckpoints:unknown[],sc
   if(!ref&&(op.scene==='new'||op.scene.startsWith('new:'))){
    const name=(op.scene==='new'?op.name:op.scene.slice(4))?.trim();
    if(!name)return plan.deferred.push({index,sourceIds:[],reason:'new scene without a name'});
+   if([...name].length>120)return plan.deferred.push({index,sourceIds:[],reason:'scene name exceeds 120 characters'});
+   if(containsCredential(name))return plan.deferred.push({index,sourceIds:[],reason:'scene name contains a credential or secret'});
+   if(byName.has(name.toLowerCase())||aliasMatches.has(name.toLowerCase()))return plan.deferred.push({index,sourceIds:op.sourceIds??[],reason:'ambiguous existing scene name or alias'});
    if(!strong(op.sourceIds??[],['user']))return plan.deferred.push({index,sourceIds:(op.sourceIds??[]).filter(id=>bySource.has(id)),reason:'new scene needs the user\'s words'});
    if(plan.creates.length>=MAX_NEW_SCENES)return plan.deferred.push({index,sourceIds:op.sourceIds??[],reason:'too many new scenes in one batch'});
    const kind=op.kind??'persistent';plan.creates.push({name,kind});ref={create:name,kind};created.set(name.toLowerCase(),ref);
@@ -233,11 +238,15 @@ export function curatorScenePlan(rawScenes:unknown[],rawCheckpoints:unknown[],sc
   if(!ref)return plan.deferred.push({index,sourceIds:[],reason:'checkpoint for an unknown scene'});
   const used=new Set<string>();
   // A bare null has no cited user evidence to revoke an approval.
-  const approval=op.approval&&strong(op.approval.sourceIds,['user'])?op.approval:undefined;
-  if(op.approval&&approval===undefined)plan.deferred.push({index,sourceIds:op.approval.sourceIds.filter(id=>bySource.has(id)),reason:'approval needs the user\'s words'});
-  const verified=op.verified?.filter(v=>strong(v.sourceIds,['user','observed']));
-  const next=op.next?.filter(n=>n.sourceIds.every(id=>bySource.has(id))).map(n=>({text:n.text,sourceIds:n.sourceIds,
+  const safeItem=(v:{text:string;sourceIds:string[]})=>{if(!containsCredential(v.text))return true;plan.deferred.push({index,sourceIds:[],reason:'checkpoint text contains a credential or secret'});return false;};
+  const approval=op.approval&&safeItem(op.approval)&&strong(op.approval.sourceIds,['user'])?op.approval:undefined;
+  if(op.approval&&approval===undefined&&!containsCredential(op.approval.text))plan.deferred.push({index,sourceIds:op.approval.sourceIds.filter(id=>bySource.has(id)),reason:'approval needs the user\'s words'});
+  const verified=op.verified?.filter(v=>safeItem(v)&&strong(v.sourceIds,['user','observed']));
+  // A rejected or empty proposal must not erase prior next steps. The main Agent
+  // has an explicit management operation for clearing a checkpoint field.
+  const validNext=op.next?.filter(n=>safeItem(n)&&n.sourceIds.every(id=>bySource.has(id)&&['user','assistant','observed'].includes(bySource.get(id)!.role))).map(n=>({text:n.text,sourceIds:n.sourceIds,
    status:(n.by==='user'&&strong(n.sourceIds,['user']))?'confirmed' as const:'proposed' as const}));
+  const next=validNext?.length?validNext:undefined;
   for(const x of [...(approval?[approval]:[]),...(verified??[]),...(next??[])])for(const id of x.sourceIds)used.add(id);
   const constraintRefs=(op.constraints??[]).map(memoryRef).filter((m):m is MemoryRef=>m!==null);
   if(approval===undefined&&!verified?.length&&next===undefined&&!constraintRefs.length)return;
