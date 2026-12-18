@@ -8,6 +8,7 @@ import {queryTaggedRecords} from './tags/records.js';
 import {tagColors,tagIdPattern} from './tag-model.js';
 import type { Env } from './types.js';
 import { StorageError } from './types.js';
+import {isShortIdRef,resolveShortIds} from './short-id.js';
 import * as store from './storage.js';
 import {getTaskLists,getTaskView,getTaskItem} from './storage/tasks.js';
 import * as lifecycle from './lifecycle.js';
@@ -66,8 +67,8 @@ webApi.onError((e)=>{
   if(e instanceof ZodError)return err('INVALID_ARGUMENT',400,e.issues.map(i=>i.path.join('.')+': '+i.message).join('; ').slice(0,600));
   if(e instanceof StorageError){
     const code=e.code;
-    const status=code==='RECORD_NOT_FOUND'||code==='TASK_NOT_FOUND'||code==='FOLDER_NOT_FOUND'||code==='REVISION_NOT_FOUND'||code==='PATH_NOT_FOUND'||code==='ACTIVITY_NOT_FOUND'||code==='TAG_NOT_FOUND'||code==='COLLECTION_NOT_FOUND'||code==='FEED_ITEM_NOT_FOUND'||code==='FEED_TARGET_NOT_FOUND' ?404
-      :code==='VERSION_CONFLICT'||code==='ORDER_VERSION_CONFLICT'||code==='TASK_ORDER_CONFLICT'||code==='TASK_ID_CONFLICT'||code==='IDEMPOTENCY_CONFLICT'||code==='METADATA_CONFLICT'||code==='PATH_CONFLICT'||code==='RECORD_NOT_ARCHIVED'||code==='RESTORE_DESTINATION_REQUIRED'||code==='STALE_DELETE_PREVIEW'||code==='TAG_NAME_CONFLICT'||code==='SNAPSHOT_TAG_CONFLICT'||code==='FEED_IDEMPOTENCY_CONFLICT'?409
+    const status=code==='ID_NOT_FOUND'||code==='RECORD_NOT_FOUND'||code==='TASK_NOT_FOUND'||code==='FOLDER_NOT_FOUND'||code==='REVISION_NOT_FOUND'||code==='PATH_NOT_FOUND'||code==='ACTIVITY_NOT_FOUND'||code==='TAG_NOT_FOUND'||code==='COLLECTION_NOT_FOUND'||code==='FEED_ITEM_NOT_FOUND'||code==='FEED_TARGET_NOT_FOUND' ?404
+      :code==='AMBIGUOUS_ID'||code==='VERSION_CONFLICT'||code==='ORDER_VERSION_CONFLICT'||code==='TASK_ORDER_CONFLICT'||code==='TASK_ID_CONFLICT'||code==='IDEMPOTENCY_CONFLICT'||code==='METADATA_CONFLICT'||code==='PATH_CONFLICT'||code==='RECORD_NOT_ARCHIVED'||code==='RESTORE_DESTINATION_REQUIRED'||code==='STALE_DELETE_PREVIEW'||code==='TAG_NAME_CONFLICT'||code==='SNAPSHOT_TAG_CONFLICT'||code==='FEED_IDEMPOTENCY_CONFLICT'?409
       :code==='CONTENT_TOO_LARGE'||code==='PAYLOAD_TOO_LARGE'?413:code==='FEED_RATE_LIMIT'?429:code==='COLLECTION_PARSE_UNAVAILABLE'?503:400;
     return err(code,status,e.message,e.details);
   }
@@ -212,7 +213,8 @@ webApi.post('/records',async(c)=>{
   return asJson(await store.createRecord(c.env,v,actor(c.get('webSession'))),201);
 });
 webApi.get('/records/:id',async(c)=>{
-  const id=idSchema.parse(c.req.param()).id;
+  const ref=c.req.param('id');
+  const id=isShortIdRef(ref)?(await resolveShortIds(c.env,'knowledge',[ref])).get(ref)!:idSchema.parse(c.req.param()).id;
   const q=parseQuery(c.req.url,z.object({revision:z.coerce.number().int().positive().optional(),metadataOnly:z.enum(['true','false']).optional(),lineStart:z.coerce.number().int().positive().optional(),maxLines:z.coerce.number().int().min(1).max(2000).optional()}));
   return asJson(await store.readRecord(c.env,id,{revision:q.revision,metadataOnly:q.metadataOnly==='true',lineStart:q.lineStart,maxLines:q.maxLines}));
 });

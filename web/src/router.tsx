@@ -1,7 +1,7 @@
 import {Button} from '@astryxdesign/core/Button';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import React from 'react';
-import {createRootRoute,createRoute,createRouter,Outlet,Navigate,useLocation,lazyRouteComponent} from '@tanstack/react-router';
+import {createRootRoute,createRoute,createRouter,Outlet,Navigate,useLocation,lazyRouteComponent,redirect} from '@tanstack/react-router';
 import {useQuery} from '@tanstack/react-query';
 import {ApiError,api} from './api';
 import {prepareScrollbars,useScrollbarsReady} from './scrollbars';
@@ -85,12 +85,19 @@ const list=[
    ...(typeof search.task==='string'&&/^[a-zA-Z0-9_-]{1,128}$/.test(search.task)?{task:search.task}:{})
   }),
   loaderDeps:({search})=>({mode:search.mode,task:search.task}),
-  loader:async({params,deps})=>{
+  loader:async({params,deps,location})=>{
    const chunk=importRecord();
    // Exact task details load inside their panel; they must not hold up the
    // document header or metadata already available from the task list.
    if(deps.task)void queryClient.prefetchQuery(taskItemQuery(deps.task));
    const item=await queryClient.ensureQueryData(recordQuery(params.recordId)).catch(()=>null);
+   // Resolve URL aliases through the authenticated detail API, then use the
+   // canonical UUID for all editor requests, task queries and cache keys.
+   if(item&&item.id!==params.recordId){
+    queryClient.setQueryData(recordQuery(item.id).queryKey,item);
+    queryClient.removeQueries({queryKey:recordQuery(params.recordId).queryKey,exact:true});
+    throw redirect({to:'/records/$recordId',params:{recordId:item.id},search:deps,hash:location.hash,replace:true});
+   }
    // Warm editor code before capturing the title. Its expensive body mounts
    // after the native animation; task lists instead need their initial tasks.
    await ready(chunk,...(item?[item.kind==='task_list'
