@@ -1,5 +1,6 @@
 import type {Env} from './types.js';
 import {StorageError} from './types.js';
+import {STALE_NEIGHBORS_FROM} from './neighbors.js';
 
 /** D1 holds authoritative edges; Vectorize supplies non-persistent candidates.
  * Nothing here inserts semantic similarity into record_links automatically.
@@ -16,6 +17,7 @@ type ExplicitEdge=KnowledgeEdge & {type:'explicit'};
 export type SemanticState='ready'|'indexing'|'unavailable'|'archived'|'disabled';
 type IndexedChunk={chunk_id:string;record_id:string;revision:number;content:string};
 const clamp=(n:number,min:number,max:number)=>Math.min(max,Math.max(min,n));
+const MAX_GRAPH_NODES=2000;
 const nodeFields='r.id,r.name,r.kind,r.status,r.folder_id AS folderId,f.name AS folderName,r.updated_at AS updatedAt,c.revision';
 
 async function node(env:Env,id:string):Promise<KnowledgeNode>{
@@ -113,31 +115,28 @@ async function nodesByIds(env:Env,ids:string[]):Promise<KnowledgeNode[]>{
  ).bind(JSON.stringify(ids)).all()).results as KnowledgeNode[];
 }
 
-/** Bound overview vector work independently of graph size. The UI loads this
- * enrichment separately, so even a cold/unavailable index cannot delay nodes.
- * Only current indexed documents are sampled, and suggestions remain ephemeral. */
-async function overviewSemantic(env:Env,nodes:Map<string,KnowledgeNode>,confirmed:KnowledgeEdge[]){
- const indexed=(await env.DB.prepare(
-  'SELECT DISTINCT s.record_id AS recordId FROM search_chunks s JOIN record_contents c ON c.record_id=s.record_id AND c.revision=s.revision WHERE s.record_id IN (SELECT value FROM json_each(?))'
- ).bind(JSON.stringify([...nodes.keys()])).all()).results as Array<{recordId:string}>;
- const ready=new Set(indexed.map(row=>row.recordId));
- const sources=[...nodes.values()].filter(node=>ready.has(node.id)).slice(0,6);
- if(!sources.length)return {status:'indexing' as SemanticState,edges:[] as KnowledgeEdge[]};
- const suggestions:KnowledgeEdge[]=[],states:SemanticState[]=[];
- // Two concurrent documents, at most 18 vector queries for the whole overview.
- for(let start=0;start<sources.length;start+=2){
-  const results=await Promise.all(sources.slice(start,start+2).map(source=>relatedSemantic(env,source,6)));
-  for(const result of results){states.push(result.status);suggestions.push(...result.edges);}
- }
+/** Strongest stored neighbours first, one edge per pair and a bounded degree per document. */
+function pickSemantic(rows:Array<{sourceId:string;targetId:string;score:number}>,nodes:Map<string,KnowledgeNode>,
+ confirmed:KnowledgeEdge[],focusId?:string):KnowledgeEdge[]{
  const pairs=new Set(confirmed.map(edge=>[edge.sourceId,edge.targetId].sort().join(':')));
  const degree=new Map<string,number>(),edges:KnowledgeEdge[]=[];
- for(const edge of suggestions.sort((a,b)=>(b.score??0)-(a.score??0))){
-  const pair=[edge.sourceId,edge.targetId].sort().join(':');
-  if(!nodes.has(edge.targetId)||pairs.has(pair)||(degree.get(edge.sourceId)??0)>=4||(degree.get(edge.targetId)??0)>=4)continue;
-  pairs.add(pair);edges.push(edge);
-  for(const id of [edge.sourceId,edge.targetId])degree.set(id,(degree.get(id)??0)+1);
+ for(const row of rows){
+  const pair=[row.sourceId,row.targetId].sort().join(':');
+  const cap=row.sourceId===focusId||row.targetId===focusId?8:4;
+  if(!nodes.has(row.sourceId)||!nodes.has(row.targetId)||pairs.has(pair)||
+   (degree.get(row.sourceId)??0)>=cap||(degree.get(row.targetId)??0)>=cap)continue;
+  pairs.add(pair);
+  edges.push({id:'semantic:'+row.sourceId+':'+row.targetId,sourceId:row.sourceId,targetId:row.targetId,
+   type:'semantic',relation:'语义相似',score:Math.round(row.score*1000)/1000});
+  for(const id of [row.sourceId,row.targetId])degree.set(id,(degree.get(id)??0)+1);
  }
- return {status:states.includes('ready')?'ready' as const:states.includes('unavailable')?'unavailable' as const:'indexing' as const,edges};
+ return edges;
+}
+
+async function storedNeighbors(env:Env,focusId?:string){
+ const statement=env.DB.prepare('SELECT record_id AS sourceId,related_id AS targetId,score FROM record_neighbors'+
+  (focusId?' WHERE record_id=? OR related_id=?':'')+' ORDER BY score DESC,record_id,related_id');
+ return (await (focusId?statement.bind(focusId,focusId):statement.bind()).all()).results as Array<{sourceId:string;targetId:string;score:number}>;
 }
 
 export async function recordRelations(env:Env,id:string,options:{semantic?:boolean;limit?:number}={}){
@@ -161,14 +160,16 @@ export async function recordRelations(env:Env,id:string,options:{semantic?:boole
   indexingMayLag:semantic.status==='indexing'||semantic.status==='unavailable'};
 }
 
+/** Reads D1 only: semantic edges come from the stored neighbours. */
 export async function graphView(env:Env,options:{focusId?:string;limit?:number;semantic?:boolean}={}){
- const limit=clamp(options.limit??70,10,100),focusId=options.focusId;
+ const limit=clamp(options.limit??70,10,MAX_GRAPH_NODES),focusId=options.focusId;
+ const semantic=options.semantic!==false;
  const nodes=new Map<string,KnowledgeNode>();
  const edges:KnowledgeEdge[]=[];
- let status:SemanticState='disabled';
+ let status:SemanticState=semantic?'ready':'disabled';
+ let pending=0,truncated=false;
  if(focusId){
-  const relations=await recordRelations(env,focusId,{semantic:options.semantic,limit:16});
-  status=relations.semanticStatus;
+  const relations=await recordRelations(env,focusId,{semantic:false});
   nodes.set(focusId,relations.source);
   // Explicit links come first, then approximate candidates.
   for(const link of relations.links){
@@ -176,11 +177,17 @@ export async function graphView(env:Env,options:{focusId?:string;limit?:number;s
    nodes.set(link.other.id,link.other);
    edges.push({id:link.id,sourceId:link.sourceId,targetId:link.targetId,type:link.type,relation:link.relation});
   }
-  for(const candidate of relations.suggestions){
-   if(nodes.size>=limit)break;
-   nodes.set(candidate.other.id,candidate.other);
-   edges.push({id:candidate.id,sourceId:candidate.sourceId,targetId:candidate.targetId,type:'semantic',
-    relation:candidate.relation,score:candidate.score,support:candidate.support,snippet:candidate.snippet});
+  if(semantic&&relations.source.status==='archived')status='archived';
+  else if(semantic){
+   const rows=await storedNeighbors(env,focusId);
+   const peers=await nodesByIds(env,[...new Set(rows.map(row=>row.sourceId===focusId?row.targetId:row.sourceId))]);
+   const candidates=new Map(peers.filter(peer=>peer.status!=='archived').map(peer=>[peer.id,peer]));
+   candidates.set(focusId,relations.source);
+   for(const edge of pickSemantic(rows,candidates,edges,focusId)){
+    const other=candidates.get(edge.sourceId===focusId?edge.targetId:edge.sourceId)!;
+    if(nodes.size>=limit&&!nodes.has(other.id))break;
+    nodes.set(other.id,other);edges.push(edge);
+   }
   }
   if(relations.source.folderId){
    const peers=(await env.DB.prepare(
@@ -196,34 +203,28 @@ export async function graphView(env:Env,options:{focusId?:string;limit?:number;s
  }else{
   const rows=(await env.DB.prepare(
    'SELECT '+nodeFields+' FROM records r JOIN record_contents c ON c.record_id=r.id LEFT JOIN folders f ON f.id=r.folder_id WHERE r.status!=\'archived\' ORDER BY r.updated_at DESC LIMIT ?'
-  ).bind(limit).all()).results as KnowledgeNode[];
-  for(const item of rows)nodes.set(item.id,item);
-  if(rows.length){
-   const ids=rows.map(r=>r.id);
+  ).bind(limit+1).all()).results as KnowledgeNode[];
+  truncated=rows.length>limit;
+  for(const item of rows.slice(0,limit))nodes.set(item.id,item);
+  if(nodes.size){
+   const ids=JSON.stringify([...nodes.keys()]);
    const linked=(await env.DB.prepare(
-    'SELECT source_id AS sourceId,target_id AS targetId,relation FROM record_links WHERE source_id IN (SELECT value FROM json_each(?)) AND target_id IN (SELECT value FROM json_each(?)) LIMIT 220'
-   ).bind(JSON.stringify(ids),JSON.stringify(ids)).all()).results as Array<{sourceId:string;targetId:string;relation:string}>;
+    'SELECT source_id AS sourceId,target_id AS targetId,relation FROM record_links WHERE source_id IN (SELECT value FROM json_each(?)) AND target_id IN (SELECT value FROM json_each(?))'
+   ).bind(ids,ids).all()).results as Array<{sourceId:string;targetId:string;relation:string}>;
    edges.push(...joinEdges(linked));
    const wiki=(await env.DB.prepare(
-    "SELECT source_id AS sourceId,target_id AS targetId,kind FROM record_references WHERE target_id IS NOT NULL AND source_id IN (SELECT value FROM json_each(?)) AND target_id IN (SELECT value FROM json_each(?)) GROUP BY source_id,target_id,kind LIMIT 220"
-   ).bind(JSON.stringify(ids),JSON.stringify(ids)).all()).results as Array<{sourceId:string;targetId:string;kind:'link'|'embed'}>;
+    "SELECT source_id AS sourceId,target_id AS targetId,kind FROM record_references WHERE target_id IS NOT NULL AND source_id IN (SELECT value FROM json_each(?)) AND target_id IN (SELECT value FROM json_each(?)) GROUP BY source_id,target_id,kind"
+   ).bind(ids,ids).all()).results as Array<{sourceId:string;targetId:string;kind:'link'|'embed'}>;
    for(const item of wiki)edges.push({id:'wiki:'+item.kind+':'+item.sourceId+':'+item.targetId,
     sourceId:item.sourceId,targetId:item.targetId,type:item.kind==='link'?'reference':'embed',relation:item.kind==='link'?'正文引用':'内容嵌入'});
-   if(options.semantic!==false){
-    const semantic=await overviewSemantic(env,nodes,edges);status=semantic.status;edges.push(...semantic.edges);
-   }
-   // Only sparse folder links. Never build an N² clique for a large folder.
-   const lastByFolder=new Map<string,string>();
-   for(const item of rows){
-    if(!item.folderId)continue;
-    const previous=lastByFolder.get(item.folderId);
-    if(previous&&!edges.some(e=>(e.sourceId===item.id&&e.targetId===previous)||(e.sourceId===previous&&e.targetId===item.id))){
-     edges.push({id:'folder:'+previous+':'+item.id,sourceId:previous,targetId:item.id,type:'folder',relation:'同目录'});
-    }
-    lastByFolder.set(item.folderId,item.id);
+   if(semantic){
+    edges.push(...pickSemantic(await storedNeighbors(env),nodes,edges));
+    const stale=(await env.DB.prepare('SELECT s.record_id AS id '+STALE_NEIGHBORS_FROM).bind().all()).results as Array<{id:string}>;
+    pending=stale.filter(row=>nodes.has(row.id)).length;
+    if(pending&&!edges.some(edge=>edge.type==='semantic'))status='indexing';
    }
   }
  }
  return {nodes:[...nodes.values()],edges:edges.filter(e=>nodes.has(e.sourceId)&&nodes.has(e.targetId)),
-  focusId:focusId??null,semanticStatus:status,limit,scope:focusId?'local':'recent'};
+  focusId:focusId??null,semanticStatus:status,semanticPending:pending,truncated,limit,scope:focusId?'local':'recent'};
 }

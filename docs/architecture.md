@@ -88,6 +88,12 @@ web/src：React + TanStack Router/Query + Tiptap + Astryx
 7. **按用户意图分割前端资源。** 路由页、知识图谱、编辑器、命令面板等不应由 `main.tsx` 或 Shell 静态导入。页面跳转由 TanStack Router 按导航意图预加载；Apple WebKit 原生滚动条模式不加载 JS 滚动条引擎。使用 `pnpm bundle:check` 保证独立 chunk 与初始 JS gzip 预算（250KiB）、全局 CSS gzip 预算（66KiB，包含新版 Astryx 官方样式），通过隔离 E2E 验证真实资源请求；活动图表、图谱、关联面板、记录、RMD 和编辑器样式归功能组件所有，按需加载。
 8. **文档与代码同步。** 帮助源位于 `src/help/`，修改后运行 `pnpm help:generate` 并通过 `pnpm help:check`；RMD 组件与编辑器命令的入口由语法审计覆盖。
 
+## 知识关系网
+
+- 语义邻居存放在 `record_neighbors`，由 `src/neighbors.ts` 在索引队列处理之后和 Cron 中扫描写入；`record_neighbor_state` 记录计算所依据的首个文本块，重建索引后自动重算。只查询 Vectorize，不调用 AI 模型，与自动标签开关无关。
+- 总览接口只读 D1，返回最多 2000 篇未归档文稿的显式链接、正文引用和语义边（每篇最多 4 条）；MCP 仍限制 100 个节点。
+- 总览用确定性的力导向布局（`d3-force`），无关联文稿排在外围；聚焦视图保持同心圆。
+
 ## 测试金字塔
 
 - 每次 Push / PR：`pnpm check`、`pnpm test`、`pnpm build:web`、`pnpm bundle:check`。这些步骤不需要访问生产 Cloudflare。

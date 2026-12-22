@@ -18,7 +18,7 @@ export type RelationsResponse={
 };
 export type GraphResponse={
  nodes:KnowledgeNode[];edges:KnowledgeEdge[];focusId:string|null;
- semanticStatus:SemanticState;limit:number;scope:'recent'|'local'
+ semanticStatus:SemanticState;semanticPending:number;truncated:boolean;limit:number;scope:'recent'|'local'
 };
 export const relationLabels:Record<string,string>={
  related:'相关',references:'引用',depends_on:'依赖',continues:'续篇',supports:'支持',contradicts:'不同观点'
@@ -29,7 +29,7 @@ export function relationLabel(value:string){
 export function semanticMessage(status:SemanticState):string{
  switch(status){
   case 'ready':return '根据现有文本块向量发现的候选，尚未建立正式链接。';
-  case 'indexing':return '该记录尚未完成向量索引，可稍后再查看语义关联。';
+  case 'indexing':return '语义关联在索引完成后由后台计算，可稍后再查看。';
   case 'unavailable':return '语义索引暂不可用；已确认的关系仍可正常使用。';
   case 'archived':return '归档记录不会参与语义索引，但已建立的关联仍会保留。';
   default:return '语义关联已关闭。';

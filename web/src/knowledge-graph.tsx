@@ -28,9 +28,9 @@ export default function KnowledgeGraphPage(){
  const {focus}=useSearch({from:'/graph'}),nav=useNavigate(),viewport=useGraphViewHeight();
  const [semantic,setSemantic]=useState(true),[filter,setFilter]=useState('');
  const [types,setTypes]=useState<KnowledgeEdge['type'][]>(()=>edgeOptions.map(option=>option.value));
- const [listOpen,setListOpen]=useState(false),[sessions,setSessions]=useState<GraphNodeSession[]>([]);
+ const [listOpen,setListOpen]=useState(false),[isolated,setIsolated]=useState(true),[sessions,setSessions]=useState<GraphNodeSession[]>([]);
  const sequence=useRef(0),cy=useRef<Core|null>(null);
- const {nodes,edges,error,loading,semanticStatus,semanticLoading,refresh}=useGraphData(focus,semantic);
+ const {nodes,edges,error,loading,semanticStatus,semanticPending,truncated,refresh}=useGraphData(focus,semantic);
  const active=sessions.filter(session=>session.open).sort((a,b)=>b.activation-a.activation)[0];
  const selected=active?.node.id??null,activation=active?.activation??0;
  const nodeMap=useMemo(()=>new Map(nodes.map(node=>[node.id,node])),[nodes]);
@@ -43,6 +43,8 @@ export default function KnowledgeGraphPage(){
   }
   return map;
  },[edges,nodeMap]);
+ const shown=useMemo(()=>isolated?nodes:nodes.filter(node=>node.id===focus||connections.get(node.id)?.some(({edge})=>edge.type!=='folder'&&types.includes(edge.type))),
+  [isolated,nodes,connections,types,focus]);
  const onSelect=useCallback((id:string)=>{
   const node=nodeMap.get(id);if(!node)return;
   const activation=++sequence.current;
@@ -60,25 +62,26 @@ export default function KnowledgeGraphPage(){
   }
   void nav({to:'/graph',search:id?{focus:id}:{}});
  },[nav,focus]);
- const zoom=(multiplier:number)=>{const view=cy.current;if(view)view.zoom({level:Math.min(2.8,Math.max(0.15,view.zoom()*multiplier)),renderedPosition:{x:view.width()/2,y:view.height()/2}});};
+ const zoom=(multiplier:number)=>{const view=cy.current;if(view)view.zoom({level:Math.min(2.8,Math.max(view.minZoom(),view.zoom()*multiplier)),renderedPosition:{x:view.width()/2,y:view.height()/2}});};
  const visibleEdges=edges.filter(edge=>types.includes(edge.type)).length;
- const summary=nodes.length+' 篇文稿 · '+visibleEdges+' 条关联';
- const scope=focus?(nodeMap.get(focus)?.name??'当前文稿'):'最近更新的文稿';
- const semanticSummary=semanticLoading?'正在补充语义关联…':semanticStatus==='ready'?'语义建议 '+edges.filter(edge=>edge.type==='semantic').length:
-  semanticStatus==='indexing'?'语义索引准备中':semanticStatus==='unavailable'?'语义索引暂不可用':'语义关联已关闭';
+ const summary=shown.length+' 篇文稿 · '+visibleEdges+' 条关联';
+ const scope=focus?(nodeMap.get(focus)?.name??'当前文稿'):truncated?'最近更新的文稿':'全部文稿';
+ const semanticSummary=semanticStatus==='ready'?'语义建议 '+edges.filter(edge=>edge.type==='semantic').length+(semanticPending?' · '+semanticPending+' 篇待计算':''):
+  semanticStatus==='indexing'?'语义关联计算中':semanticStatus==='unavailable'?'语义关联暂不可用':semanticStatus==='archived'?'归档文稿无语义建议':'语义关联已关闭';
  return <div ref={viewport.ref} className="page workspace-page workspace-full-page knowledge-graph-page" style={{height:viewport.height}}>
   <PageTitle title="知识关系网" description="以文稿为中心探索关联，保留周围的知识上下文。" actions={<>
     {focus&&<Button size="sm" variant="secondary" label="返回概览" onClick={()=>focusOn()}/>}
-    <Tooltip placement="below" content={<span className="graph-help">单击文稿将其设为中心，通过详情按钮查看和管理关联。中心周围展示直接关联，外围保留其他文稿。虚线表示语义建议，点线表示同目录。{semanticMessage(semanticStatus)}</span>}>
+    <Tooltip placement="below" content={<span className="graph-help">单击文稿将其设为中心，通过详情按钮查看和管理关联。概览按关联自然聚合，无关联的文稿排在外围；中心视图周围展示直接关联。虚线表示语义建议，点线表示同目录。{semanticMessage(semanticStatus)}</span>}>
      <IconButton label="关系网说明" variant="ghost" size="sm" icon={<Icon name="infoCircle" size="sm"/>}/>
     </Tooltip>
-    <IconButton size="sm" variant="ghost" icon={<Icon name="refresh" size="sm"/>} label="刷新" isDisabled={loading||semanticLoading} isLoading={loading||semanticLoading} onClick={()=>void refresh()}/>
+    <IconButton size="sm" variant="ghost" icon={<Icon name="refresh" size="sm"/>} label="刷新" isDisabled={loading} isLoading={loading} onClick={()=>void refresh()}/>
    </>}/>
   <WorkspaceToolbar filters={<>
    <MultiSelector label="显示关联类型" isLabelHidden size="sm" variant="secondary" value={types} options={edgeOptions}
     onChange={value=>setTypes(value as KnowledgeEdge['type'][])} hasSelectAll selectAllLabel="全部类型" placeholder="隐藏全部关联"
     formatValue={items=>items.length===edgeOptions.length?'全部关联':items.length+' 类关联'} startIcon={<Icon name="filter" size="sm"/>}/>
    <CheckboxInput label="语义关联" size="sm" value={semantic} onChange={setSemantic}/>
+   <CheckboxInput label="孤立文稿" size="sm" value={isolated} onChange={setIsolated}/>
    <Button size="sm" variant={listOpen?'secondary':'ghost'} label="文稿列表" icon={<Icon name="list" size="sm"/>}
     aria-pressed={listOpen} onClick={()=>setListOpen(open=>!open)}/>
   </>} search={<WorkspaceSearch label="查找图中节点" placeholder="搜索已加载的文稿…" value={filter} onChange={setFilter}/>}/>
@@ -92,7 +95,7 @@ export default function KnowledgeGraphPage(){
      </div>
      <AutoTransition as="span" transitionKey={loading?summary+'loading':summary} duration={.14}><span role="status">{summary}{loading?' · 加载关联中…':''}</span></AutoTransition>
     </div>
-    <GraphCanvas nodes={nodes} edges={edges} selected={selected} focusId={focus} onSelect={focusOn} cyRef={cy} query={filter} types={types} activation={activation} viewportReady={viewport.height!==undefined}/>
+    <GraphCanvas nodes={shown} edges={edges} selected={selected} focusId={focus} onSelect={focusOn} cyRef={cy} query={filter} types={types} activation={activation} viewportReady={viewport.height!==undefined}/>
     <AutoTransition className="graph-state" transitionKey={nodes.length?'ready':loading?'loading':error?'error':'empty'}>
      {!nodes.length&&(loading?<div className="graph-loading"><LoadingRows kind="compact" count={5}/></div>:!error&&<div className="graph-empty"><EmptyState title="暂无可显示的文稿" description="添加文稿后即可查看关系网。"/></div>)}
     </AutoTransition>

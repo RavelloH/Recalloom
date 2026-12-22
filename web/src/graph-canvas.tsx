@@ -94,8 +94,8 @@ export function useGraphViewHeight(){
 }
 
 /** Labels keep their screen size while zooming, so fit the node bodies only. */
-export function fitGraphViewport(view:Core){
- const bounds=view.nodes().boundingBox({includeLabels:false,includeOverlays:false});
+export function fitGraphViewport(view:Core,target=view.nodes()){
+ const bounds=target.boundingBox({includeLabels:false,includeOverlays:false});
  if(!view.nodes().length)return;
  view.resize();view.stop();
  const zoom=Math.max(view.minZoom(),Math.min(1,(view.width()-80)/Math.max(1,bounds.w),(view.height()-80)/Math.max(1,bounds.h)));
@@ -125,11 +125,11 @@ export function GraphCanvas({nodes,edges,selected,focusId,onSelect,cyRef,query,t
    event.preventDefault();event.stopImmediatePropagation();
    const unit=event.deltaMode===1?16:event.deltaMode===2?element.clientHeight:1;
    const delta=Math.max(-180,Math.min(180,event.deltaY*unit)),bounds=element.getBoundingClientRect();
-   view.stop();view.zoom({level:Math.max(.15,Math.min(2.8,view.zoom()*Math.exp(-delta*.0025))),
+   view.stop();view.zoom({level:Math.max(view.minZoom(),Math.min(2.8,view.zoom()*Math.exp(-delta*.0025))),
     renderedPosition:{x:event.clientX-bounds.left,y:event.clientY-bounds.top}});
   };
   element.addEventListener('wheel',wheel,{passive:false,capture:true});
-  const cy=cytoscape({container:element,minZoom:0.15,maxZoom:2.8,
+  const cy=cytoscape({container:element,minZoom:0.08,maxZoom:2.8,
    boxSelectionEnabled:false,autounselectify:true,style:graphStyles(initialPalette,compact),layout:{name:'preset'}});
   cy.on('tap','node',event=>select.current(event.target.id()));
   cy.on('mouseover','node',event=>{event.target.addClass('hovered-node');if(host.current)host.current.title=event.target.data('label');});
@@ -139,11 +139,17 @@ export function GraphCanvas({nodes,edges,selected,focusId,onSelect,cyRef,query,t
    if(cy.destroyed())return;
    const zoom=cy.zoom(),occupied:Array<{left:number;right:number;top:number;bottom:number}>=[];
    const priority=(node:cytoscape.NodeSingular)=>node.hasClass('focus-node')?0:node.hasClass('neighbor-node')?1:node.hasClass('prominent-node')?2:3;
-   const candidates=cy.nodes().toArray().sort((a,b)=>priority(a)-priority(b)||a.id().localeCompare(b.id()));
+   const all=cy.nodes().toArray(),width=cy.width(),height=cy.height();
+   const onScreen=all.filter(node=>{const p=node.renderedPosition();return p.x>-80&&p.x<width+80&&p.y>-80&&p.y<height+80;});
+   // Zoomed out on a large library, only the important documents are named.
+   const candidates=(zoom<.6&&all.length>60?onScreen.filter(node=>priority(node)<3):onScreen)
+    .sort((a,b)=>priority(a)-priority(b)||a.id().localeCompare(b.id()));
    // A label must not cover another document's node either; on a dense
    // phone-sized canvas that is what made names unreadable.
-   const bodies=candidates.map(node=>{const p=node.renderedPosition(),r=node.renderedWidth()/2;return {id:node.id(),left:p.x-r,right:p.x+r,top:p.y-r,bottom:p.y+r};});
-   cy.batch(()=>{for(const node of candidates){
+   const bodies=onScreen.map(node=>{const p=node.renderedPosition(),r=node.renderedWidth()/2;return {id:node.id(),left:p.x-r,right:p.x+r,top:p.y-r,bottom:p.y+r};});
+   const named=new Set(candidates.map(node=>node.id()));
+   cy.batch(()=>{for(const node of all)if(!named.has(node.id()))node.removeClass('label-visible');
+   for(const node of candidates){
     const important=priority(node)<2,font=node.hasClass('focus-node')?18:important?14:12;
     const point=node.renderedPosition(),label=String(node.data('label'));
     if(measurement)measurement.font=node.style('font-weight')+' '+font+'px '+node.style('font-family');
@@ -159,7 +165,7 @@ export function GraphCanvas({nodes,edges,selected,focusId,onSelect,cyRef,query,t
     if(visible)occupied.push(box);
    }});
   });};
-  labels.current=scheduleLabels;cy.on('zoom layoutstop',scheduleLabels);
+  labels.current=scheduleLabels;cy.on('pan zoom layoutstop',scheduleLabels);
   cyRef.current=cy;layout.current={signature:'',focusId:undefined,ready:false};fitted.current=false;
   let paletteSignature=JSON.stringify(initialPalette)+':'+compact,frame=0;
   const schedule=()=>{cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>{
@@ -194,7 +200,8 @@ export function GraphCanvas({nodes,edges,selected,focusId,onSelect,cyRef,query,t
    });
    cy.add(additions);
    for(const edge of edges){const existing=cy.$id(edge.id);if(existing.length)existing.data('label',relationLabel(edge.relation));else cy.add({group:'edges',data:{id:edge.id,source:edge.sourceId,target:edge.targetId,label:relationLabel(edge.relation)},classes:edge.type});}
-   const prominent=new Set(nodes.slice(0,8).map(node=>node.id));
+   const degree=(id:string)=>cy.$id(id).connectedEdges().filter(edge=>!edge.hasClass('folder')).length;
+   const prominent=new Set(nodes.map(node=>({id:node.id,degree:degree(node.id)})).sort((a,b)=>b.degree-a.degree).slice(0,Math.max(8,Math.ceil(nodes.length/25))).map(node=>node.id));
    cy.nodes().forEach(node=>{
     node.toggleClass('focus-node',node.id()===focusId);
     node.toggleClass('neighbor-node',arrangement.neighbors.has(node.id()));
@@ -211,13 +218,14 @@ export function GraphCanvas({nodes,edges,selected,focusId,onSelect,cyRef,query,t
     animationDuration:duration,animationEasing:'ease-out-cubic',fit:false});
    layoutAnimation.current=nextLayout;nextLayout.run();
    if(autoFit){
-    fitGraphViewport(cy);
+    // A large library would shrink the focused neighbourhood out of sight.
+    fitGraphViewport(cy,focusId&&nodes.length>80?cy.nodes('.focus-node, .neighbor-node'):cy.nodes());
     automaticView.current={zoom:cy.zoom(),pan:{...cy.pan()}};
     fitted.current=true;
    }else if(previous.focusId!==focusId){
     cy.stop();
     // New centers occupy the origin; keep zoom and make the camera follow them.
-    const zoom=Math.min(1,cy.zoom());
+    const zoom=Math.min(1,Math.max(nodes.length>80?.6:0,cy.zoom()));
     cy.animate({zoom,pan:{x:cy.width()/2,y:cy.height()/2-10}},{duration,easing:'ease-out-cubic'});
    }
    layout.current={signature,focusId,ready:true};

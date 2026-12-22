@@ -107,13 +107,11 @@ try{
   top:getComputedStyle(el).paddingTop,left:getComputedStyle(el).paddingLeft,
   font:getComputedStyle(el.querySelector('h1')).fontSize,gap:getComputedStyle(el.querySelector('.page-header')).marginBottom
  }));
- // Hold semantic enrichment to prove that authoritative content renders first.
- let releaseSemantic;const semanticGate=new Promise(resolve=>{releaseSemantic=resolve;});
+ // Local Wrangler has no Vectorize, so one stored suggestion is injected into the response.
  await page.route('**/api/graph?**',async route=>{
   const url=new URL(route.request().url());
-  if(url.searchParams.get('semantic')!=='true'){await route.fallback();return;}
-  const response=await route.fetch(sessionCookie?{headers:{...await route.request().allHeaders(),cookie:sessionCookie}}:undefined),body=await response.json();await semanticGate;
-  assert.equal(response.status(),200,'Semantic enrichment response: '+JSON.stringify(body));
+  const response=await route.fetch(sessionCookie?{headers:{...await route.request().allHeaders(),cookie:sessionCookie}}:undefined),body=await response.json();
+  assert.equal(response.status(),200,'Graph response: '+JSON.stringify(body));
   const focus=url.searchParams.get('focusId');
   if(!focus||focus===A.id){
    if(!body.nodes.some(node=>node.id===outer[0].id))body.nodes.push({...outer[0],folderName:otherFolder.name});
@@ -123,11 +121,10 @@ try{
   await route.fulfill({response,json:body});
  });
  await page.goto(base+'/graph',{waitUntil:'domcontentloaded'});
- step('progressive overview and task page header');
+ step('overview and task page header');
  await visible(page.getByRole('heading',{name:'知识关系网'}));
  await visible(page.getByRole('img',{name:/交互式文档关系图/}));
  await page.waitForFunction(()=>document.querySelector('.knowledge-graph-canvas')?._cyreg?.cy?.nodes().length>=20&&document.querySelector('.graph-stage').getAttribute('aria-busy')==='false');
- assert.ok(await page.getByText('正在补充语义关联…',{exact:true}).isVisible(),'Only semantic enrichment remains loading');
  assert.ok(await page.getByRole('checkbox',{name:'语义关联',exact:true}).isEnabled(),'Semantic suggestions are available in overview');
  const header=await page.locator('.knowledge-graph-page').evaluate(el=>({
   top:getComputedStyle(el).paddingTop,left:getComputedStyle(el).paddingLeft,
@@ -135,7 +132,6 @@ try{
  }));
  assert.deepEqual(header,taskHeader,'Graph and task headers use identical spacing and typography');
  assert.equal(await page.locator('.knowledge-graph-page h1 svg').count(),0,'No title icon');
- releaseSemantic();
  await page.waitForFunction(()=>document.querySelector('.knowledge-graph-canvas')._cyreg.cy.edges('.semantic').length>0);
  assert.ok(cssRequests.some(path=>path.includes('/knowledge-graph-')),'Graph route requests its own CSS');
  const canvas=page.locator('.knowledge-graph-canvas'),dims=await canvas.boundingBox();
@@ -152,6 +148,14 @@ try{
  await settle();
  await page.evaluate(()=>{window.graphRegressionCy=document.querySelector('.knowledge-graph-canvas')._cyreg.cy;});
  const overviewGeometry=await geometry();
+ const isolatedToggle=page.getByRole('checkbox',{name:'孤立文稿',exact:true});
+ await isolatedToggle.click();
+ await page.waitForFunction(count=>{const cy=document.querySelector('.knowledge-graph-canvas')._cyreg.cy;return cy.nodes().length<count&&cy.nodes().length>=4;},overviewGeometry.positions.length);
+ await settle();
+ await page.screenshot({path:'tmp/knowledge-graph-linked-'+engine+'.jpg',type:'jpeg',quality:78});
+ await isolatedToggle.click();
+ await page.waitForFunction(count=>document.querySelector('.knowledge-graph-canvas')._cyreg.cy.nodes().length===count,overviewGeometry.positions.length);
+ await settle();
  const initialViewport=await canvas.evaluate(element=>{
   const cy=element._cyreg.cy,bounds=element.getBoundingClientRect();
   return {height:cy.height(),width:cy.width(),clientHeight:bounds.height,zoom:cy.zoom(),pan:cy.pan(),bounds:cy.nodes().boundingBox()};
@@ -374,6 +378,6 @@ try{
  await page.screenshot({path:'tmp/knowledge-graph-dense-mobile-'+engine+'.png'});
  assert.deepEqual(errors,[],'no browser runtime failures');
 
- console.log('PASS knowledge graph ('+engine+'): progressive semantics, task header, center navigation, outer context, temporary focus restoration, manual viewport, wheel, filters, theme, independent panels, relationships and mobile sheets');
+ console.log('PASS knowledge graph ('+engine+'): stored semantics, isolated filter, task header, center navigation, outer context, temporary focus restoration, manual viewport, wheel, filters, theme, independent panels, relationships and mobile sheets');
 }catch(error){await page.screenshot({path:'tmp/knowledge-graph-failure-'+engine+'.png',timeout:3000}).catch(()=>{});throw error;}
 finally{clearTimeout(watchdog);await browser.close()}

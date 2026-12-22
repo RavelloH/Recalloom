@@ -149,7 +149,7 @@ export const TOOL_GUIDANCE={
  },
  get_knowledge_graph:{
   title:'Explore a bounded knowledge graph',
-  description:'Read a bounded graph of explicit, Wiki, semantic and same-folder relations. focusId enables neighborhood exploration; without it a recent subgraph is returned (up to 100 nodes).',
+  description:'Read a bounded graph of explicit, Wiki and semantic relations. focusId enables neighborhood exploration including same-folder documents; without it a recent subgraph is returned (up to 100 nodes). Semantic neighbours are computed in the background after indexing; semanticPending counts documents still waiting.',
   destructive:false
  },
  list_links:{

@@ -113,7 +113,7 @@ const list=[
  createRoute({getParentRoute:()=>root,path:'/archive',component:ArchivePage,loader:()=>ready(importArchive(),queryClient.ensureInfiniteQueryData(archivedRecordsQuery()))}),
  createRoute({getParentRoute:()=>root,path:'/graph',component:KnowledgeGraphPage,
   loaderDeps:({search})=>({focus:search.focus}),
-  loader:({deps})=>ready(importGraph(),queryClient.ensureQueryData(graphQuery(undefined,false)),...(deps.focus?[queryClient.ensureQueryData(graphQuery(deps.focus,false))]:[])),
+  loader:({deps})=>ready(importGraph(),queryClient.ensureQueryData(graphQuery()),...(deps.focus?[queryClient.ensureQueryData(graphQuery(deps.focus))]:[])),
   validateSearch:(search:Record<string,unknown>):{focus?:string}=>typeof search.focus==='string'&&/^[0-9a-f]{8}-[0-9a-f-]{27,}$/.test(search.focus)?{focus:search.focus}:{}}),
  createRoute({getParentRoute:()=>root,path:'/search',component:SearchPage,
   validateSearch:(search:Record<string,unknown>):{q?:string;mode?:SearchMode}=>({

@@ -40,6 +40,19 @@ describe('knowledge graph exploration layout',()=>{
   for(let a=0;a<points.length;a++)for(let b=a+1;b<points.length;b++)
    assert.ok(Math.hypot(points[a].x-points[b].x,points[a].y-points[b].y)>40,'Background nodes do not overlap');
  });
+ it('clusters linked documents in the overview and leaves unlinked ones outside',()=>{
+  const links=[edge(0,1),edge(1,2),edge(2,0),edge(10,11,'semantic'),edge(11,12,'semantic'),edge(3,4,'folder')];
+  const first=arrangeGraph(nodes,links),second=arrangeGraph([...nodes].reverse(),[...links].reverse());
+  assert.equal(first.positions.size,nodes.length);
+  for(const [id,position] of first.positions)assert.deepEqual(position,second.positions.get(id));
+  const at=(index:number)=>first.positions.get(nodes[index].id)!;
+  const gap=(a:number,b:number)=>Math.hypot(at(a).x-at(b).x,at(a).y-at(b).y);
+  assert.ok(gap(0,1)<200&&gap(10,11)<200,'Related documents sit together');
+  const linked=new Set([0,1,2,10,11,12]);
+  const inner=Math.max(...[...linked].map(index=>Math.hypot(at(index).x,at(index).y)));
+  nodes.forEach((_,index)=>{if(!linked.has(index))assert.ok(Math.hypot(at(index).x,at(index).y)>inner+60,'Folder placement is not a relation');});
+  for(let a=0;a<nodes.length;a++)for(let b=a+1;b<nodes.length;b++)assert.ok(gap(a,b)>40);
+ });
  it('retains previously visited nodes and refreshes their metadata',()=>{
   const changed={...nodes[0],name:'已更新的标题',revision:2};
   const merged=mergeGraphNodes(nodes.slice(0,3),[changed,nodes[4]]);

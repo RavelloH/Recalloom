@@ -20,12 +20,12 @@ export function GraphDocumentsPanel({nodes,query,selected,open,onOpenChange,onQu
  onQuery:(query:string)=>void;onSelect:(id:string)=>void;onFocus:(id:string)=>void;
 }){
  const token=query.trim().toLocaleLowerCase(),list=nodes.filter(node=>node.name.toLocaleLowerCase().includes(token));
- return <WorkspacePanel id="graph-documents" title="文稿列表" label="文稿列表" description={'已加载 '+nodes.length+' 篇文稿'}
+ return <WorkspacePanel id="graph-documents" title="文稿列表" label="文稿列表" description={list.length>100?'显示前 100 篇，输入关键词缩小范围':'已加载 '+nodes.length+' 篇文稿'}
   reserveSpace={false} open={open} onOpenChange={onOpenChange}>
   <div className="graph-panel">
    <TextInput label="筛选文稿列表" isLabelHidden size="sm" width="100%" placeholder="搜索已加载的文稿" value={query} onChange={onQuery}/>
-   <AutoTransition transitionKey={list.map(node=>node.id).join(':')} duration={.14}>
-    {list.length?<div className="graph-node-list">{list.map(node=><div className="graph-node-row" key={node.id}><Button label={node.name}
+   <AutoTransition transitionKey={list.slice(0,100).map(node=>node.id).join(':')} duration={.14}>
+    {list.length?<div className="graph-node-list">{list.slice(0,100).map(node=><div className="graph-node-row" key={node.id}><Button label={node.name}
      variant={selected===node.id?'secondary':'ghost'} width="100%" className="graph-node-option" aria-pressed={selected===node.id}
      icon={<Icon name={node.kind==='task_list'?'taskList':'document'} size="sm"/>} onClick={()=>{onFocus(node.id);onOpenChange(false);}}/>
      <IconButton label={'查看'+node.name+'的详情'} size="sm" variant="ghost" icon={<Icon name="infoCircle" size="sm"/>} onClick={()=>onSelect(node.id)}/>

@@ -18,9 +18,9 @@ export const loadRecord=(client:QueryClient,id:string)=>client.fetchQuery({...re
 export const relationsQuery=(id:string,semantic=true)=>queryOptions({
  queryKey:['relations',id,semantic],queryFn:()=>api<RelationsResponse>('/records/'+id+'/relations?semantic='+semantic),staleTime:45_000
 });
-export const graphQuery=(focusId?:string,semantic=true)=>queryOptions({
- queryKey:['knowledge-graph',focusId??'all',semantic],
- queryFn:()=>api<GraphResponse>('/graph?'+queryString({focusId,semantic:String(semantic),limit:80})),staleTime:45_000
+export const graphQuery=(focusId?:string)=>queryOptions({
+ queryKey:['knowledge-graph',focusId??'all'],
+ queryFn:()=>api<GraphResponse>('/graph?'+queryString({focusId,limit:focusId?100:2000})),staleTime:45_000
 });
 export const folderQuery=(id:string)=>queryOptions({queryKey:['folder',id],queryFn:()=>api<FolderDetail>('/folders/'+id)});
 export const folderPagesQuery=(folderId:string|null,query='',sort?:'name'|'updated')=>infiniteQueryOptions({

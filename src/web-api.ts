@@ -329,7 +329,7 @@ webApi.post('/tasks/mutate',async(c)=>{
   return asJson(await store.taskOperation(c.env,v.recordId,v.expectedRevision,v.action,v.taskId,v.changes??{},actor(c.get('webSession')),ordered?{beforeTaskId:v.beforeTaskId!}:undefined));
 });
 webApi.get('/graph',async(c)=>{
- const q=parseQuery(c.req.url,z.object({focusId:uuid.optional(),limit:z.coerce.number().int().min(10).max(100).optional(),semantic:z.enum(['true','false']).optional()}));
+ const q=parseQuery(c.req.url,z.object({focusId:uuid.optional(),limit:z.coerce.number().int().min(10).max(2000).optional(),semantic:z.enum(['true','false']).optional()}));
  return asJson(await graphView(c.env,{focusId:q.focusId,limit:q.limit,semantic:q.semantic!=='false'}));
 });
 webApi.get('/search',async(c)=>{

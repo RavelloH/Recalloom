@@ -2,6 +2,7 @@ import {drainIndexJobs,processIndexJobs} from './indexing.js';
 import {processMemoryIndexJobs,collectMemoryVectorGarbage,memoryIndexDueDelay} from './memory/indexing.js';
 import {indexQueuePaused} from './background-controls.js';
 import type {Env} from './types.js';
+import {refreshNeighbors} from './neighbors.js';
 
 export type IndexWakeMessage={token:string};
 const iso=()=>new Date().toISOString();
@@ -78,6 +79,7 @@ export async function consumeIndexWake(env:Env,message:unknown){
   // Fair split: Knowledge first, then Memory with its own budget. A failure in one
   // domain is logged and never blocks the other.
   await processIndexJobs(env,2,undefined,Date.now()+CONSUMER_SLICE_MS).catch(e=>console.error('Knowledge index slice failed',e));
+  await refreshNeighbors(env,8,Date.now()+5_000).catch(e=>console.error('Neighbour refresh failed',e));
   await drainMemoryIndex(env,MEMORY_SLICE_MS);
  }finally{
   await releaseWake(env,token);

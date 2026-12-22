@@ -1,8 +1,31 @@
+import {forceCollide,forceLink,forceManyBody,forceSimulation,forceX,forceY,type SimulationNodeDatum} from 'd3-force';
 import type {KnowledgeEdge,KnowledgeNode} from './graph-types';
 
 export type GraphPoint={x:number;y:number};
 export type GraphArrangement={positions:Map<string,GraphPoint>;neighbors:Set<string>};
 const order=(a:KnowledgeNode,b:KnowledgeNode)=>(a.folderId??'').localeCompare(b.folderId??'')||a.id.localeCompare(b.id);
+
+type Body=SimulationNodeDatum&{id:string};
+let settled:{key:string;positions:Map<string,GraphPoint>}|undefined;
+
+/** Force-directed positions for linked documents. d3 seeds deterministically, so sorting the
+ * input is enough for stable results; the last run is kept for viewport-only changes. */
+function settle(ids:string[],links:KnowledgeEdge[]){
+ const key=JSON.stringify([ids,links.map(edge=>edge.id)]);
+ if(settled?.key===key)return settled.positions;
+ const bodies:Body[]=ids.map(id=>({id}));
+ forceSimulation(bodies)
+  .force('link',forceLink<Body,{source:string;target:string;semantic:boolean}>(links.map(edge=>({source:edge.sourceId,target:edge.targetId,semantic:edge.type==='semantic'})))
+   .id(body=>body.id).distance(link=>link.semantic?120:90))
+  .force('charge',forceManyBody().strength(-320).distanceMax(700))
+  .force('collide',forceCollide(36).iterations(2))
+  .force('x',forceX().strength(.06)).force('y',forceY().strength(.06))
+  .stop().tick(ids.length>600?160:300);
+ const xs=bodies.map(body=>body.x!),ys=bodies.map(body=>body.y!);
+ const centerX=(Math.min(...xs)+Math.max(...xs))/2,centerY=(Math.min(...ys)+Math.max(...ys))/2;
+ settled={key,positions:new Map(bodies.map(body=>[body.id,{x:body.x!-centerX,y:body.y!-centerY}]))};
+ return settled.positions;
+}
 
 /** Rendering-independent positions, shared by overview and local exploration.
  * Ring capacity grows with circumference; background nodes never disappear. */
@@ -33,8 +56,13 @@ export function arrangeGraph(nodes:KnowledgeNode[],edges:KnowledgeEdge[],focusId
   const innerRadius=rings(related,165,132);
   rings(nodes.filter(node=>node.id!==focusId&&!neighbors.has(node.id)).sort(order),Math.max(310,innerRadius+150),61);
  }else{
-  // Keep documents from one folder adjacent without introducing fictitious edges.
-  rings([...nodes].sort(order),nodes.length<=8?125:180,100);
+  const links=edges.filter(edge=>edge.type!=='folder'&&byId.has(edge.sourceId)&&byId.has(edge.targetId)).sort((a,b)=>a.id.localeCompare(b.id));
+  const linked=[...new Set(links.flatMap(edge=>[edge.sourceId,edge.targetId]))].sort();
+  let edgeRadius=0;
+  if(linked.length)for(const [id,point] of settle(linked,links)){positions.set(id,{...point});edgeRadius=Math.max(edgeRadius,Math.hypot(point.x,point.y));}
+  // Unlinked documents surround the clusters, folder neighbours kept adjacent.
+  const lone=nodes.filter(node=>!positions.has(node.id)).sort(order);
+  if(lone.length)rings(lone,linked.length?edgeRadius+120:nodes.length<=8?125:180,linked.length?70:100);
  }
  // Match the available rectangle while preserving concentric relationship tiers.
  // Reserve room for node bodies, labels and the bottom canvas controls.

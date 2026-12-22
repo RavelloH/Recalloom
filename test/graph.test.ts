@@ -2,6 +2,8 @@ import {describe,it} from 'node:test';
 import assert from 'node:assert/strict';
 import {joinEdges,relatedSemantic,graphView,recordRelations,type KnowledgeNode} from '../src/graph.js';
 import type {Env} from '../src/types.js';
+import {refreshNeighbors} from '../src/neighbors.js';
+import {memoryFixture} from './memory-fixture.js';
 
 const source:KnowledgeNode={
  id:'aaa',name:'A',kind:'document',status:'active',folderId:null,folderName:null,updatedAt:'',revision:2
@@ -162,51 +164,87 @@ describe('knowledge graph D1 binding limits',()=>{
  });
 });
 
-describe('overview semantic enrichment',()=>{
- function fixture(indexed=true,unavailable=false){
-  const nodes=Array.from({length:12},(_,index)=>({...source,id:'node-'+index,name:'Node '+index,revision:1}));
-  let queries=0,active=0,peak=0;
-  const db={prepare:(sql:string)=>({bind:(...params:unknown[])=>({all:async()=>{
-   assert.ok(params.length<=2);
-   if(sql.includes('ORDER BY r.updated_at DESC LIMIT ?'))return {results:nodes};
-   if(sql.includes('FROM record_links WHERE source_id IN'))return {results:[{sourceId:'node-0',targetId:'node-1',relation:'related'}]};
-   if(sql.includes('FROM record_references'))return {results:[]};
-   if(sql.includes('SELECT DISTINCT s.record_id AS recordId'))return {results:indexed?nodes.map(node=>({recordId:node.id})):[]};
-   if(sql.includes('SELECT chunk_id AS chunkId'))return {results:[0,1,2].map(index=>({chunkId:String(params[0])+':'+index}))};
-   if(sql.includes('SELECT s.chunk_id,s.content,s.revision'))return {results:nodes.map(node=>({
-    chunk_id:node.id+':0',record_id:node.id,revision:1,current_revision:1,status:'active',content:node.name
-   }))};
-   throw Error('Unexpected overview SQL '+sql);
-  }})})};
-  const vector={queryById:async(id:string)=>{
-   queries++;active++;peak=Math.max(peak,active);await Promise.resolve();active--;
-   if(unavailable)throw Error('index unavailable');
-   return {matches:nodes.filter(node=>!id.startsWith(node.id+':')).map((node,index)=>({
-    id:node.id+':0',score:.99-index/100,metadata:{record_id:node.id,revision:1}
-   }))};
-  }};
-  return {env:{DB:db,VECTORIZE:vector} as unknown as Env,count:()=>queries,peak:()=>peak};
+describe('stored semantic neighbours',()=>{
+ function library(count:number){
+  const fixtureData=memoryFixture(),{sql,env}=fixtureData;
+  const at='2026-11-05T00:00:00.000Z';
+  const ids=Array.from({length:count},(_,index)=>'node-'+String(index).padStart(2,'0'));
+  const index=(id:string,generation:string)=>{
+   sql.prepare('DELETE FROM search_chunks WHERE record_id=?').run(id);
+   sql.prepare('INSERT INTO search_chunks(chunk_id,record_id,revision,chunk_index,content) VALUES(?,?,1,0,?)').run(id+':'+generation,id,id);
+  };
+  for(const id of ids){
+   sql.prepare("INSERT INTO records(id,name,kind,created_at,updated_at) VALUES(?,?,'document',?,?)").run(id,id,at,at);
+   sql.prepare("INSERT INTO record_contents(record_id,content,revision,content_sha256) VALUES(?,?,1,'x')").run(id,id);
+   index(id,'a');
+  }
+  let queries=0,unavailable=false,missing=new Set<string>(),score=(_record:string)=>.9;
+  env.VECTORIZE={
+   getByIds:async(chunks:string[])=>chunks.filter(chunk=>!missing.has(chunk.split(':')[0]!)).map(id=>({id,values:[1]})),
+   query:async()=>{
+    queries++;
+    if(unavailable)throw Error('index unavailable');
+    const rows=sql.prepare('SELECT chunk_id,record_id FROM search_chunks ORDER BY record_id').all() as Array<{chunk_id:string;record_id:string}>;
+    return {matches:rows.map(row=>({id:row.chunk_id,score:score(row.record_id),metadata:{record_id:row.record_id,revision:1}}))};
+   }
+  } as unknown as Env['VECTORIZE'];
+  const stored=(where='1')=>fixtureData.count('record_neighbors',where);
+  return {...fixtureData,ids,index,stored,queries:()=>queries,
+   fail:()=>{unavailable=true;},lose:(id:string)=>{missing=new Set([id]);},rescore:(next:(record:string)=>number)=>{score=next;}};
  }
- it('adds bounded, current, deduplicated semantic relationships by default',async()=>{
-  const fixtureData=fixture(),result=await graphView(fixtureData.env);
-  assert.equal(result.semanticStatus,'ready');assert.equal(fixtureData.count(),18);assert.ok(fixtureData.peak()<=6);
-  const semantic=result.edges.filter(edge=>edge.type==='semantic');assert.ok(semantic.length>0);
-  const pairs=new Set<string>(),degree=new Map<string,number>();
+ it('backfills once and then only recomputes reindexed documents',async()=>{
+  const data=library(12);
+  assert.equal((await refreshNeighbors(data.env)).processed,12);
+  assert.equal(data.stored("record_id='node-00'"),8);
+  assert.equal((await refreshNeighbors(data.env)).processed,0);
+  const before=data.queries();
+  data.index('node-03','b');
+  assert.equal((await refreshNeighbors(data.env)).processed,1);
+  assert.equal(data.queries(),before+1);
+ });
+ it('rescores or drops inbound rows when a document changes',async()=>{
+  const data=library(3);
+  await refreshNeighbors(data.env);
+  data.index('node-00','b');data.rescore(record=>record==='node-01'?.7:record==='node-02'?.1:.9);
+  await refreshNeighbors(data.env);
+  assert.equal((data.sql.prepare("SELECT score FROM record_neighbors WHERE record_id='node-01' AND related_id='node-00'").get() as {score:number}).score,.7);
+  assert.equal(data.stored("related_id='node-00' AND record_id='node-02'"),0);
+ });
+ it('moves documents without vectors to the back and stops when the index is down',async()=>{
+  const data=library(3);data.lose('node-00');
+  assert.equal((await refreshNeighbors(data.env,1)).processed,0);
+  assert.equal((await refreshNeighbors(data.env,1)).processed,1);
+  assert.equal(data.stored("record_id='node-01'"),2);
+  const down=library(10);down.fail();
+  assert.equal((await refreshNeighbors(down.env)).processed,0);
+  assert.equal(down.queries(),4);
+  assert.equal(down.count('record_neighbor_state'),0);
+ });
+ it('respects the background switch',async()=>{
+  const data=library(3);data.env.INDEX_BACKGROUND_ENABLED='false';
+  await refreshNeighbors(data.env);
+  assert.equal(data.queries(),0);
+ });
+ it('serves bounded, deduplicated semantic edges from D1 alone',async()=>{
+  const data=library(12);
+  data.sql.prepare("INSERT INTO record_links(source_id,target_id,relation) VALUES('node-00','node-01','related')").run();
+  const waiting=await graphView(data.env);
+  assert.equal(waiting.semanticStatus,'indexing');assert.equal(waiting.semanticPending,12);
+  await refreshNeighbors(data.env);
+  const before=data.queries(),result=await graphView(data.env);
+  assert.equal(data.queries(),before);
+  assert.equal(result.semanticStatus,'ready');assert.equal(result.semanticPending,0);assert.equal(result.truncated,false);
+  const semantic=result.edges.filter(edge=>edge.type==='semantic'),degree=new Map<string,number>(),pairs=new Set<string>();
+  assert.ok(semantic.length>0);
   for(const edge of semantic){
    const pair=[edge.sourceId,edge.targetId].sort().join(':');assert.ok(!pairs.has(pair));pairs.add(pair);
-   assert.notEqual(pair,'node-0:node-1','Confirmed edges are not duplicated as suggestions');
+   assert.notEqual(pair,'node-00:node-01','Confirmed edges are not duplicated as suggestions');
    for(const id of [edge.sourceId,edge.targetId])degree.set(id,(degree.get(id)??0)+1);
   }
-  assert.ok([...degree.values()].every(count=>count<=4));
- });
- it('exposes index preparation without performing vector queries',async()=>{
-  const fixtureData=fixture(false),result=await graphView(fixtureData.env);
-  assert.equal(result.semanticStatus,'indexing');assert.equal(fixtureData.count(),0);
-  assert.ok(result.edges.some(edge=>edge.type==='explicit'));
- });
- it('preserves authoritative data when the semantic index is unavailable',async()=>{
-  const fixtureData=fixture(true,true),result=await graphView(fixtureData.env);
-  assert.equal(result.semanticStatus,'unavailable');assert.equal(result.nodes.length,12);
-  assert.ok(result.edges.some(edge=>edge.type==='explicit'));assert.ok(result.edges.every(edge=>edge.type!=='semantic'));
+  assert.ok([...degree.values()].every(value=>value<=4));
+  assert.ok(result.edges.every(edge=>edge.type!=='folder'));
+  assert.ok((await graphView(data.env,{limit:10})).truncated);
+  assert.ok((await graphView(data.env,{focusId:'node-05'})).edges.some(edge=>edge.type==='semantic'));
+  assert.ok((await graphView(data.env,{semantic:false})).edges.every(edge=>edge.type!=='semantic'));
  });
 });
