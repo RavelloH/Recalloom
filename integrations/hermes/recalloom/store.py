@@ -12,7 +12,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages(
@@ -74,6 +74,35 @@ class Outbox:
 
     def pending_uploads(self, limit: int = 50) -> list[tuple]:
         return self._q("SELECT session, seq, role, text, at, tz FROM messages WHERE state='pending' ORDER BY created, seq LIMIT ?", limit)
+
+    def split_oversized(self, split: Callable[[str], list[str]]) -> None:
+        """Rewrite pending messages the server would reject as several consecutive ones.
+
+        The server holds one message per (session, seq), so later rows move up. A request
+        with an oversized message is rejected whole, so none of the moved rows was accepted."""
+        large = self._q("SELECT session, seq FROM messages WHERE state='pending' AND length(CAST(text AS BLOB))>8000 "
+                        'ORDER BY session, seq DESC')  # descending: a split never moves a row still to be visited
+        for session, seq in large:
+            with self._lock:
+                cur = self._db.cursor()
+                cur.execute('BEGIN IMMEDIATE')
+                try:
+                    row = cur.execute("SELECT role, text, at, tz, created FROM messages WHERE session=? AND seq=? AND state='pending'",
+                                      (session, seq)).fetchone()
+                    parts = split(row[1]) if row else []
+                    if len(parts) > 1:
+                        role, _, at, tz, created = row
+                        extra = len(parts) - 1
+                        cur.execute('UPDATE messages SET seq=-(seq+?) WHERE session=? AND seq>?', (extra, session, seq))
+                        cur.execute('UPDATE messages SET seq=-seq WHERE session=? AND seq<0', (session,))
+                        cur.execute('UPDATE messages SET text=? WHERE session=? AND seq=?', (parts[0], session, seq))
+                        cur.executemany('INSERT INTO messages(session, seq, role, text, at, tz, created) VALUES(?,?,?,?,?,?,?)',
+                                        [(session, seq + i, role, part, at, tz, created) for i, part in enumerate(parts) if i])
+                        cur.execute('UPDATE sessions SET next_seq=next_seq+? WHERE session=?', (extra, session))
+                    cur.execute('COMMIT')
+                except Exception:
+                    cur.execute('ROLLBACK')
+                    raise
 
     def mark_uploaded(self, session: str, seqs: list[int]) -> None:
         self._q(f"UPDATE messages SET state='uploaded' WHERE session=? AND seq IN ({','.join('?' * len(seqs))})", session, *seqs)

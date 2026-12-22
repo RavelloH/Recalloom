@@ -38,7 +38,7 @@ const TasksPage=lazyRouteComponent(importTasks,'TasksPage');
 const SearchPage=lazyRouteComponent(importSearch,'SearchPage');
 const ActivityPage=lazyRouteComponent(importActivity,'ActivityPage');
 const SettingsPage=lazyRouteComponent(importSettings,'SettingsPage');
-import {queryClient,recordQuery,folderQuery,folderPagesQuery,archivedRecordsQuery,tasksQuery,activityQuery,graphQuery,isSearchMode,type SearchMode} from './queries';
+import {queryClient,recordQuery,loadRecord,folderQuery,folderPagesQuery,archivedRecordsQuery,tasksQuery,activityQuery,graphQuery,isSearchMode,type SearchMode} from './queries';
 import {preloadEditor} from './editor-chunks';
 import {taskListPages,taskPages,taskItemQuery,readTaskPreferences} from './tasks/data';
 const prepareTasks=(recordId?:string)=>{
@@ -90,7 +90,7 @@ const list=[
    // Exact task details load inside their panel; they must not hold up the
    // document header or metadata already available from the task list.
    if(deps.task)void queryClient.prefetchQuery(taskItemQuery(deps.task));
-   const item=await queryClient.ensureQueryData(recordQuery(params.recordId)).catch(()=>null);
+   const item=await loadRecord(queryClient,params.recordId);
    // Resolve URL aliases through the authenticated detail API, then use the
    // canonical UUID for all editor requests, task queries and cache keys.
    if(item&&item.id!==params.recordId){

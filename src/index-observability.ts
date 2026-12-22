@@ -54,13 +54,19 @@ export async function indexTasks(env:Env,state?:string,query='',offset=0){
  return {items:rows.results.slice(0,40),nextOffset:rows.results.length>40?offset+40:null};
 }
 
-export async function retryIndex(env:Env,id:string,rebuild=false){
- const job=await env.DB.prepare('SELECT state FROM index_jobs WHERE record_id=?').bind(id).first<{state:string}>();
+export async function retryIndex(env:Env,id:string,rebuild=false,manual=false){
+ const now=new Date().toISOString();
+ const job=await env.DB.prepare('SELECT state,lease_expires_at AS lease FROM index_jobs WHERE record_id=?').bind(id).first<{state:string;lease:string|null}>();
  if(!job)throw new StorageError('RECORD_NOT_FOUND');
- if(job.state==='running')throw new StorageError('INDEX_BUSY','任务正在执行，请等待完成或租约到期');
+ if(job.state==='running'&&!(job.lease&&job.lease<now))throw new StorageError('INDEX_BUSY','任务正在执行，请等待完成或租约到期');
  if(job.state==='done'&&!rebuild)throw new StorageError('INDEX_ALREADY_DONE');
- const result=await env.DB.prepare("UPDATE index_jobs SET state='pending',stage=CASE WHEN ?=0 AND vector_generation=generation AND indexed_revision=revision THEN 'tagging' ELSE 'queued' END,generation=generation+?,vector_generation=CASE WHEN ? THEN NULL ELSE vector_generation END,attempts=0,completed_chunks=CASE WHEN ? THEN 0 ELSE completed_chunks END,total_chunks=CASE WHEN ? THEN 0 ELSE total_chunks END,next_retry_at=NULL,last_error=NULL,updated_at=?,finished_at=NULL WHERE record_id=? AND state<>'running'").bind(Number(rebuild),Number(rebuild),Number(rebuild),Number(rebuild),Number(rebuild),new Date().toISOString(),id).run();
- if(!result.meta.changes)throw new StorageError('INDEX_BUSY');
+ const results=await env.DB.batch([
+  // A failed job may hold watermarks for vectors that never became readable; upload them again.
+  env.DB.prepare("DELETE FROM index_upload_checkpoints WHERE record_id=? AND EXISTS(SELECT 1 FROM index_jobs WHERE record_id=? AND state='failed')").bind(id,id),
+  env.DB.prepare("UPDATE index_jobs SET state='pending',stage=CASE WHEN ?=0 AND vector_generation=generation AND indexed_revision=revision THEN 'tagging' ELSE 'queued' END,generation=generation+?,vector_generation=CASE WHEN ? THEN NULL ELSE vector_generation END,attempts=0,completed_chunks=CASE WHEN ? THEN 0 ELSE completed_chunks END,total_chunks=CASE WHEN ? THEN 0 ELSE total_chunks END,manual=?,lease_token=NULL,lease_expires_at=NULL,next_retry_at=NULL,last_error=NULL,updated_at=?,finished_at=NULL WHERE record_id=? AND (state<>'running' OR lease_expires_at<?)")
+   .bind(Number(rebuild),Number(rebuild),Number(rebuild),Number(rebuild),Number(rebuild),Number(manual),now,id,now)
+ ]);
+ if(!results[1]!.meta.changes)throw new StorageError('INDEX_BUSY');
  return {queued:true};
 }
 

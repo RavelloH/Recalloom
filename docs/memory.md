@@ -63,7 +63,7 @@ pnpm exec wrangler vectorize create-metadata-index recalloom-memory --property-n
 
 召回规则：每个真实用户轮次最多一次 embedding，同时查询记忆与知识两个索引；知识只给入口（完整路径 + 短 ID@revision），最多 3 个，使用独立的 256 token 预算（按实际渲染文本计，含标题行），不注入摘要或正文，不占用 Memory 预算；向量来自旧 revision 的文档不会作为入口出现；所有向量命中都回 D1 校验状态与授权，撤回或遗忘的内容不会返回。`must_not` 约束总会注入；会话当前场景的 Checkpoint 与其引用的约束会注入；没有已知场景的短句（如“继续”）只返回候选目标，提示先向用户确认。相似度门槛只用于减少噪声，不作为“有无答案”的依据。
 
-归纳协议：模型只能通过候选短句柄（`c1`）与消息编号引用对象；真实 ID、版本、授权与时间换算由服务端决定。无法安全执行的操作逐条转为“暂缓判断”，不会导致整批失败；暂缓项在后续批次随新证据重新评估，三次或 14 天后自动放弃（证据保留）。已处理且未被任何记忆引用的对话文本 30 天后由定时任务清理；未处理的不会被清理。
+归纳协议：模型只能通过候选短句柄（`c1`）与消息编号引用对象；真实 ID、版本、授权与时间换算由服务端决定。无法安全执行的操作逐条转为“暂缓判断”，不会导致整批失败；暂缓项在后续批次随新证据重新评估（对同一证据再次暂缓不会重置计数），三次或 14 天后自动放弃（证据保留）。起始时间不晚于现值起始时间的取代或失效也按暂缓处理。记忆索引任务连续失败后冷却 6 小时再自动重试。已处理且未被任何记忆引用的对话文本 30 天后由定时任务清理；未处理的不会被清理。
 
 ## Hermes 记忆 Provider
 
@@ -78,7 +78,7 @@ pnpm exec wrangler vectorize create-metadata-index recalloom-memory --property-n
 
 **Provider 设置**：Hermes 的 Memory Provider 配置面板支持 Recall indicator（布尔开关，默认关闭）和 Prefetch timeout（0.5–8 秒，默认 3 秒），以及已有连接、时区和 Curator 设置。非敏感配置保存到当前 profile 的 `$HERMES_HOME/recalloom.json`；对应 JSON 字段优先，环境变量仅作为未配置字段的兼容默认值（显式 false 不被覆盖）。OAuth refresh token 继续由 Hermes profile 密钥机制管理，不经面板写入 JSON。修改后需重新初始化 Provider；运行中 gateway 可能需要重启。关闭通知不会关闭记忆召回、去重或归纳。
 
-行为：每轮对话先写入 profile 内的本地 SQLite（`$HERMES_HOME/recalloom/outbox.sqlite3`），再由插件自己的后台线程上传与归纳，不占用 Hermes 的共享后台队列；满 5 轮、空闲 60 秒、约 8k token、压缩前、会话结束或调用 `recalloom_remember` 时触发一批。模型回复在提交前持久化，网络重试不会重复调用模型。cron、flush、子代理会话与机器人发言不读不写。轮换后的刷新令牌保存在 `$HERMES_HOME/recalloom/token.json`（0600）。
+行为：每轮对话先写入 profile 内的本地 SQLite（`$HERMES_HOME/recalloom/outbox.sqlite3`），再由插件自己的后台线程上传与归纳，不占用 Hermes 的共享后台队列；超过服务端上限（单条 16 KiB、单次请求 64000 字节）的长消息在本地拆成连续多条后上传，较长的积压分多次请求发送；满 5 轮、空闲 60 秒、约 8k token、压缩前、会话结束或调用 `recalloom_remember` 时触发一批。模型回复在提交前持久化，网络重试不会重复调用模型。cron、flush、子代理会话与机器人发言不读不写。轮换后的刷新令牌保存在 `$HERMES_HOME/recalloom/token.json`（0600）。
 
 **知识协作（V1.1）**：主 Agent 通过 3 个工具使用知识库，能力与 MCP 对齐而不逐个注册 40 余个工具：`recalloom_knowledge_search`（紧凑搜索）、`recalloom_knowledge`（`{operation, args}`，执行同名 MCP 知识工具）、`recalloom_knowledge_help`（按需返回某操作的参数）。Memory 操作不经知识入口开放；新版主 Agent 可通过 recalloom_memory 主动管理，自动归纳仍走独立 Curator 协议。可能产生写入的操作只在新连接上发送一次；无回执时返回 `OUTCOME_UNKNOWN`，要求先回读再决定是否重试。授权时返回的 scope 保存在 `token.json`，下一次初始化据此选择系统提示与工具：有 `notes:write` 时提示 Agent 自主沉淀知识、遵循文件夹说明与 README 的组织规范、可自主创建与重组文件夹并事后告知用户，永久删除仍需预览与用户明确同意；只有 `notes:read` 时只提示搜索与阅读；无 `notes:read` 时不注册知识工具。scope 未知（首次运行、尚未刷新令牌）时按只读处理，服务端始终独立校验。自动召回的知识入口按 `recordId@revision` 记录在本地 outbox，与 Memory 去重账本分开，上下文被替换（压缩、重置、分支）时一并清空。每轮最多发送最近注入的 300 个知识版本引用；更早的入口可能再次被召回，重新注入后移至窗口最新端。该限制避免无限增长的请求，不承诺超长会话完全无重复。
 

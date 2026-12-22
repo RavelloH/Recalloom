@@ -74,8 +74,11 @@ function updateAssertion(env:Env,scope:string,id:string,rev:number,disposition:s
   WHERE scope_id=? AND entry_id=? AND semantic_revision=?`,disposition,time.start.kind,time.start.kind==='known'?time.start.at:null,
   time.end.kind,time.end.kind==='known'?time.end.at:null,JSON.stringify(time),scope,id,rev);
 }
+/** Closing at or before a known start would leave an empty or inverted interval. */
+export const invertsInterval=(old:Interval,end?:string)=>Boolean(end&&old.start.kind==='known'&&end<=old.start.at);
 function closeInterval(old:Interval,end?:string):Interval{
  if(!end)return old;
+ if(invertsInterval(old,end))throw new MemoryError('INVALID_ARGUMENT','The new validity would end before the current value starts.');
  if(old.end.kind==='known'&&old.end.at<=end)return old;
  return intervalSchema.parse({...old,end:{kind:'known',at:end}});
 }

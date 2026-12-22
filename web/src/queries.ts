@@ -12,6 +12,9 @@ export type SearchHit={id:string;name:string;kind?:string;description?:string;sn
 export type SearchResult={items:SearchHit[];indexMayLag?:boolean;degraded?:boolean;unavailableChannels?:Array<"literal"|"semantic">};
 
 export const recordQuery=(id:string)=>queryOptions({queryKey:['record',id],queryFn:()=>record(id)});
+/** The editor pins its base on mount, so a cached record must be refreshed first. */
+export const loadRecord=(client:QueryClient,id:string)=>client.fetchQuery({...recordQuery(id),staleTime:0})
+ .catch(()=>client.getQueryData(recordQuery(id).queryKey)??null);
 export const relationsQuery=(id:string,semantic=true)=>queryOptions({
  queryKey:['relations',id,semantic],queryFn:()=>api<RelationsResponse>('/records/'+id+'/relations?semantic='+semantic),staleTime:45_000
 });

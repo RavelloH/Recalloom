@@ -3,7 +3,7 @@ import type {Env} from '../types.js';
 import {embed} from '../indexing.js';
 import {sha256} from '../version.js';
 import {MemoryError,now,q,guard,requireScope,readScopeBatch,scopeGuard,sessionKey,type MemoryAccess} from './access.js';
-import {commitMemoryMutation,type Receipt} from './store.js';
+import {commitMemoryMutation,invertsInterval,type Receipt} from './store.js';
 import {memoryQueryProjection} from './indexing.js';
 import {buildCuratorPrompt,parseCuratorReplyFull,curatorPlan,curatorScenePlan,CURATOR_PROMPT_VERSION,type CuratorCandidate,type CuratorSource,type CuratorScene,type ScenePlan,type MemoryRef,type SceneRef} from './curator.js';
 import {loadScenes,namedSceneCandidates,scenesForMemories,insertScene,attachMembers,patchCheckpoint} from './scenes.js';
@@ -210,12 +210,14 @@ export async function commitCandidates(env:Env,a:MemoryAccess,raw:unknown){
  // view of a candidate is never trusted to decide what evidence may change it.
  const [sourceResult,entryResult,evidenceResult]=await env.DB.batch([
   q(env,'SELECT id,basis,content,observed_at,time_zone,seq,actor_id FROM memory_sources WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify(realSourceIds)),
-  q(env,'SELECT id,type,freshness,title,normative_force FROM memory_entries WHERE scope_id=? AND id IN (SELECT value FROM json_each(?))',a.scopeId,JSON.stringify(entryIds)),
+  q(env,`SELECT e.id,e.type,e.freshness,e.title,e.normative_force,a.time_json FROM memory_entries e
+   JOIN memory_assertions a ON a.scope_id=e.scope_id AND a.entry_id=e.id AND a.semantic_revision=e.semantic_revision
+   WHERE e.scope_id=? AND e.id IN (SELECT value FROM json_each(?))`,a.scopeId,JSON.stringify(entryIds)),
   q(env,`SELECT v.entry_id,v.source_id,s.basis,s.actor_id,
    (SELECT r.actor_id FROM memory_revisions r WHERE r.scope_id=v.scope_id AND r.entry_id=v.entry_id AND r.semantic_revision=1) AS creator FROM memory_evidence v JOIN memory_sources s ON s.scope_id=v.scope_id AND s.id=v.source_id
    WHERE v.scope_id=? AND v.entry_id IN (SELECT value FROM json_each(?))`,a.scopeId,JSON.stringify(entryIds))]);
  const sourceRows=sourceResult!.results as SourceRow[];
- const entryMeta=new Map((entryResult!.results as {id:string;type:string;freshness:string;title:string;normative_force:PolicyTarget['normativeForce']}[]).map(r=>[r.id,r]));
+ const entryMeta=new Map((entryResult!.results as {id:string;type:string;freshness:string;title:string;normative_force:PolicyTarget['normativeForce'];time_json:string}[]).map(r=>[r.id,r]));
  const evidenceRows=evidenceResult!.results as {entry_id:string;source_id:string;basis:string;actor_id:string;creator:string|null}[];
  const byReal=new Map(sourceRows.map(s=>[s.id,s]));
  const sources:CuratorSource[]=Object.entries(meta.messages).filter(([,real])=>byReal.has(real))
@@ -282,7 +284,7 @@ export async function commitCandidates(env:Env,a:MemoryAccess,raw:unknown){
  }
 }
 
-function enforcePolicy(operations:ReturnType<typeof curatorPlan>['operations'],sources:Map<string,SourceRow>,entries:Map<string,{type:string;freshness:string;title:string;normative_force:PolicyTarget['normativeForce']}>,
+function enforcePolicy(operations:ReturnType<typeof curatorPlan>['operations'],sources:Map<string,SourceRow>,entries:Map<string,{type:string;freshness:string;title:string;normative_force:PolicyTarget['normativeForce'];time_json:string}>,
  evidence:{entry_id:string;source_id:string;basis:string;actor_id:string;creator:string|null}[]){
  const keep:typeof operations=[],deferred:{sourceIds:string[];reason:string}[]=[];
  for(const op of operations){
@@ -292,6 +294,8 @@ function enforcePolicy(operations:ReturnType<typeof curatorPlan>['operations'],s
    const meta=entries.get(op.targetId);
    // A vanished target is the store's concern (not found / stale), never a policy pass.
    if(!meta){keep.push(op);continue;}
+   const end=op.op==='supersede'?(op.time?.start.kind==='known'?op.time.start.at:undefined):op.op==='invalidate'?op.validUntil:undefined;
+   if(invertsInterval(intervalSchema.parse(JSON.parse(meta.time_json)),end)){deferred.push({sourceIds:op.sourceIds,reason:'new validity does not start after the current value'});continue;}
    const prior=evidence.filter(e=>e.entry_id===op.targetId);
    target={type:meta.type,freshness:meta.freshness,title:meta.title,normativeForce:meta.normative_force,evidence:new Set(prior.map(e=>e.source_id)),
     creator:prior[0]?.creator??null};
@@ -302,15 +306,17 @@ function enforcePolicy(operations:ReturnType<typeof curatorPlan>['operations'],s
  return {keep,deferred};
 }
 
+const identityOf=(o:ReturnType<typeof curatorPlan>['operations'][number])=>o.op==='create'?[o.subjectId,o.attributeKey,o.qualifierKey??''].join('\u001f'):'';
+
 async function deferIdentityCollisions(env:Env,a:MemoryAccess,operations:ReturnType<typeof curatorPlan>['operations']){
  const keep:typeof operations=[],deferred:{sourceIds:string[];reason:string}[]=[];
  const creates=operations.filter(o=>o.op==='create'&&o.cardinality==='single'&&o.subjectId&&o.attributeKey&&!o.historical);
  // Unit separator, not NUL: SQLite text comparison stops at an embedded NUL.
- const existing=creates.length?new Set((await q(env,`SELECT subject_id||char(31)||attribute_key AS k FROM memory_entries WHERE scope_id=? AND status='active' AND identity_key IS NOT NULL
-  AND subject_id||char(31)||attribute_key IN (SELECT value FROM json_each(?))`,a.scopeId,JSON.stringify(creates.map(o=>o.op==='create'?o.subjectId+'\u001f'+o.attributeKey:'')))
+ const existing=creates.length?new Set((await q(env,`SELECT subject_id||char(31)||attribute_key||char(31)||ifnull(qualifier_key,'') AS k FROM memory_entries WHERE scope_id=? AND status='active' AND identity_key IS NOT NULL
+  AND subject_id||char(31)||attribute_key||char(31)||ifnull(qualifier_key,'') IN (SELECT value FROM json_each(?))`,a.scopeId,JSON.stringify(creates.map(identityOf)))
   .all<{k:string}>()).results.map(r=>r.k)):new Set<string>();
  for(const o of operations){
-  if(o.op==='create'&&o.cardinality==='single'&&!o.historical&&existing.has(o.subjectId+'\u001f'+o.attributeKey))
+  if(o.op==='create'&&o.cardinality==='single'&&!o.historical&&existing.has(identityOf(o)))
    deferred.push({sourceIds:o.sourceIds,reason:'new value for an existing current attribute was not shown as a candidate'});
   else keep.push(o);
  }
@@ -326,14 +332,17 @@ function bookkeeping(env:Env,a:MemoryAccess,session:string,setId:string,mutation
   guard(env,"EXISTS(SELECT 1 FROM memory_candidate_sets WHERE scope_id=? AND id=? AND committed_mutation IS NULL)",S,setId),
   // Two candidate sets for the same messages: only the first commit may apply them.
   guard(env,"NOT EXISTS(SELECT 1 FROM memory_sources WHERE scope_id=? AND id IN (SELECT value FROM json_each(?)) AND processed_at IS NOT NULL)",S,JSON.stringify(meta.batch)),
-  ...deferred.filter(d=>d.sourceIds.length).map((d,i)=>q(env,`INSERT INTO memory_deferred(scope_id,id,session_id,source_ids,reason,state,created_at,updated_at) VALUES(?,?,?,?,?,'open',?,?)`,
-   S,setId+':'+i,session,JSON.stringify(d.sourceIds),d.reason.slice(0,500),ts,ts)),
   // Re-offered deferred items: resolved when the model acted on their evidence,
   // otherwise counted; dropped (kept as evidence, no longer offered) at the limit.
   q(env,`UPDATE memory_deferred SET offered=offered+1,updated_at=?,state=CASE
     WHEN EXISTS(SELECT 1 FROM json_each(memory_deferred.source_ids) v WHERE v.value IN (SELECT value FROM json_each(?))) THEN 'resolved'
     WHEN offered+1>=? OR created_at<? THEN 'dropped' ELSE 'open' END
    WHERE scope_id=? AND id IN (SELECT value FROM json_each(?)) AND state='open'`,ts,JSON.stringify([...handled]),DEFER_OFFERS,expired,S,JSON.stringify(meta.deferred)),
+  // Evidence still tracked by a re-offered item keeps that item's age and offer count.
+  ...deferred.filter(d=>d.sourceIds.length).map((d,i)=>q(env,`INSERT INTO memory_deferred(scope_id,id,session_id,source_ids,reason,state,created_at,updated_at)
+   SELECT ?,?,?,json_group_array(n.value),?,'open',?,? FROM json_each(?) n WHERE n.value NOT IN
+    (SELECT v.value FROM memory_deferred o,json_each(o.source_ids) v WHERE o.scope_id=? AND o.id IN (SELECT value FROM json_each(?)) AND o.state<>'resolved')
+   HAVING count(*)>0`,S,setId+':'+i,session,d.reason.slice(0,500),ts,ts,JSON.stringify(d.sourceIds),S,JSON.stringify(meta.deferred))),
   q(env,"UPDATE memory_sources SET processed_at=? WHERE scope_id=? AND id IN (SELECT value FROM json_each(?)) AND processed_at IS NULL",ts,S,JSON.stringify(meta.batch)),
   q(env,`UPDATE memory_sessions SET processed_seq=COALESCE((SELECT MIN(seq)-1 FROM memory_sources WHERE scope_id=? AND session_id=? AND processed_at IS NULL),captured_seq),
    updated_at=? WHERE scope_id=? AND id=?`,S,session,ts,S,session),

@@ -82,8 +82,10 @@ export async function manageFolder(env:Env,id:string,changes:{
     return {id,name,parentId,description,metadataRevision:folder.metadata_revision,changed:false};
   const next=folder.metadata_revision+1,ts=now();
   const result=await env.DB.batch([
-    env.DB.prepare('UPDATE folders SET name=?,parent_id=?,description=?,updated_at=?,metadata_revision=? WHERE id=? AND metadata_revision=?')
-      .bind(name,parentId,description,ts,next,id,folder.metadata_revision),
+    // The cycle check is repeated inside the write: a concurrent move may have reparented the target.
+    env.DB.prepare('UPDATE folders SET name=?,parent_id=?,description=?,updated_at=?,metadata_revision=? WHERE id=? AND metadata_revision=?'+
+      ' AND NOT EXISTS(WITH RECURSIVE ancestors(id,parent_id) AS (SELECT id,parent_id FROM folders WHERE id=? UNION SELECT f.id,f.parent_id FROM folders f JOIN ancestors a ON f.id=a.parent_id) SELECT 1 FROM ancestors WHERE id=?)')
+      .bind(name,parentId,description,ts,next,id,folder.metadata_revision,parentId,id),
     env.DB.prepare('INSERT INTO change_events(record_id,event_type,revision,actor,created_at,entity_type,entity_id,details_json) SELECT NULL,?,NULL,?,?,?,?,? WHERE changes()>0 AND EXISTS(SELECT 1 FROM folders WHERE id=? AND metadata_revision=?)')
       .bind('folder_update',actor,ts,'folder',id,JSON.stringify({name,parentId,description,metadataRevision:next,previousName:folder.name,previousParentId:folder.parent_id}),id,next)
   ]);

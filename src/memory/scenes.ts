@@ -122,6 +122,7 @@ export const sceneCheckpointInput=z.object({expectedStateRevision:sceneRevision,
  approval:checkpointItemInput.nullable().optional(),verified:z.array(checkpointItemInput).max(8).optional(),reported:z.array(checkpointItemInput).max(8).optional(),next:z.array(nextItemInput).max(8).optional(),
  constraintRefs:z.array(sceneUuid).max(30).optional(),resourceRefs:z.array(z.string().max(300)).max(30).optional(),resourceRecordIds:z.array(z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)).max(30).optional()}).strict();
 
+const ACTIVE_RULE="scope_id=? AND status='active' AND freshness='verified' AND normative_force<>'none' AND id IN (SELECT value FROM json_each(?))";
 const sceneGuard=(env:Env,a:MemoryAccess,id:string,revision:number)=>guard(env,'EXISTS(SELECT 1 FROM memory_scenes WHERE scope_id=? AND id=? AND state_revision=?)',a.scopeId,id,revision);
 async function sceneBatch(env:Env,a:MemoryAccess,statements:D1PreparedStatement[]){
  try{return await batchOrExplain(env,a,statements);}
@@ -187,7 +188,9 @@ export async function editSceneCheckpoint(env:Env,a:MemoryAccess,id:string,raw:u
  if((old?.stateRevision??null)!==x.expectedCheckpointRevision)throw new MemoryError('STALE_REVISION');
  const approval=x.approval===undefined?old?.approval??null:x.approval;
  const verified=x.verified??old?.verified??[],reported=x.reported??old?.reported??[],next=x.next??old?.next??[];
- const constraints=[...new Set(x.constraintRefs??old?.constraintRefs??[])];
+ // Carried-forward rules that stopped being active are dropped; explicit ones must be valid.
+ const carried=x.constraintRefs===undefined&&old?.constraintRefs.length?(await q(env,'SELECT id FROM memory_entries WHERE '+ACTIVE_RULE,a.scopeId,JSON.stringify(old.constraintRefs)).all<{id:string}>()).results.map(r=>r.id):[];
+ const constraints=[...new Set(x.constraintRefs??carried)];
  if(x.resourceRecordIds!==undefined&&x.resourceRefs!==undefined)throw new MemoryError('INVALID_ARGUMENT','Choose resourceRecordIds or resourceRefs, not both.');
  const priorResources=old?.resourceRefs??[];
  const resources=[...new Set(x.resourceRecordIds===undefined?x.resourceRefs??priorResources:[...priorResources.filter(v=>!v.startsWith('record:')),...x.resourceRecordIds.map(v=>'record:'+v.toLowerCase())])];
@@ -210,7 +213,7 @@ export async function editSceneCheckpoint(env:Env,a:MemoryAccess,id:string,raw:u
   guard(env,old?'EXISTS(SELECT 1 FROM memory_checkpoints WHERE scope_id=? AND scene_id=? AND state_revision=?)':'NOT EXISTS(SELECT 1 FROM memory_checkpoints WHERE scope_id=? AND scene_id=?)',...(old?[a.scopeId,id,old.stateRevision]:[a.scopeId,id])),
   guard(env,"(SELECT count(*) FROM memory_sources WHERE scope_id=? AND id IN (SELECT value FROM json_each(?)))=?",a.scopeId,JSON.stringify(sources),sources.length),
   ...(recordIds.length?[guard(env,"(SELECT count(*) FROM records WHERE status<>'archived' AND id IN (SELECT value FROM json_each(?)))=?",JSON.stringify(recordIds),recordIds.length)]:[]),
-  guard(env,"(SELECT count(*) FROM memory_entries WHERE scope_id=? AND status='active' AND freshness='verified' AND normative_force<>'none' AND id IN (SELECT value FROM json_each(?)))=?",a.scopeId,JSON.stringify(constraints),constraints.length),
+  guard(env,'(SELECT count(*) FROM memory_entries WHERE '+ACTIVE_RULE+')=?',a.scopeId,JSON.stringify(constraints),constraints.length),
   q(env,'INSERT INTO memory_checkpoints(scope_id,scene_id,approval_json,verified_json,reported_json,next_json,constraint_refs,resource_refs,source_ids,state_revision,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_id,scene_id) DO UPDATE SET approval_json=excluded.approval_json,verified_json=excluded.verified_json,reported_json=excluded.reported_json,next_json=excluded.next_json,constraint_refs=excluded.constraint_refs,resource_refs=excluded.resource_refs,source_ids=excluded.source_ids,state_revision=excluded.state_revision,updated_at=excluded.updated_at',a.scopeId,id,approval?JSON.stringify(approval):null,JSON.stringify(verified),JSON.stringify(reported),JSON.stringify(next),JSON.stringify(constraints),JSON.stringify(resources),JSON.stringify(sources),revision,ts),
   q(env,'UPDATE memory_scenes SET state_revision=state_revision+1,updated_at=? WHERE scope_id=? AND id=?',ts,a.scopeId,id)];
  await sceneBatch(env,a,statements);

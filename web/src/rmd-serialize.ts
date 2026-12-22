@@ -24,7 +24,13 @@ function renderMarked(content:string,mark:{type:string;attrs?:Record<string,unkn
  if(mark.type==='italic')return '*'+content+'*';
  if(mark.type==='strike')return '~~'+content+'~~';
  if(mark.type==='underline')return '<u>'+content+'</u>';
- if(mark.type==='code')return String.fromCharCode(96)+content+String.fromCharCode(96);
+ if(mark.type==='code'){
+  // The fence must be longer than any backtick run inside the span.
+  const longest=Math.max(0,...(content.match(/`+/g)??[]).map(run=>run.length));
+  const fence='`'.repeat(longest+1);
+  const pad=/^`|`$/.test(content)||/^ .*[^ ].* $/.test(content)?' ':'';
+  return fence+pad+content+pad+fence;
+ }
  if(mark.type==='superscript')return '<sup>'+content+'</sup>';
  if(mark.type==='subscript')return '<sub>'+content+'</sub>';
  if(mark.type==='link')return '['+content+']('+string(value.href).replace(/\s/g,'%20')+markdownTitle(value.title)+')';
@@ -47,57 +53,78 @@ function renderMarked(content:string,mark:{type:string;attrs?:Record<string,unkn
  if(mark.type==='visibleComment')return '%%'+content+'%%';
  return content;
 }
+type Mark={type:string;attrs?:Record<string,unknown>};
+type Fragment={text:string;marks:readonly Mark[]};
 /** Canonical wrapper order: RMD annotations are outside ordinary Markdown
  * emphasis, irrespective of the order ProseMirror stored the same mark set.
- * Prevents :: mark **x** :: becoming **:: mark x ::** on save. */
-const wrapMarks=(text:string,marks:readonly {type:string;attrs?:Record<string,unknown>}[])=>
- [...marks].sort((a,b)=>Number(!['rmdMark','rmdSketch','highlight','visibleComment'].includes(a.type))-
- Number(!['rmdMark','rmdSketch','highlight','visibleComment'].includes(b.type)))
- .reduceRight((value,mark)=>renderMarked(value,mark),text);
-export function serializeRmdInline(content:readonly JSONContent[]):string{
- const fragments=content.map(node=>{
-  if(node.type==='hardBreak')return '  \n';
-  if(node.type==='rawInline')return (node.content??[]).map(n=>n.text??'').join('');
-  if(node.type==='wikiLink'){
-   const a=node.attrs??{};
-   return '[['+string(a.target)+(a.anchor?'#'+string(a.anchor):'')+(a.alias?'|'+string(a.alias).replace(/\|/g,'\\|'):'')+']]';
+ * Prevents :: mark **x** :: becoming **:: mark x ::** on save. Code is innermost. */
+const markRank=(mark:Mark)=>['rmdMark','rmdSketch','highlight','visibleComment'].includes(mark.type)?0:mark.type==='code'?2:1;
+const markKey=(mark:Mark)=>mark.type+JSON.stringify(mark.attrs??{});
+/** Wrap each mark once around the whole run of adjacent fragments sharing it. */
+function joinMarked(fragments:readonly Fragment[]):string{
+ let out='';
+ for(let i=0;i<fragments.length;){
+  const marks=[...fragments[i]!.marks].sort((a,b)=>markRank(a)-markRank(b));
+  if(!marks.length){out+=fragments[i++]!.text;continue;}
+  let chosen=marks[0]!,end=i+1;
+  for(const mark of marks){
+   let next=i+1;
+   while(next<fragments.length&&fragments[next]!.marks.some(m=>markKey(m)===markKey(mark)))next++;
+   if(markRank(mark)<markRank(chosen)||markRank(mark)===markRank(chosen)&&next>end){chosen=mark;end=next;}
   }
-  if(node.type==='crossReference')return '[[#'+string(node.attrs?.id)+']]';
-  if(node.type==='richFootnoteRef')return '[^'+string(node.attrs?.id)+']';
-  if(node.type==='inlineMath'){
-   const body='$'+string(node.attrs?.latex)+'$';
-   return wrapMarks(body,node.marks??[]);
-  }
-  if(node.type?.startsWith('rich')){
-   const label=serializeRmdInline(node.content??[]);
-   const attrs=node.attrs??{};
-   if(node.type==='richBadge')return inlineToken('badge',label,[
-    ['variant',attrs.variant&&attrs.variant!=='neutral'?attrs.variant:'']
-   ]);
-   if(node.type==='richTooltip')return inlineToken('tooltip',label,[['description',attrs.content]]);
-   if(node.type==='richAbbr')return inlineToken('abbr',label,[['description',attrs.title]]);
-   if(node.type==='richKbd')return inlineToken('kbd',label);
-   if(node.type==='richCloze')return inlineToken('cloze',label,[['hint',attrs.hint]]);
-   if(node.type==='richCritic'){
-    const kind=string(attrs.kind),before=string(attrs.before),s=label;
-    if(kind==='addition')return '{++'+s+'++}';
-    if(kind==='deletion')return '{--'+s+'--}';
-    if(kind==='substitution')return '{~~'+before+'~>'+s+'~~}';
-    if(kind==='highlight')return '{=='+s+'==}';
-    if(kind==='comment')return '{>>'+s+'<<}';
-   }
-  }
-  const text=node.type==='text'?string(node.text):serializeRmdInline(node.content??[]);
-  return wrapMarks(text,node.marks??[]);
- });
+  const key=markKey(chosen);
+  out+=renderMarked(joinMarked(fragments.slice(i,end).map(f=>({text:f.text,marks:f.marks.filter(m=>markKey(m)!==key)}))),chosen);
+  i=end;
+ }
+ return out;
+}
+/** Decoded text must not turn back into HTML or an entity on the next parse. */
+const escapeText=(text:string)=>text
+ .replace(/&(?=#\d+;|#x[\da-f]+;|[a-z][a-z\d]*;)/gi,'&amp;')
+ .replace(/<(?=[a-z/!?])/gi,'&lt;');
+const imageSource=(a:Record<string,unknown>)=>'!['+escapeAlt(string(a.alt))+']('+string(a.src).replace(/\s/g,'%20')+markdownTitle(a.title)+')';
+function serializeInlineNode(node:JSONContent,lineBreak:string):string{
+ if(node.type==='hardBreak')return lineBreak;
+ if(node.type==='text')return node.marks?.some(m=>m.type==='code')?string(node.text):escapeText(string(node.text));
+ if(node.type==='inlineImage')return imageSource(node.attrs??{});
+ if(node.type==='rawInline')return (node.content??[]).map(n=>n.text??'').join('');
+ if(node.type==='wikiLink'){
+  const a=node.attrs??{};
+  return '[['+string(a.target)+(a.anchor?'#'+string(a.anchor):'')+(a.alias?'|'+string(a.alias).replace(/\|/g,'\\|'):'')+']]';
+ }
+ if(node.type==='crossReference')return '[[#'+string(node.attrs?.id)+']]';
+ if(node.type==='richFootnoteRef')return '[^'+string(node.attrs?.id)+']';
+ if(node.type==='inlineMath')return '$'+string(node.attrs?.latex)+'$';
+ const label=serializeRmdInline(node.content??[],lineBreak);
+ const attrs=node.attrs??{};
+ if(node.type==='richBadge')return inlineToken('badge',label,[
+  ['variant',attrs.variant&&attrs.variant!=='neutral'?attrs.variant:'']
+ ]);
+ if(node.type==='richTooltip')return inlineToken('tooltip',label,[['description',attrs.content]]);
+ if(node.type==='richAbbr')return inlineToken('abbr',label,[['description',attrs.title]]);
+ if(node.type==='richKbd')return inlineToken('kbd',label);
+ if(node.type==='richCloze')return inlineToken('cloze',label,[['hint',attrs.hint]]);
+ if(node.type==='richCritic'){
+  const kind=string(attrs.kind),before=string(attrs.before);
+  if(kind==='addition')return '{++'+label+'++}';
+  if(kind==='deletion')return '{--'+label+'--}';
+  if(kind==='substitution')return '{~~'+before+'~>'+label+'~~}';
+  if(kind==='highlight')return '{=='+label+'==}';
+  if(kind==='comment')return '{>>'+label+'<<}';
+ }
+ return label;
+}
+/** `lineBreak` is `<br>` where a real newline would end the block (cells, headings). */
+export function serializeRmdInline(content:readonly JSONContent[],lineBreak='  \n'):string{
+ const fragments=content.map(node=>({text:serializeInlineNode(node,lineBreak),marks:node.marks??[]}));
  // HTML <br/> may appear with incidental spaces on both sides. A canonical
  // hard break owns precisely two trailing spaces and one newline; do not
  // preserve adjacent whitespace that would change on a second Markdown parse.
- for(let i=0;i<content.length;i++)if(content[i]?.type==='hardBreak'){
-  if(i>0)fragments[i-1]=fragments[i-1]!.replace(/[ \t]+$/,'');
-  if(i+1<fragments.length)fragments[i+1]=fragments[i+1]!.replace(/^[ \t]+/,'');
+ if(lineBreak==='  \n')for(let i=0;i<content.length;i++)if(content[i]?.type==='hardBreak'){
+  if(i>0)fragments[i-1]!.text=fragments[i-1]!.text.replace(/[ \t]+$/,'');
+  if(i+1<fragments.length)fragments[i+1]!.text=fragments[i+1]!.text.replace(/^[ \t]+/,'');
  }
- return fragments.join('');
+ return joinMarked(fragments);
 }
 function modifier(id:unknown,values:Array<[string,unknown]>):string{
  const identity=asId(id);
@@ -125,7 +152,7 @@ function serializeTable(node:JSONContent):string{
  const rows=node.content??[];
  if(!rows.length)return '';
  const renderRow=(row:JSONContent)=>{
-  const cols=(row.content??[]).map(cell=>serializeRmdInline(cell.content?.flatMap(p=>p.type==='paragraph'?p.content??[]:[p])??[])||' ');
+  const cols=(row.content??[]).map(cell=>serializeRmdInline(cell.content?.flatMap(p=>p.type==='paragraph'?p.content??[]:[p])??[],'<br>')||' ');
   return '| '+cols.join(' | ')+' |';
  };
  const first=rows[0]!;
@@ -141,12 +168,8 @@ export function serializeRmdBlock(node:JSONContent):string{
  const a=node.attrs??{};
  switch(node.type){
   case 'paragraph':return serializeRmdInline(node.content??[])+modifier(a.blockId,[]);
-  case 'heading':return '#'.repeat(Math.max(1,Math.min(6,Number(a.level)||1)))+' '+serializeRmdInline(node.content??[])+modifier(a.id,[]);
-  case 'image':{
-   const alt=escapeAlt(string(a.alt)),src=string(a.src).replace(/\s/g,'%20');
-   const main='!['+alt+']('+src+markdownTitle(a.title)+')';
-   return main+modifier(a.figureId,[['width',a.width],['height',a.height],['caption',a.caption]]);
-  }
+  case 'heading':return '#'.repeat(Math.max(1,Math.min(6,Number(a.level)||1)))+' '+serializeRmdInline(node.content??[],'<br>')+modifier(a.id,[]);
+  case 'image':return imageSource(a)+modifier(a.figureId,[['width',a.width],['height',a.height],['caption',a.caption]]);
   case 'blockMath':{
    const latex=string(a.latex);
    const attrs=modifier(a.equationId,[]);

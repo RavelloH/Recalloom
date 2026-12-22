@@ -46,6 +46,7 @@ export async function planSnapshotTags(env: Env, catalog: unknown[], recordNames
   ]);
   const current = new Map(rows.results.map((row) => [row.id, row])),
     keys = new Map(names.results.map((row) => [row.normalized_name, row.tag_id]));
+  const fixed = new Set(rows.results.filter((row) => row.kind === 'fixed').map((row) => row.id));
   const mapping = new Map<string, string>(),
     seen = new Set<string>();
   const uuid = tagIdPattern;
@@ -132,10 +133,11 @@ export async function planSnapshotTags(env: Env, catalog: unknown[], recordNames
         )
       );
     }
-    if (!existing && !owner)
-      statements.push(
-        env.DB.prepare('UPDATE tags SET kind=? WHERE id=?').bind(tag.kind ?? (tag.smartEnabled===false || tag.propagate===false ? 'fixed' : 'smart'), id)
-      );
+    if (!existing && !owner) {
+      const kind = tag.kind ?? (tag.smartEnabled===false || tag.propagate===false ? 'fixed' : 'smart');
+      if (kind === 'fixed') fixed.add(id);
+      statements.push(env.DB.prepare('UPDATE tags SET kind=? WHERE id=?').bind(kind, id));
+    }
     for (const name of [tag.name, ...tag.aliases]) {
       const normalized = validTagName(name).key,
         old = keys.get(normalized);
@@ -195,6 +197,7 @@ export async function planSnapshotTags(env: Env, catalog: unknown[], recordNames
   }
   return {
     statements,
+    isFixed: (id: string) => fixed.has(id),
     idFor: (name: string) => {
       const id = keys.get(validTagName(name).key);
       if (!id) invalid();

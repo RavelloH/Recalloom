@@ -4,6 +4,7 @@ import {StorageError} from '../types.js';
 import {now,newId,event,recordExtras,nameCheck} from './internal.js';
 import {getRecord} from './record-core.js';
 import {assignTag} from '../tags/mutations.js';
+import {tagBatch} from '../tags/catalog.js';
 import { existingVectors, prepareDocumentTags } from '../tags/engine.js';
 import { autoTaggingEnabled } from '../background-controls.js';
 export async function updateMeta(env:Env,id:string,updates:{
@@ -61,13 +62,14 @@ export async function updateMeta(env:Env,id:string,updates:{
    .bind(id,'metadata',row.revision,actor,ts,'record',id,JSON.stringify({name,folderId,status,description,metadataRevision:next,archivedFromPath}),id,next)
  ];
  if(name!==row.name||status!==row.status)
-  stmts.push(env.DB.prepare('INSERT INTO index_jobs(id,record_id,revision,created_at) SELECT ?,?,?,? WHERE changes()>0 AND EXISTS(SELECT 1 FROM records WHERE id=? AND metadata_revision=?)'+INDEX_JOB_UPSERT)
-   .bind(newId(),id,row.revision,ts,id,next));
+  // The revision is read inside the write so a concurrent content edit is not rewound.
+  stmts.push(env.DB.prepare('INSERT INTO index_jobs(id,record_id,revision,created_at) SELECT ?,record_id,revision,? FROM record_contents WHERE record_id=? AND changes()>0 AND EXISTS(SELECT 1 FROM records WHERE id=? AND metadata_revision=?)'+INDEX_JOB_UPSERT)
+   .bind(newId(),ts,id,id,next));
  if (tagPlan) {
    stmts.unshift(...tagPlan.guards);
    stmts.push(...tagPlan.statements);
  }
- const result=await env.DB.batch(stmts);
+ const result=tagPlan?await tagBatch(env,stmts):await env.DB.batch(stmts);
  // D1 includes trigger writes in meta.changes. Task-list visibility also
  // advances the ordering version, so a successful update can report > 1.
  if((result[tagPlan?.guards.length ?? 0]?.meta?.changes??0)<1)

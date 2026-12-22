@@ -1,6 +1,7 @@
 import type {Env,StoredRecord,Task,TaskCounts,TaskStatus,TaskViewItem} from '../types.js';
 import {StorageError} from '../types.js';
 import {sha256} from '../version.js';
+import {isShortIdRef} from '../short-id.js';
 import {event,newId,now,recordExtras} from './internal.js';
 import {getRecord} from './record-core.js';
 import {prepareTaskContentCommit} from './record-revisions.js';
@@ -131,7 +132,14 @@ export async function mutateTasks(env:Env,input:MutateTasksInput,actor='agent'):
   for(const task of parsed.tasks)taskStates.set(task.id,{...task,recordId,updatedAt:row.updated_at,recordStatus:row.status});
   state={row,parsed,dirty:false};records.set(recordId,state);return state;
  };
- const resolveId=(id:string)=>created[id]??id;
+ // Task refs share a field with clientIds, so short IDs are expanded here rather than by schema.
+ const resolveId=(id:string)=>{
+  if(created[id])return created[id];
+  if(taskStates.has(id)||!isShortIdRef(id))return id;
+  const matches=[...taskStates.keys()].filter(key=>key.toLowerCase().startsWith(id.toLowerCase()));
+  if(matches.length>1)throw new StorageError('AMBIGUOUS_ID','Task ID prefix '+id+' matches several tasks; use the full UUID',{applied:false,prefix:id,candidates:matches});
+  return matches[0]??id;
+ };
  const locate=async(rawId:string)=>{
   const taskId=resolveId(rawId),meta=taskStates.get(taskId);
   if(!meta)throw new StorageError('TASK_NOT_FOUND','Task not found: '+rawId,{applied:false});
@@ -168,7 +176,7 @@ export async function mutateTasks(env:Env,input:MutateTasksInput,actor='agent'):
    const found=await locate(operation.taskId);
    found.state.parsed.tasks.splice(found.index,1);found.state.dirty=true;taskStates.delete(found.taskId);
    const at=order.indexOf(found.taskId);if(at>=0)order.splice(at,1);
-   movable.delete(found.taskId);deletedIds.push(found.taskId);resultIds.delete(found.taskId);orderChanged=true;
+   movable.delete(found.taskId);transferOwners.delete(found.taskId);deletedIds.push(found.taskId);resultIds.delete(found.taskId);orderChanged=true;
    continue;
   }
   if(operation.op==='transfer'){

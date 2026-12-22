@@ -162,7 +162,10 @@ export async function deleteArchivedRecord(env:Env,id:string,expectedMetadataRev
    'WHERE r.id=? AND r.status=\'archived\' AND r.metadata_revision=? AND c.revision=?) THEN 1 ELSE 0 END'
   ).bind(id,expectedMetadataRevision,expectedRevision),
   env.DB.prepare(
-   'INSERT INTO vector_delete_jobs(record_id,chunk_ids,created_at) VALUES(?,?,?)'
+   // A restored record may still carry cleanup from its earlier deletion: merge both.
+   'INSERT INTO vector_delete_jobs(record_id,chunk_ids,created_at) VALUES(?,?,?) ON CONFLICT(record_id) DO UPDATE SET '+
+   'chunk_ids=(SELECT json_group_array(value) FROM (SELECT value FROM json_each(vector_delete_jobs.chunk_ids) UNION SELECT value FROM json_each(excluded.chunk_ids))),'+
+   'state=\'pending\',attempts=0,started_at=NULL,last_error=NULL'
   ).bind(id,JSON.stringify(ids),ts),
   // ON DELETE SET NULL preserves incoming Wiki references. Mark their
   // resolution state missing in the same transaction, not falsely resolved.
@@ -202,7 +205,8 @@ export async function processVectorDeleteJobs(env:Env,limit=3){
    const ids=JSON.parse(job.chunkIds) as string[];
    if(!Array.isArray(ids)||ids.some(id=>typeof id!=='string'))throw Error('Invalid vector cleanup manifest');
    for(let i=0;i<ids.length;i+=100)await env.VECTORIZE.deleteByIds(ids.slice(i,i+100));
-   await env.DB.prepare('DELETE FROM vector_delete_jobs WHERE record_id=?').bind(job.recordId).run();
+   // Keep the job if IDs were merged into it while this pass was running.
+   await env.DB.prepare('DELETE FROM vector_delete_jobs WHERE record_id=? AND chunk_ids=?').bind(job.recordId,job.chunkIds).run();
    results.push({recordId:job.recordId,deleted:true});
   }catch(error){
    const message=error instanceof Error?error.message:String(error);

@@ -96,12 +96,12 @@ export async function processIndexJobs(
     WHERE state='running' AND lease_expires_at<?`
   ).bind(timestamp, timestamp).run();
   // Naming one record is an explicit request; only queue consumption pauses.
-  if (!recordId && await indexQueuePaused(env)) return { processed: 0, results: [], paused: true };
+  const paused = !recordId && await indexQueuePaused(env);
   const jobs = (await env.DB.prepare(
     `SELECT id,record_id,revision,generation,attempts,stage,indexed_revision,vector_generation
      FROM index_jobs WHERE (state='pending' OR (state='retry' AND next_retry_at<=?))
-     AND (? IS NULL OR record_id=?) ORDER BY COALESCE(started_at,updated_at,created_at),created_at LIMIT ?`
-  ).bind(timestamp, recordId ?? null, recordId ?? null,
+     AND (? IS NULL OR record_id=?) AND (?=0 OR manual=1) ORDER BY COALESCE(started_at,updated_at,created_at),created_at LIMIT ?`
+  ).bind(timestamp, recordId ?? null, recordId ?? null, Number(paused),
     Math.max(1, Math.min(10, limit))).all<Job>()).results;
   const results: Array<{ id: string; chunks?: number; skipped?: string; error?: string }> = [];
   for (const job of jobs) {
@@ -404,7 +404,7 @@ export async function processIndexJobs(
         { skipped: 'superseded' } : { error: message }) });
     }
   }
-  return { processed: results.length, results };
+  return { processed: results.length, results, ...(paused ? { paused } : {}) };
 }
 
 async function completeIndex(

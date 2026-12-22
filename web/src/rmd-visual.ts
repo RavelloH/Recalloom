@@ -73,7 +73,7 @@ function inlineNode(node:AstNode,source:string):JSONContent[]{
   }
   case 'inlineMath':return [{type:'inlineMath',attrs:{latex:node.value??''}}];
   case 'link':return addMark(children(node,source),'link',{href:node.url??'',title:node.title??null});
-  case 'image':return [{type:'image',attrs:{src:node.url??'',alt:node.alt??'',title:node.title??null}}];
+  case 'image':return [{type:'inlineImage',attrs:{src:node.url??'',alt:node.alt??'',title:node.title??null}}];
   case 'rmdInline':{
    const name=node.name??'',attributes=props(node);
    if(name==='mark')return addMark(children(node,source),'rmdMark');
@@ -155,7 +155,7 @@ function blockNode(node:AstNode,source:string):JSONContent[]{
     }catch{return [protect(node,source)];}
    }
    const content=children(node,source);
-   if(content.length===1&&content[0]?.type==='image')return content;
+   if(content.length===1&&content[0]?.type==='inlineImage'&&!content[0].marks)return [{type:'image',attrs:content[0].attrs}];
    return [{type:'paragraph',attrs:{blockId:p.id??null},content}];
   }
   case 'blockquote':return [{type:'blockquote',content:nonemptyChildren(source)}];
@@ -163,6 +163,12 @@ function blockNode(node:AstNode,source:string):JSONContent[]{
    const task=node.children?.some(c=>c.type==='listItem'&&typeof c.checked==='boolean')??false;
    const items=(node.children??[]).map(c=>{
     const blocks=(c.children??[]).flatMap(n=>blockNode(n,source));
+    // A list item must open with a paragraph. A plain image moves into one;
+    // a figure keeps its attributes behind an empty paragraph that is not saved.
+    const first=blocks[0];
+    if(first?.type==='image'&&!first.attrs?.figureId&&!first.attrs?.caption&&!first.attrs?.width&&!first.attrs?.height)
+     blocks[0]={type:'paragraph',content:[{type:'inlineImage',attrs:first.attrs}]};
+    else if(first&&first.type!=='paragraph')blocks.unshift(emptyBlock());
     return {type:task?'taskItem':'listItem',
      attrs:task?{checked:c.checked===true}:undefined,
      content:blocks.length?blocks:[emptyBlock()]} satisfies JSONContent;

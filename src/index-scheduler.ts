@@ -12,9 +12,11 @@ const MEMORY_SLICE_MS=15_000;
 async function nextWakeDelay(env:Env){
  const now=iso();
  // Paused knowledge jobs must not count as due, or the consumer would keep waking itself.
- const row=await indexQueuePaused(env)?null:await env.DB.prepare(`SELECT MIN(CASE WHEN state='pending' THEN ?
+ // Explicit retries and expired-lease recovery still need a wake.
+ const row=await env.DB.prepare(`SELECT MIN(CASE WHEN state='pending' THEN ?
     WHEN state='retry' THEN next_retry_at ELSE lease_expires_at END) AS due FROM index_jobs
-    WHERE state IN ('pending','retry','running')`).bind(now).first<{due:string|null}>();
+    WHERE state IN ('pending','retry','running') AND (?=0 OR manual=1 OR state='running')`)
+  .bind(now,Number(await indexQueuePaused(env))).first<{due:string|null}>();
  const knowledge=row?.due?Math.max(0,Math.ceil((Date.parse(row.due)-Date.now())/1000)):null;
  // Memory jobs share the wake lease only when the Memory index is bound.
  const memory=env.MEMORY_VECTORIZE?await memoryIndexDueDelay(env):null;

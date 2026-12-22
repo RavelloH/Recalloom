@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from recalloom import RecalloomMemoryProvider  # noqa: E402
 from recalloom.client import RecalloomClient, RecalloomError, TokenStore, cached_scope  # noqa: E402
 from recalloom.store import Outbox
-from recalloom.worker import defer_all  # noqa: E402
+from recalloom.worker import CurationWorker, defer_all  # noqa: E402
 
 
 class FakeServer:
@@ -56,6 +56,61 @@ class FakeServer:
 
     def last_commit(self):
         return [b for _, p, b in self.calls if p == 'mutations/commit'][-1]
+
+
+class UploadLimitTests(unittest.TestCase):
+    """The server rejects a message over 16 KiB and a request body over 64000 bytes."""
+
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.outbox = Outbox(Path(self.home.name) / 'outbox.db')
+        self.bodies: list[dict] = []
+        test = self
+
+        class Strict:
+            def call(self, method, path, body=None, timeout=10.0):
+                if path != 'interactions/append':
+                    return {'candidateSetId': None}
+                if len(json.dumps(body, ensure_ascii=False).encode()) > 64000:
+                    raise RecalloomError(413, 'PAYLOAD_TOO_LARGE')
+                if len(body['messages']) > 50 or any(len(m['text'].encode()) > 16384 for m in body['messages']):
+                    raise RecalloomError(422, 'INVALID_ARGUMENT')
+                test.bodies.append(body)
+                return {'accepted': len(body['messages'])}
+
+        self.worker = CurationWorker(self.outbox, Strict(), lambda p: '', lambda target, name: threading.Thread(target=target))
+
+    def tearDown(self):
+        self.outbox.close()
+        self.home.cleanup()
+
+    def sent(self, session):
+        return [m for b in self.bodies if b['sessionId'] == session for m in b['messages']]
+
+    def test_oversized_message_is_split_without_losing_content(self):
+        big = ''.join(f'第{i}行 内容 "引号"\n' for i in range(3000))  # ~70 KiB
+        self.outbox.append_turn('a', [('user', big), ('assistant', '好的')], '2026-12-05T02:00:00.000Z', 'UTC')
+        self.outbox.append_turn('b', [('user', '后续消息')], '2026-12-05T02:00:00.000Z', 'UTC')
+        self.assertGreater(self.worker.upload(), 3)
+        parts = self.sent('a')[:-1]
+        self.assertEqual(''.join(m['text'] for m in parts), big)
+        self.assertEqual(len({m['hostId'] for m in parts}), len(parts))
+        self.assertEqual([m['seq'] for m in self.sent('a')], list(range(1, len(parts) + 2)))
+        self.assertEqual(self.sent('b')[0]['hostId'], 'b:1', 'normal messages keep their host ID')
+        self.assertEqual([m['text'] for m in self.sent('b')], ['后续消息'])
+        self.assertEqual(self.outbox.pending_uploads(), [])
+
+    def test_large_pending_batch_is_sent_within_the_body_budget(self):
+        for i in range(12):
+            self.outbox.append_turn('a', [('user', 'x' * 15000)], '2026-12-05T02:00:00.000Z', 'UTC')
+        self.assertEqual(self.worker.upload(), 12)
+        self.assertEqual([m['seq'] for m in self.sent('a')], list(range(1, 13)))
+
+    def test_control_characters_that_inflate_json_are_split_too(self):
+        text = '\x01' * 16000
+        self.outbox.append_turn('a', [('user', text)], '2026-12-05T02:00:00.000Z', 'UTC')
+        self.assertGreater(self.worker.upload(), 1)
+        self.assertEqual(''.join(m['text'] for m in self.sent('a')), text)
 
 
 class ProviderTests(unittest.TestCase):

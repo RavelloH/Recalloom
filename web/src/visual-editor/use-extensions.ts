@@ -24,20 +24,23 @@ import {RichFootnoteRef,RichFootnoteDefinition} from '../tiptap/rich-footnotes';
 import {RichCritic} from '../tiptap/rich-critic';
 import {VisibleComment} from '../tiptap/comment-mark';
 import Link from '@tiptap/extension-link';
+import {MarkdownCode} from '../tiptap/markdown-code';
+import {InlineImage} from '../tiptap/inline-image';
 import {type InsertDialogState} from '../tiptap/insert-dialog';
 export function useVisualEditorExtensions(recordId:string|undefined,setDialog:(next:InsertDialogState|null)=>void){
 return useMemo(()=>[
-  StarterKit.configure({heading:false,paragraph:false,underline:false,codeBlock:false,link:false,
+  StarterKit.configure({heading:false,paragraph:false,underline:false,codeBlock:false,link:false,code:false,
     // ProseMirror's default drop cursor has no base CSS class and uses a
     // hardcoded color; identify it explicitly so text and block drags differ.
     dropcursor:{class:'rk-editor-dropcursor',color:false,width:3}}),
+  MarkdownCode,
   Link.configure({openOnClick:false}),
   ScrollCodeBlock.configure({defaultTheme:'github-light-high-contrast',themes:{light:'github-light-high-contrast',dark:'github-dark-high-contrast'}}),
   CustomHeading.configure({levels:[1,2,3,4,5,6]}),
   CustomParagraph,
   RawMarkdown,RawInline,RmdAttrsDecorations,FormatHoverPreview,
   WikiLinkNode.configure({sourceId:recordId}),WikiEmbedNode.configure({sourceId:recordId}),CrossReferenceNode,
-  RichImage.configure({allowBase64:false}),
+  RichImage.configure({allowBase64:false}),InlineImage,
   TableWithMarkdown.configure({resizable:false,View:CaptionedScrollTableView}),TableRowWithMarkdown,TableHeaderWithMarkdown,TableCellWithMarkdown,
   TaskList,TaskItem.configure({nested:true}),
   UnderlineWithMarkdown,RmdMark,RmdSketchMark,HighlightWithMarkdown,SubscriptWithMarkdown,SuperscriptWithMarkdown,

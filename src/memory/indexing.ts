@@ -10,7 +10,7 @@ import {now,q} from './access.js';
  * and never authoritative — recall re-reads D1 for status, body and permissions. */
 
 export type MemoryVectorize=Pick<VectorizeIndex,'upsert'|'query'|'deleteByIds'|'getByIds'>;
-const EMBED_BATCH=8,UPSERT_BATCH=32,DELETE_BATCH=20,LEASE_MS=60_000,MAX_ATTEMPTS=8,VISIBILITY_ATTEMPTS=15;
+const EMBED_BATCH=8,UPSERT_BATCH=32,DELETE_BATCH=20,LEASE_MS=60_000,MAX_ATTEMPTS=8,VISIBILITY_ATTEMPTS=15,FAILED_COOLDOWN_MS=6*3600_000;
 // One projection chunk covers typical memories; long episodes are split, never truncated.
 const CHUNK_CHARS=1200;
 
@@ -49,11 +49,11 @@ export async function processMemoryIndexJobs(env:Env,limit=8,deadline=Date.now()
  const index=env.MEMORY_VECTORIZE;
  if(!index)return {processed:0,skipped:'MEMORY_VECTORIZE binding missing'};
  const token=crypto.randomUUID(),ts=now();
- const claimed=(await q(env,`UPDATE memory_index_jobs SET state='running',lease_token=?,lease_expires_at=?
-  WHERE rowid IN (SELECT rowid FROM memory_index_jobs WHERE state='pending' OR (state='retry' AND next_retry_at<=?) OR (state='running' AND lease_expires_at<=?)
-   ORDER BY updated_at LIMIT ?)
+ const claimed=(await q(env,`UPDATE memory_index_jobs SET state='running',lease_token=?,lease_expires_at=?,attempts=CASE WHEN state='failed' THEN 0 ELSE attempts END
+  WHERE rowid IN (SELECT rowid FROM memory_index_jobs WHERE state='pending' OR (state='retry' AND next_retry_at<=?) OR (state='running' AND lease_expires_at<=?) OR (state='failed' AND next_retry_at<=?)
+   ORDER BY state='failed',updated_at LIMIT ?)
   RETURNING scope_id,entry_id,generation,attempts,published_hash,vector_ids,lease_token`,
-  token,new Date(Date.now()+LEASE_MS).toISOString(),ts,ts,limit).all<Job>()).results;
+  token,new Date(Date.now()+LEASE_MS).toISOString(),ts,ts,ts,limit).all<Job>()).results;
  let processed=0,published=0,failed=0;
  for(const job of claimed){
   const key=[job.scope_id,job.entry_id,job.generation] as const;
@@ -147,7 +147,8 @@ export async function processMemoryIndexJobs(env:Env,limit=8,deadline=Date.now()
    if(!visibility)failed++;
    const attempts=job.attempts+1,terminal=attempts>=(visibility?VISIBILITY_ATTEMPTS:MAX_ATTEMPTS);
    const message=visibility?'INDEX_VECTORS_PENDING':String(error instanceof Error?error.message:error).slice(0,300);
-   const retry=visibility?new Date(Date.now()+Math.min(60,15*2**Math.min(2,job.attempts))*1000).toISOString():backoff(attempts);
+   // A terminal job cools down, then gets fresh attempts, so outages heal unattended.
+   const retry=terminal?new Date(Date.now()+FAILED_COOLDOWN_MS).toISOString():visibility?new Date(Date.now()+Math.min(60,15*2**Math.min(2,job.attempts))*1000).toISOString():backoff(attempts);
    await env.DB.batch([
     q(env,`UPDATE memory_index_jobs SET state=?,attempts=?,next_retry_at=?,last_error=?,lease_token=NULL,lease_expires_at=NULL,updated_at=?
      WHERE scope_id=? AND entry_id=? AND generation=? AND lease_token=?`,terminal?'failed':'retry',attempts,retry,message,now(),...lease),
@@ -206,6 +207,7 @@ export async function memoryIndexDueDelay(env:Env){
  const row=await q(env,`SELECT MIN(due) AS due FROM (
   SELECT ? AS due WHERE EXISTS(SELECT 1 FROM memory_index_jobs WHERE state='pending')
   UNION ALL SELECT MIN(next_retry_at) FROM memory_index_jobs WHERE state='retry'
+  UNION ALL SELECT MIN(next_retry_at) FROM memory_index_jobs WHERE state='failed'
   UNION ALL SELECT MIN(lease_expires_at) FROM memory_index_jobs WHERE state='running'
   UNION ALL
   SELECT (SELECT COALESCE(g.next_retry_at,?) FROM memory_vector_garbage g

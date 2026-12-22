@@ -22,6 +22,29 @@ logger = logging.getLogger('recalloom.provider')
 LLM = Callable[[list], str]
 TURNS, IDLE_S, CHARS = 5, 60.0, 24000  # ~8k tokens of CJK-heavy text
 BACKOFF = (5, 30, 120, 600, 1800)
+# Server limits: 16384 UTF-8 bytes per message, 64000 bytes per request body.
+MESSAGE_BYTES, BODY_BYTES = 16000, 60000
+
+
+def _json_bytes(value: object) -> int:
+    return len(json.dumps(value, ensure_ascii=False).encode())
+
+
+def split_message(text: str) -> list[str]:
+    """Consecutive pieces within the limits, cut after a newline when one is near."""
+    if len(text.encode()) <= 16384 and _json_bytes(text) <= 3 * MESSAGE_BYTES:
+        return [text]
+    parts, start, size = [], 0, 0
+    for i, char in enumerate(text):
+        width = _json_bytes(char) - 2
+        if size + width > MESSAGE_BYTES:
+            newline = text.rfind('\n', start + (i - start) // 2, i)
+            end = newline + 1 if newline >= 0 else i
+            parts.append(text[start:end])
+            start, size = end, _json_bytes(text[end:i]) - 2
+        size += width
+    parts.append(text[start:])
+    return parts
 
 
 class CurationWorker:
@@ -87,15 +110,19 @@ class CurationWorker:
     def upload(self) -> int:
         total = 0
         while not self._stop.is_set():
+            self.outbox.split_oversized(split_message)
             rows = self.outbox.pending_uploads(50)
             if not rows:
                 return total
             session = rows[0][0]
             batch = [r for r in rows if r[0] == session]
-            self.client.call('POST', 'interactions/append', {
-                'sessionId': session,
-                'messages': [{'hostId': f'{session}:{seq}', 'seq': seq, 'role': role, 'text': text, 'at': at, 'timeZone': tz}
-                             for _, seq, role, text, at, tz in batch]})
+            body = {'sessionId': session,
+                    'messages': [{'hostId': f'{session}:{seq}', 'seq': seq, 'role': role, 'text': text, 'at': at, 'timeZone': tz}
+                                 for _, seq, role, text, at, tz in batch]}
+            while len(batch) > 1 and _json_bytes(body) > BODY_BYTES:
+                batch.pop()
+                body['messages'].pop()
+            self.client.call('POST', 'interactions/append', body)
             self.outbox.mark_uploaded(session, [r[1] for r in batch])
             total += len(batch)
         return total

@@ -10,6 +10,7 @@ import {tagColors,tagIdPattern} from './tag-model.js';
 import type { Env } from './types.js';
 import { StorageError } from './types.js';
 import {isShortIdRef,resolveShortIds} from './short-id.js';
+import {scheduleIndexWork} from './index-scheduler.js';
 import * as store from './storage.js';
 import {getTaskLists,getTaskView,getTaskItem} from './storage/tasks.js';
 import * as lifecycle from './lifecycle.js';
@@ -58,6 +59,8 @@ async function jsonBody<T extends z.ZodTypeAny>(req:Request,schema:T,max=520000)
   catch(e){if(e instanceof SyntaxError)throw new StorageError('INVALID_JSON');throw e;}
 }
 const body=<T extends z.ZodTypeAny>(schema:T,max?:number)=>(req:Request)=>jsonBody(req,schema,max);
+// 500000 content characters take up to 3 UTF-8 bytes each, plus the other fields.
+const CONTENT_BODY_MAX=1_600_000;
 const inputTask=z.object({title:z.string().trim().min(1).max(500).optional(),details:z.string().max(50000).optional(),status:taskStatus.optional(),priority:z.number().int().min(-10).max(10).optional()}).strict();
 const activityFilter=z.object({from:z.string().max(10).optional(),to:z.string().max(10).optional(),timeZone:z.string().max(100).optional(),actor:z.string().max(300).optional(),categories:z.string().transform(value=>value?value.split(','):[]).pipe(z.array(z.enum(['document','task','organization'])).max(3)).optional(),query:z.string().trim().max(200).optional(),folderId:uuid.optional()});
 const taskViewQuery=z.object({recordId:uuid.optional(),folderId:uuid.optional(),query:z.string().trim().max(200).optional(),limit,cursor:z.string().max(4096).optional(),
@@ -211,7 +214,7 @@ webApi.get('/paths',async(c)=>{
   return asJson(await store.resolvePath(c.env,q.path));
 });
 webApi.post('/records',async(c)=>{
-  const v=await body(z.object({folderId:uuid.nullable().optional(),name:z.string().trim().min(1).max(180),kind:recordKind.optional(),description:z.string().max(5000).optional(),content:z.string().max(500000).optional(),tags:z.array(z.string().min(1).max(64)).max(32).optional()}).strict())(c.req.raw);
+  const v=await body(z.object({folderId:uuid.nullable().optional(),name:z.string().trim().min(1).max(180),kind:recordKind.optional(),description:z.string().max(5000).optional(),content:z.string().max(500000).optional(),tags:z.array(z.string().min(1).max(64)).max(32).optional()}).strict(),CONTENT_BODY_MAX)(c.req.raw);
   return asJson(await store.createRecord(c.env,v,actor(c.get('webSession'))),201);
 });
 webApi.get('/records/:id',async(c)=>{
@@ -222,7 +225,7 @@ webApi.get('/records/:id',async(c)=>{
 });
 webApi.patch('/records/:id/content',async(c)=>{
   const id=idSchema.parse(c.req.param()).id;
-  const v=await body(z.object({expectedRevision:z.number().int().positive(),content:z.string().max(500000),message:z.string().max(500).optional(),dryRun:z.boolean().optional()}).strict())(c.req.raw);
+  const v=await body(z.object({expectedRevision:z.number().int().positive(),content:z.string().max(500000),message:z.string().max(500).optional(),dryRun:z.boolean().optional()}).strict(),CONTENT_BODY_MAX)(c.req.raw);
   return asJson(await store.editRecord(c.env,id,v.expectedRevision,v.content,v.message??'Edited in Web UI',actor(c.get('webSession')),v.dryRun??false));
 });
 webApi.patch('/records/:id/meta',async(c)=>{
@@ -449,8 +452,8 @@ webApi.get('/index/tasks/:id',async(c)=>{
 });
 webApi.post('/index/tasks/:id/retry',async(c)=>{
  const id=uuid.parse(c.req.param('id')),input=await jsonBody(c.req.raw,z.object({rebuild:z.boolean().optional()}).strict());
- const queued=await retryIndex(c.env,id,input.rebuild);
- if(await indexQueuePaused(c.env))c.executionCtx.waitUntil(processIndexJobs(c.env,1,id).catch(e=>console.error('Manual index retry failed',e)));
+ const queued=await retryIndex(c.env,id,input.rebuild,true);
+ if(await indexQueuePaused(c.env))c.executionCtx.waitUntil(processIndexJobs(c.env,1,id).then(()=>scheduleIndexWork(c.env)).catch(e=>console.error('Manual index retry failed',e)));
  return asJson(queued);
 });
 webApi.get('/storage',async(c)=>asJson(await storageOverview(c.env)));

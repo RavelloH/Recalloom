@@ -114,7 +114,7 @@ export async function exportSnapshot(env:Env,cursor:string|null=null,limit=2):Pr
   const links=done?(await env.DB.prepare('SELECT * FROM record_links ORDER BY source_id,target_id,relation').all()).results:[];
   const selectedIds=JSON.stringify(selection.map(row=>row.id));
   const [taskOrder,pathBindings]=await Promise.all([
-    env.DB.prepare('SELECT task_id,record_id,position FROM task_board_order WHERE record_id IN (SELECT value FROM json_each(?)) ORDER BY position,task_id').bind(selectedIds).all(),
+    env.DB.prepare('SELECT o.task_id,o.record_id,o.position FROM task_board_order o JOIN tasks t ON t.id=o.task_id AND t.record_id=o.record_id WHERE o.record_id IN (SELECT value FROM json_each(?)) ORDER BY o.position,o.task_id').bind(selectedIds).all(),
     env.DB.prepare('SELECT source_id,target_expression,target_id FROM record_path_bindings WHERE source_id IN (SELECT value FROM json_each(?)) ORDER BY source_id,target_expression').bind(selectedIds).all()
   ]);
   const latestCollections=(await env.DB.prepare('SELECT id,name,description,rule_json,revision,created_at,updated_at FROM smart_collections ORDER BY id LIMIT 301').all<CollectionSnapshot>()).results;
@@ -198,7 +198,7 @@ export async function importSnapshot(env:Env,bundle:unknown,dryRun=true,actor='a
     const k=key(parent,folderName);
     if(stagedNames.has(k))fail('PATH_CONFLICT');
     stagedNames.add(k);
-    const conflict=await env.DB.prepare('SELECT 1 FROM folders WHERE parent_id IS ? AND name=? UNION ALL SELECT 1 FROM records WHERE folder_id IS ? AND name=? LIMIT 1')
+    const conflict=await env.DB.prepare('SELECT 1 FROM folders WHERE parent_id IS ? AND name=? UNION ALL SELECT 1 FROM records WHERE folder_id IS ? AND name=? AND status!=\'archived\' LIMIT 1')
       .bind(parent,folderName,parent,folderName).first();
     if(conflict)fail('PATH_CONFLICT');
   }
@@ -321,10 +321,12 @@ export async function importSnapshot(env:Env,bundle:unknown,dryRun=true,actor='a
     }
     for(const tagId of tagIds){
       const assignment=assignments.get(tagId);
+      // Fixed tags cannot hold automatic links; keep the membership as a manual one.
+      const demoted=assignment?.source==='auto'&&tagPlan.isFixed(tagId);
       statements.push(env.DB.prepare(
         'INSERT INTO record_tags(record_id,tag_id,source,reason,evidence,source_revision,generated_at,confidence) VALUES(?,?,?,?,?,?,?,?)'
-      ).bind(recordId,tagId,assignment?.source??'manual',assignment?.reason??'',
-        assignment?.evidence??'',assignment?.sourceRevision??null,assignment?.generatedAt??null,assignment?.confidence??null));
+      ).bind(recordId,tagId,demoted?'manual':assignment?.source??'manual',assignment?.reason??'',
+        assignment?.evidence??'',assignment?.sourceRevision??null,assignment?.generatedAt??null,demoted?null:assignment?.confidence??null));
     }
     for(const ignored of item.ignoredTags??[]){
       const tagId=tagPlan.idFor(ignored);
