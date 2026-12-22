@@ -30,7 +30,7 @@ web/src：React + TanStack Router/Query + Tiptap + Astryx
 | `web/src/` | React 前端、编辑器、关系网、组件与路由入口 |
 | `web/src/pages.tsx` | 页面组件兼容导出入口，供非路由调用方继续使用 |
 | `web/src/pages/` | 登录、概览、知识库、归档、记录、任务、搜索、活动和设置页面；`router.tsx` 通过 `lazyRouteComponent` 按需加载，`shared.tsx` 提供通用页面反馈组件 |
-| `src/activity-query.ts`、`activity-analytics.ts`、`web-activity.ts` | 活动流与全量统计共用日期、时区、操作方、类型、文本及文件夹子树筛选；统计不依赖当前加载页，活动原始事件保持逐条可追溯 |
+| `src/activity-query.ts`、`activity-analytics.ts`、`web-activity.ts` | 活动流与全量统计共用日期、时区、操作方、类型、文本及文件夹子树筛选；统计不依赖当前加载页，活动原始事件保持逐条可追溯；Memory 类别默认不选中，仅在显式选择时于查询期合并 revision、遗忘与场景创建记录（负数 `seq`），遗忘条目后其历史活动随之消失 |
 | `src/activity-events.ts`、`activity-types.ts` | 在任务内容提交边界派生新增、完成、重开、移除和字段变化；跨列表批处理按 requestId 计一次操作，迁移不重复计为创建或删除，详情截断不影响完整计数 |
 | `web/src/activity/` | Astryx 堆叠趋势图、按日分组时间线、连续修改展开与独立堆叠详情面板；默认最近 30 天，按日点击只缩小时间线，保留期间统计用于对照 |
 | `web/src/record-workbench.tsx` | Markdown 文档工作台顶部：文件名（显示时隐藏 `.md`）、更新时间/编辑者/字数信息、信息（属性与关联）/目录/历史独立入口与共用面板容器；文件名仅在顶部编辑（任务列表不受影响） |

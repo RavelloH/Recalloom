@@ -16,4 +16,4 @@ Renewed Memory write grants can actively record unverified assertions, archive/r
 
 Raw Memory evidence bodies, Memory backup/restore and diagnostics, account sessions, OAuth grant management, full index rebuild, login and browser-only image proxy remain owner surfaces. Existing knowledge backup tools retain their permissions. Adding a typed knowledge link requires notes:read; pointers do not grant access to knowledge content.
 
-Remaining Web parity gaps include newest-first activity and analytics, recent updates, Wiki projection/backfill, individual index task details, richer browse/archive filters, task-list and view-specific projections, and direct folder/editor metadata. Some can be approximated through existing tools, but response contracts differ.
+Remaining Web parity gaps include activity analytics (the newest-first feed is available as `knowledge_query` operation `activity`), recent updates, Wiki projection/backfill, individual index task details, richer browse/archive filters, task-list and view-specific projections, and direct folder/editor metadata. Some can be approximated through existing tools, but response contracts differ.

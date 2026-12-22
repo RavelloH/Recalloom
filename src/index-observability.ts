@@ -19,6 +19,21 @@ export async function indexOverview(env:Env,nowMs=Date.now()){
  return {paused:await indexQueuePaused(env),counts:counts.results,coverage,ageBuckets,cleanup,last,model:EMBEDDING_MODEL,dimensions:EMBEDDING_DIMENSIONS,sampledAt:new Date(nowMs).toISOString()};
 }
 
+/** Queue length and oldest wait per kind of outstanding work. Counts only, no error text. */
+export async function indexHealth(env:Env,nowMs=Date.now()){
+ const [knowledge,memory]=await Promise.all([
+  env.DB.prepare("SELECT CASE WHEN state IN ('retry','failed') THEN state WHEN stage='tagging' THEN 'tagging' ELSE 'indexing' END AS kind,COUNT(*) AS count,MIN(COALESCE(queued_at,updated_at,created_at)) AS oldest FROM index_jobs WHERE state<>'done' GROUP BY kind").all<{kind:string;count:number;oldest:string|null}>(),
+  env.DB.prepare("SELECT state,COUNT(*) AS count FROM memory_index_jobs WHERE state<>'done' GROUP BY state").all<{state:string;count:number}>()
+ ]);
+ const queue=(kind:string)=>{
+  const row=knowledge.results.find(r=>r.kind===kind),oldest=row?.oldest??null;
+  return {count:row?.count??0,oldestQueuedAt:oldest,oldestAgeSeconds:oldest?Math.max(0,Math.floor((nowMs-Date.parse(oldest))/1000)):null};
+ };
+ const memoryCounts={pending:0,running:0,retry:0,failed:0};
+ for(const row of memory.results)memoryCounts[row.state as keyof typeof memoryCounts]=row.count;
+ return {indexing:queue('indexing'),tagging:queue('tagging'),retry:queue('retry'),failed:queue('failed'),memoryIndex:memoryCounts};
+}
+
 type RemoteIndexInfo={status:string;count:number|null;dimensions:number|null;processedAt:string|null;sampledAt:string};
 async function readRemoteIndex(env:Env):Promise<RemoteIndexInfo>{
  let remote:RemoteIndexInfo={status:'unavailable',count:null,dimensions:null,processedAt:null,sampledAt:new Date().toISOString()};

@@ -15,13 +15,14 @@ import {queryTasks,readTasks} from './storage/tasks.js';
 import {mutateTasks} from './storage/task-mutations.js';
 import { processIndexJobs, search } from './search.js';
 import {processVectorDeleteJobs} from './lifecycle.js';
-import {indexOverview,retryIndex} from './index-observability.js';
+import {indexOverview,indexHealth,retryIndex} from './index-observability.js';
 import {recordRelations,graphView} from './graph.js';
 import { SERVER_INSTRUCTIONS, TOOL_GUIDANCE, type RecalloomToolName } from './mcp-guidance.js';
 import {publishFeedSchema,feedListInput,feedFeedbackInput} from './feed-model.js';
 import {publishFeed,listFeed,getFeedItem,listFeedFeedback} from './feed.js';
 import {getHelp,listHelpResources,HELP_TOPICS,RMD_COMPONENT_NAMES,RMD_NODE_NAMES,type HelpTopic} from './help/index.js';
-import {MemoryError,requireMemoryManagement,type MemoryAccess} from './memory/access.js';
+import {MemoryError,requireMemoryManagement,canManageMemory,type MemoryAccess} from './memory/access.js';
+import {agentActivity} from './web-activity.js';
 import {memoryEditInput,editMemoryEntry,readMemoryEntry,memoryIdentityInput,reclassifyMemoryIdentity,memoryRepairArchiveInput,repairLegacyArchive,memoryConfirmEvidenceInput,confirmMemoryEvidence,memoryEvidenceCandidatesInput,memoryEvidenceCandidates} from './memory/store.js';
 import {memoryRestructureInput,restructureMemory} from './memory/restructure.js';
 import {contextSearch,contextSearchInput} from './memory/recall.js';
@@ -203,6 +204,17 @@ const toolSchemas={
   ]),
   manage_feed_state:z.object({id:uuid,state:feedStateInput}).strict(),
   memory_search:contextSearchInput,
+  activity:z.object({
+   from:z.string().max(10).describe('First local date, YYYY-MM-DD; requires to.').optional(),
+   to:z.string().max(10).describe('Last local date, inclusive.').optional(),
+   timeZone:z.string().max(100).describe('IANA zone for from/to; defaults to UTC.').optional(),
+   actor:z.string().max(300).describe('user, agent, system, unknown, or an exact actorKey from a previous result.').optional(),
+   categories:z.array(z.enum(['document','task','organization','memory'])).max(4).describe('Omit for everything except memory; memory requires memory:read.').optional(),
+   query:z.string().trim().max(200).optional(),
+   folderId:uuid.optional(),
+   cursor:z.string().max(64).describe('page.nextCursor from the previous page; omit to start.').optional(),
+   limit:z.number().int().min(1).max(100).optional()
+  }).strict(),
   memory_forget:memoryForgetInput.extend({id:uuid}),
   memory_edit:memoryEditInput.extend({id:uuid}),
   memory_restructure:memoryRestructureInput,
@@ -289,13 +301,19 @@ const toolDefinitions:Record<RecalloomToolName,ToolDefinition>={
   version_history:{schema:toolSchemas.version_history,write:false,action:(env,actor,x)=>store.listVersions(env,x.id,x.limit,x.cursor)},
   restore_record:{schema:toolSchemas.restore_record,write:true,action:(env,actor,x)=>store.restoreRecord(env,x.id,x.targetRevision,x.expectedRevision,actor)},
   changes:{schema:toolSchemas.changes,write:false,action:(env,actor,x)=>store.changesSince(env,x.cursor,x.limit)},
+  activity:{schema:toolSchemas.activity,write:false,action:async(env,actor,x,ctx)=>{
+   const {cursor,limit,...filter}=x;
+   const excludeArchivedMemory=filter.categories?.includes('memory')?!canManageMemory(await ctx.memory(false)):false;
+   return agentActivity(env,cursor,limit??30,{...filter,excludeArchivedMemory});
+  }},
   search:{schema:toolSchemas.search,write:false,action:async (env,actor,x)=>{const {results,...rest}=await search(env,x);return {...rest,items:results,page:{hasMore:false,nextCursor:null}};}},
-  index_diagnostics:{schema:toolSchemas.index_diagnostics,write:false,action:async (env,actor)=>{const [counts,autoTagging,failures,vectorCleanup]=await Promise.all([
+  index_diagnostics:{schema:toolSchemas.index_diagnostics,write:false,action:async (env,actor)=>{const [counts,health,autoTagging,failures,vectorCleanup]=await Promise.all([
       indexOverview(env),
+      indexHealth(env),
       autoTaggingEnabled(env),
-      env.DB.prepare("SELECT id,record_id,revision,indexed_revision,state,stage,attempts,last_error,started_at,next_retry_at,lease_expires_at FROM index_jobs WHERE state IN ('retry','failed') ORDER BY created_at DESC LIMIT 20").all(),
+      env.DB.prepare("SELECT id,record_id,revision,indexed_revision,state,stage,attempts,last_error,started_at,next_retry_at,lease_expires_at FROM index_jobs WHERE state IN ('retry','failed') ORDER BY COALESCE(updated_at,created_at) DESC LIMIT 20").all(),
       env.DB.prepare('SELECT record_id AS recordId,state,attempts,last_error AS lastError FROM vector_delete_jobs ORDER BY created_at DESC LIMIT 20').all()
-    ]);return {...counts,autoTagging:{enabled:autoTagging},recentFailures:failures.results,vectorCleanup:vectorCleanup.results};}},
+    ]);return {...counts,health,autoTagging:{enabled:autoTagging},recentFailures:failures.results,vectorCleanup:vectorCleanup.results};}},
   index_pending:{schema:toolSchemas.index_pending,write:true,action:async (env,actor,x)=>{if(await indexQueuePaused(env))return {paused:true,processed:0,results:[],vectorCleanup:await processVectorDeleteJobs(env,x.limit??3)};if(x.recordId)await retryIndex(env,x.recordId,x.rebuild);return {vectorCleanup:await processVectorDeleteJobs(env,x.limit??3),...await processIndexJobs(env,x.limit??3,x.recordId)};}},
   read_many:{schema:toolSchemas.read_many,write:false,action:(env,actor,x)=>agent.readMany(env,x.items,x.maxChars)},
   diff_revisions:{schema:toolSchemas.diff_revisions,write:false,action:(env,actor,x)=>agent.diffRevisions(env,x.id,x.fromRevision,x.toRevision)},

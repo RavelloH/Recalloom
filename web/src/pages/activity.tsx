@@ -23,10 +23,12 @@ import '../activity/activity.css';
 const ActivityDetail=lazy(()=>import('../activity/detail').then(module=>({default:module.ActivityDetail})));
 type Folder={id:string;name:string;path:string};
 const categories=Object.keys(categoryLabels) as Array<keyof typeof categoryLabels>;
+// Memory is opt-in so it does not crowd out knowledge changes.
+const defaultCategories:string[]=categories.filter(value=>value!=='memory');
 const metricLabels={activeDays:'活跃天数',changes:'变更次数',resources:'涉及内容',completed:'完成任务'};
 
 export function ActivityPage(){
- const [range,setRange]=useState(defaultActivityFilters),[preset,setPreset]=useState('30'),[actor,setActor]=useState('all'),[selectedCategories,setCategories]=useState<string[]>(categories);
+ const [range,setRange]=useState(defaultActivityFilters),[preset,setPreset]=useState('30'),[actor,setActor]=useState('all'),[selectedCategories,setCategories]=useState<string[]>(defaultCategories);
  const [search,setSearch]=useState(''),[query,setQuery]=useState(''),[more,setMore]=useState(false),[folderId,setFolderId]=useState('all'),[selectedDay,setSelectedDay]=useState<ISODateString|null>(null);
  const [sessions,setSessions]=useState<ActivitySession[]>([]),activation=useRef(0),sentinel=useRef<HTMLDivElement>(null);
  useEffect(()=>{const timer=setTimeout(()=>{setQuery(search.trim());setSelectedDay(null);},220);return()=>clearTimeout(timer);},[search]);
@@ -57,7 +59,7 @@ export function ActivityPage(){
   <WorkspaceToolbar filters={<>
    <Selector label="时间范围" isLabelHidden size="sm" variant="secondary" value={preset} onChange={choosePreset} options={[{value:'1',label:'今天'},{value:'7',label:'最近 7 天'},{value:'30',label:'最近 30 天'},{value:'custom',label:'自定义时间'}]} presentation="adaptive"/>
    <Selector label="操作方" isLabelHidden size="sm" variant="secondary" value={actor} onChange={value=>{setActor(value);setSelectedDay(null);}} hasSearch options={[{value:'all',label:'所有操作方'},{value:'user',label:'本人'},{value:'agent',label:'全部 Agent'},{value:'system',label:'系统'},{value:'unknown',label:'历史操作方'},...(summary.data?.actors??[]).map(item=>({value:item.actorKey,label:item.actorName}))]} presentation="adaptive"/>
-   <div className="activity-type-filter"><MultiSelector label="活动类型" isLabelHidden size="sm" variant="secondary" value={selectedCategories} onChange={values=>{setCategories(categories.filter(value=>values.includes(value)));setSelectedDay(null);}} options={categories.map(value=>({value,label:categoryLabels[value]}))} hasSelectAll hasClear selectAllLabel="全部类型" placeholder="未选择类型" formatValue={values=>values.length===3?'全部类型':values.length===1?values[0].label:values.length+' 种类型'} presentation="adaptive"/>
+   <div className="activity-type-filter"><MultiSelector label="活动类型" isLabelHidden size="sm" variant="secondary" value={selectedCategories} onChange={values=>{setCategories(categories.filter(value=>values.includes(value)));setSelectedDay(null);}} options={categories.map(value=>({value,label:categoryLabels[value]}))} hasSelectAll hasClear selectAllLabel="全部类型" placeholder="未选择类型" formatValue={values=>values.length===categories.length?'全部类型':values.length===1?values[0].label:values.length===defaultCategories.length&&values.every(item=>item.value!=='memory')?'除记忆外':values.length+' 种类型'} presentation="adaptive"/>
    <IconButton label="更多筛选" variant={more||folderId!=='all'?'secondary':'ghost'} size="sm" icon={<Icon name="filter" size="sm"/>} aria-expanded={more} onClick={()=>setMore(value=>!value)}/></div>
   </>} search={<WorkspaceSearch label="搜索活动" placeholder="搜索内容或操作方…" value={search} onChange={value=>setSearch(value.slice(0,200))}/>}/>
   <AutoResizer><AutoTransition transitionKey={preset+':'+more}>{(preset==='custom'||more)&&<div className="activity-extra-filters">

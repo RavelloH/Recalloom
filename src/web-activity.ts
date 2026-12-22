@@ -2,6 +2,7 @@ import type {Env} from './types.js';
 import {StorageError} from './types.js';
 import {activityQuery,type ActivityFilter} from './activity-query.js';
 import {recordExtras} from './storage/internal.js';
+import type {TaskActivity} from './activity-types.js';
 
 export type ActivityItem={seq:number;revision:number|null;actor:string;actorName:string;actorKind:'user'|'agent'|'system'|'unknown';clientName:string|null;createdAt:string;entityType:string;entityId:string;recordId:string|null;operation:string;resourceName:string;details:Record<string,unknown>|null;category:string;resourceExists:boolean;recordKind:string|null};
 type ActivityRow=Omit<ActivityItem,'details'|'resourceExists'>&{detailsJson:string;resourceExists:number};
@@ -12,18 +13,35 @@ function activityItem(row:ActivityRow):ActivityItem{
  return {...rest,details,resourceExists:Boolean(row.resourceExists)};
 }
 /** UI-facing newest-first activity; the existing MCP incremental changes endpoint stays ascending. */
-export async function recentActivity(env:Env,cursor?:number,limit=50,filter:ActivityFilter={}){
+export async function recentActivity(env:Env,cursor?:string,limit=50,filter:ActivityFilter={}){
  const size=Math.max(1,Math.min(limit,200));
  const query=activityQuery(filter);
- const rows=await env.DB.prepare(query.prefix+` SELECT ${activityColumns} FROM filtered WHERE (? IS NULL OR seq<?) ORDER BY seq DESC LIMIT ?`)
-  .bind(...query.values,cursor??null,cursor??null,size+1).all<ActivityRow>();
+ const after=cursor===undefined?null:/^([0-9T:.Z-]{10,40})~(-?\d{1,16})$/.exec(cursor);
+ if(cursor!==undefined&&!after)throw new StorageError('INVALID_ARGUMENT','Invalid activity cursor');
+ const at=after?.[1]??null,seq=after?Number(after[2]):null;
+ // Time first: Memory rows have no change_events sequence.
+ const rows=await env.DB.prepare(query.prefix+` SELECT ${activityColumns} FROM filtered WHERE (? IS NULL OR createdAt<? OR (createdAt=? AND seq<?)) ORDER BY createdAt DESC,seq DESC LIMIT ?`)
+  .bind(...query.values,at,at,at,seq,size+1).all<ActivityRow>();
  const items=rows.results.slice(0,size).map(activityItem);
  const hasMore=rows.results.length>size;
- return {items,page:{hasMore,nextCursor:hasMore?items.at(-1)?.seq??null:null}};
+ return {items,page:{hasMore,nextCursor:hasMore?items.at(-1)!.createdAt+'~'+items.at(-1)!.seq:null}};
+}
+
+/** Compact projection for agents: what happened, without event payloads. */
+export async function agentActivity(env:Env,cursor:string|undefined,limit:number,filter:ActivityFilter){
+ const {items,page}=await recentActivity(env,cursor,limit,filter);
+ return {items:items.map(item=>{
+  const task=item.details?.taskActivity as TaskActivity|undefined,action=item.details?.action;
+  return {at:item.createdAt,actor:item.actorName,actorKind:item.actorKind,
+   actorKey:item.actorKind==='agent'&&item.clientName?.trim()?'client:'+item.clientName.trim():item.actorKind,
+   category:item.category,operation:item.operation,entityType:item.entityType,id:item.entityId,name:item.resourceName,exists:item.resourceExists,
+   ...(item.revision===null?{}:{revision:item.revision}),...(typeof action==='string'?{action}:{}),
+   ...(task?{tasks:{created:task.created,completed:task.completed,reopened:task.reopened,removed:task.removed,updated:task.updated,titles:task.changes.slice(0,5).map(change=>change.title)}}:{})};
+ }),page};
 }
 
 export async function activityDetail(env:Env,seq:number){
- const query=activityQuery();
+ const query=activityQuery(seq<0?{categories:['memory']}:{});
  const row=await env.DB.prepare(query.prefix+` SELECT ${activityColumns} FROM filtered WHERE seq=?`).bind(...query.values,seq).first<ActivityRow>();
  if(!row)throw new StorageError('ACTIVITY_NOT_FOUND');
  const item=activityItem(row);

@@ -62,7 +62,7 @@ const body=<T extends z.ZodTypeAny>(schema:T,max?:number)=>(req:Request)=>jsonBo
 // 500000 content characters take up to 3 UTF-8 bytes each, plus the other fields.
 const CONTENT_BODY_MAX=1_600_000;
 const inputTask=z.object({title:z.string().trim().min(1).max(500).optional(),details:z.string().max(50000).optional(),status:taskStatus.optional(),priority:z.number().int().min(-10).max(10).optional()}).strict();
-const activityFilter=z.object({from:z.string().max(10).optional(),to:z.string().max(10).optional(),timeZone:z.string().max(100).optional(),actor:z.string().max(300).optional(),categories:z.string().transform(value=>value?value.split(','):[]).pipe(z.array(z.enum(['document','task','organization'])).max(3)).optional(),query:z.string().trim().max(200).optional(),folderId:uuid.optional()});
+const activityFilter=z.object({from:z.string().max(10).optional(),to:z.string().max(10).optional(),timeZone:z.string().max(100).optional(),actor:z.string().max(300).optional(),categories:z.string().transform(value=>value?value.split(','):[]).pipe(z.array(z.enum(['document','task','organization','memory'])).max(4)).optional(),query:z.string().trim().max(200).optional(),folderId:uuid.optional()});
 const taskViewQuery=z.object({recordId:uuid.optional(),folderId:uuid.optional(),query:z.string().trim().max(200).optional(),limit,cursor:z.string().max(4096).optional(),
   statuses:z.string().transform(v=>v.split(',')).pipe(z.array(taskStatus).min(1).max(5)).optional(),order:z.enum(['canonical','board']).optional()
 }).strict().refine(v=>!(v.recordId&&v.folderId),{message:'Choose recordId or folderId, not both'});
@@ -384,7 +384,7 @@ webApi.post('/feed/:id/state',async c=>{
  return asJson(await updateFeedState(c.env,id,await jsonBody(c.req.raw,feedStateInput,2048)));
 });
 webApi.get('/activity',async(c)=>{
-  const {cursor,limit:size,...filter}=parseQuery(c.req.url,activityFilter.extend({cursor:z.coerce.number().int().nonnegative().optional(),limit}));
+  const {cursor,limit:size,...filter}=parseQuery(c.req.url,activityFilter.extend({cursor:z.string().max(64).optional(),limit}));
   return asJson(await recentActivity(c.env,cursor,size,filter));
 });
 webApi.get('/activity/summary',async(c)=>{
@@ -395,7 +395,7 @@ webApi.get('/activity/folders',async(c)=>{
  const q=parseQuery(c.req.url,z.object({cursor:uuid.optional()}));return asJson(await activityFolders(c.env,q.cursor));
 });
 webApi.get('/activity/:seq',async(c)=>{
-  return asJson(await activityDetail(c.env,z.coerce.number().int().positive().parse(c.req.param('seq'))));
+  return asJson(await activityDetail(c.env,z.coerce.number().int().refine(n=>n!==0).parse(c.req.param('seq'))));
 });
 webApi.get('/records/:id/smart-tags',async c=>
   asJson(await smartTagStatus(c.env,idSchema.parse(c.req.param()).id)));

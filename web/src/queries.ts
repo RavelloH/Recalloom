@@ -48,8 +48,8 @@ export const recentUpdatesQuery=()=>queryOptions({
 });
 export const activityPagesQuery=()=>infiniteQueryOptions({
  queryKey:['recent-activity'],
- initialPageParam:undefined as number|undefined,
- queryFn:({pageParam})=>api<{items:Event[];page:{hasMore:boolean;nextCursor:number|null}}>('/activity?'+queryString({cursor:pageParam,limit:50})),
+ initialPageParam:undefined as string|undefined,
+ queryFn:({pageParam})=>api<{items:Event[];page:{hasMore:boolean;nextCursor:string|null}}>('/activity?'+queryString({cursor:pageParam,limit:50})),
  getNextPageParam:last=>last.page.hasMore?last.page.nextCursor??undefined:undefined
 });
 

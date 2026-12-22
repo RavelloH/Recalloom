@@ -104,6 +104,11 @@ export const TOOL_GUIDANCE={
   description:'Read record/folder events after a numeric sequence cursor (0 initially). Follow page.nextCursor; this is for incremental sync, not content recovery.',
   destructive:false
  },
+ activity:{
+  title:'Read recent activity',
+  description:'Newest-first log of who changed what (documents, tasks, organization), with the same filters as the web Activity page; use it for "what happened this week". categories may include memory (requires memory:read): entry creations, corrections, supersessions, refinements, invalidations, confirmations, forgetting and scene creation, titles only. Use changes for incremental sync.',
+  destructive:false
+ },
  search:{
   title:'Find saved knowledge',
   description:'Search metadata, literal text, semantic vectors or hybrid results. Prefer literal/metadata for exact or recent content. Read source with read_record using id, revision, lineStart and maxLines (derived from the hit range). Snippets may be partial Markdown.',
@@ -111,7 +116,7 @@ export const TOOL_GUIDANCE={
  },
  index_diagnostics:{
   title:'Inspect vector indexing health',
-  description:'Read current-version coverage, queue counts, stage/retry errors, current pending-task age distribution, vector cleanup status whether the owner has paused the index queue (paused) and whether automatic tagging is enabled, without processing jobs.',
+  description:'Read current-version coverage, queue counts, stage/retry errors, current pending-task age distribution, a health summary (count and oldest age of records waiting for indexing, waiting for tagging, retrying and failed, plus Memory index job counts), vector cleanup status whether the owner has paused the index queue (paused) and whether automatic tagging is enabled, without processing jobs.',
   destructive:false
  },
  index_pending:{

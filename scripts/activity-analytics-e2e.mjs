@@ -140,6 +140,27 @@ try{
  await taskGroup.getByRole('button',{name:'展开 3 条修改记录',exact:true}).click();
  await taskGroup.locator('.activity-group-events .activity-description').filter({hasText:'修改 1 项任务 · 记录 · R4'}).waitFor();
  assert.equal(await page.locator('.activity-event-context,.activity-event-description').count(),0,'Event descriptions stay in the second metadata row');
+ stage='opt-in memory activity';
+ const memoryTitle='活动记忆-'+suffix;
+ await api('/memory/entries',{requestId:'activity-e2e-'+suffix,type:'fact',title:memoryTitle,content:'Memory body stays out of activity',normativeForce:'none'});
+ // A fresh visit clears the folder filter, which excludes memory.
+ await page.goto(base+'/activity');
+ await page.getByRole('textbox',{name:'搜索活动',exact:true}).fill(memoryTitle);
+ await page.getByText('这个范围内暂无活动',{exact:true}).waitFor();
+ const types=page.getByRole('combobox',{name:/^活动类型/});
+ assert.match(await types.innerText(),/除记忆外/);
+ await types.click();await page.getByRole('option',{name:'记忆',exact:true}).click();await page.keyboard.press('Escape');
+ const memoryRow=page.locator('.activity-timeline .activity-row').filter({hasText:memoryTitle});await memoryRow.waitFor();
+ assert.match(await memoryRow.innerText(),/新增记忆[\s\S]*记忆/);
+ assert.equal(await page.getByText('Memory body stays out of activity').count(),0);
+ await page.screenshot({path:artifacts+'/memory.png'});
+ await page.locator('.activity-event-card').first().click({position:{x:12,y:20}});
+ const memoryPanel=page.getByRole('complementary',{name:'活动详情',exact:true});
+ await memoryPanel.getByRole('link',{name:/打开记忆库/}).waitFor();
+ await memoryPanel.getByText('记忆库',{exact:true}).waitFor();
+ await page.screenshot({path:artifacts+'/memory-detail.png'});
+ await memoryPanel.getByRole('button',{name:'关闭',exact:true}).click();
+ await page.getByRole('textbox',{name:'搜索活动',exact:true}).fill('');
  stage='named agent chart colors';
  chartAgentFixture=true;await page.reload();
  const legend=chart.getByRole('list',{name:'图例'});await legend.getByText('Muse',{exact:true}).waitFor();
