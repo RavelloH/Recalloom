@@ -4,6 +4,7 @@ import {useInfiniteQuery,useQuery,useQueryClient} from '@tanstack/react-query';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
 import {Selector} from '@astryxdesign/core/Selector';
+import {Switch} from '@astryxdesign/core/Switch';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Table,TableHeader,TableBody,TableRow,TableHeaderCell,TableCell} from '@astryxdesign/core/Table';
@@ -21,12 +22,13 @@ export function SettingsIndexing(){
  const [error,setError]=useState<unknown>(null),[busy,setBusy]=useState<string|null>(null),[panels,setPanels]=useState<Array<{task:IndexTask;open:boolean;activation:number}>>([]),sequence=useRef(0);
  const more=useRef<HTMLDivElement>(null),qc=useQueryClient(),{confirm,confirmation}=useConfirmDialog();
  useEffect(()=>{const timer=setTimeout(()=>setSearch(query),250);return()=>clearTimeout(timer);},[query]);
- const summary=useQuery({queryKey:['index-summary'],queryFn:()=>api<IndexSummary>('/index'),staleTime:15_000,refetchInterval:query=>query.state.data?.counts.some(c=>(c.state==='pending'||c.state==='running')&&c.count>0)?5000:60_000});
- const tasks=useInfiniteQuery({queryKey:['index-tasks',state,search],initialPageParam:0,queryFn:({pageParam})=>api<{items:IndexTask[];nextOffset:number|null}>('/index/tasks?'+queryString({state:state==='all'?undefined:state,query:search,offset:pageParam})),getNextPageParam:last=>last.nextOffset??undefined,staleTime:15_000,refetchInterval:query=>query.state.data?.pages.some(p=>p.items.some(t=>t.state==='pending'||t.state==='running'))?5000:60_000});
+ const summary=useQuery({queryKey:['index-summary'],queryFn:()=>api<IndexSummary>('/index'),staleTime:15_000,refetchInterval:query=>!query.state.data?.paused&&query.state.data?.counts.some(c=>(c.state==='pending'||c.state==='running')&&c.count>0)?5000:60_000});
+ const tasks=useInfiniteQuery({queryKey:['index-tasks',state,search],initialPageParam:0,queryFn:({pageParam})=>api<{items:IndexTask[];nextOffset:number|null}>('/index/tasks?'+queryString({state:state==='all'?undefined:state,query:search,offset:pageParam})),getNextPageParam:last=>last.nextOffset??undefined,staleTime:15_000,refetchInterval:query=>!summary.data?.paused&&query.state.data?.pages.some(p=>p.items.some(t=>t.state==='pending'||t.state==='running'))?5000:60_000});
  useEffect(()=>{const el=more.current;if(!el||!tasks.hasNextPage||tasks.isFetching)return;const observer=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting))void tasks.fetchNextPage();},{rootMargin:'180px'});observer.observe(el);return()=>observer.disconnect();},[tasks.hasNextPage,tasks.isFetching,tasks.fetchNextPage]);
  const retry=async(task:IndexTask)=>{if(busy)return;if(task.state==='done'&&!await confirm({title:'重新索引这篇文稿？',description:'将重新分块并生成当前正文的向量，期间原有索引仍可使用。',actionLabel:'重新索引'}))return;setBusy(task.record_id);setError(null);try{await api('/index/tasks/'+task.record_id+'/retry',{method:'POST',body:JSON.stringify({rebuild:task.state==='done'})});await Promise.all([qc.invalidateQueries({queryKey:['index-tasks']}),qc.invalidateQueries({queryKey:['index-summary']}),qc.invalidateQueries({queryKey:['index-runs',task.record_id]})]);}catch(e){setError(e);}finally{setBusy(null);}};
  const rebuild=async()=>{if(busy)return;setBusy('all');setError(null);try{const preview=await api<{count:number;token:string}>('/index/rebuild/preview');if(!preview.count)return;if(!await confirm({title:'重新索引全部有效文稿？',description:'将对 '+preview.count+' 篇未归档文稿重新分块并生成向量，可能消耗较长时间和模型用量。现有索引会保留到替换成功。',actionLabel:'排队重建'}))return;await api('/index/rebuild',{method:'POST',body:JSON.stringify({token:preview.token})});await qc.invalidateQueries({queryKey:['index-tasks']});await summary.refetch();}catch(e){setError(e);}finally{setBusy(null);}};
  const items=tasks.data?.pages.flatMap(p=>p.items)??[],data=summary.data,count=(s:IndexState)=>data?.counts.find(v=>v.state===s)?.count??0;
+ const pause=async(paused:boolean)=>{setError(null);try{await api('/index/paused',{method:'PUT',body:JSON.stringify({paused})});await Promise.all([summary.refetch(),tasks.refetch()]);}catch(e){setError(e);}};
  const open=(task:IndexTask)=>{const activation=++sequence.current;setPanels(current=>[...current.filter(p=>p.task.record_id!==task.record_id),{task,open:true,activation}]);};
  return <div className="index-workspace">{confirmation}{error!=null&&<ErrorText error={error}/>}
   <div className="index-toolbar"><div><h2>索引运行情况</h2><p className="muted small">写入后自动后台处理 · 每 15 分钟兜底恢复 · 最近提交 {fmt(data?.last.completedAt??undefined)}</p></div><Button label="刷新" size="sm" variant="secondary" onClick={()=>{void summary.refetch();void tasks.refetch();}}/></div>
@@ -36,6 +38,8 @@ export function SettingsIndexing(){
    {label:'正在处理',value:count('running'),filter:'running',hint:'正在生成或提交索引'},
    {label:'处理失败',value:count('failed'),filter:'failed',hint:'已停止自动重试'}
   ].map(metric=><Card padding={4} className="index-metric-card" key={metric.label}><span className="muted small">{metric.label}</span><AutoTransition transitionKey={String(metric.value)}><strong className="storage-value">{metric.value}</strong></AutoTransition><p className="muted small">{metric.hint}</p><Button className="index-metric-action" variant="ghost" label={'筛选：'+metric.label} children={<span aria-hidden="true"/>} onClick={()=>setState(metric.filter)}/></Card>)}</div>}</AutoTransition></AutoResizer>
+  <Card padding={4}><Switch label="暂停索引队列" description={'暂停后改动只排队，同一文稿的多次修改合并处理；修改过的文稿暂时不出现在语义搜索中，关键词搜索不受影响。'+(data?.paused?'当前积压 '+(count('pending')+count('retry'))+' 项。':'')}
+   value={data?.paused??false} isDisabled={!data} changeAction={pause}/></Card>
   <Card padding={4} className="index-config-card">
    <div className="index-model-title"><h3>索引配置</h3><AutoTransition transitionKey={data?.model??'loading'}><Badge label={data?.model.split('/').at(-1)?.toUpperCase()??'读取中…'}/></AutoTransition></div>
    <SettingsPropertyTable label="索引配置参数" rows={[

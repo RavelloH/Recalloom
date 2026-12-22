@@ -3,6 +3,7 @@ import { smartTagStatus, restoreIgnoredTag, acceptAutoTags } from './tags/smart.
 import { Hono } from 'hono';
 import { z, ZodError } from 'zod';
 import {getTag,queryTags} from './tags/catalog.js';
+import {autoTaggingEnabled,setAutoTagging,indexQueuePaused,setIndexQueuePaused} from './background-controls.js';
 import {assignTag,createTag,updateTag,tagImpact,mergeTag,deleteTag} from './tags/mutations.js';
 import {queryTaggedRecords} from './tags/records.js';
 import {tagColors,tagIdPattern} from './tag-model.js';
@@ -14,6 +15,7 @@ import {getTaskLists,getTaskView,getTaskItem} from './storage/tasks.js';
 import * as lifecycle from './lifecycle.js';
 import * as agent from './agent-tools.js';
 import { search } from './search.js';
+import {processIndexJobs} from './indexing.js';
 import {indexOverview,indexTasks,retryIndex,storageOverview,previewIndexRebuild,rebuildAllIndexes} from './index-observability.js';
 import {recordRelations,graphView} from './graph.js';
 import {resolveWikiReference,listWikiReferences,backfillWikiReferences} from './wiki-references.js';
@@ -407,6 +409,11 @@ webApi.post('/records/:id/smart-tags',async c=>{
     ? await acceptAutoTags(c.env,id,input.expectedMetadataRevision,who)
     : await restoreIgnoredTag(c.env,id,input.tagId!,input.expectedMetadataRevision,who));
 });
+webApi.get('/tag-automation',async c=>asJson({enabled:await autoTaggingEnabled(c.env)}));
+webApi.put('/tag-automation',async c=>{
+ const input=await jsonBody(c.req.raw,z.object({enabled:z.boolean()}).strict(),1024);
+ return asJson(await setAutoTagging(c.env,input.enabled));
+});
 webApi.get('/tags',async(c)=>{
   const q=parseQuery(c.req.url,z.object({limit,cursor:z.string().max(4096).optional(),query:z.string().max(200).optional(),usage:z.enum(['all','active','archived','unused']).optional(),sort:z.enum(['name','count','updated']).optional()}));
   return asJson(await queryTags(c.env,q));
@@ -426,6 +433,10 @@ webApi.get('/overview',async(c)=>{
   return asJson(await agent.getOverview(c.env,q.folderId??null,q.depth,q.budget,q.cursor));
 });
 webApi.get('/index',async(c)=>asJson(await indexOverview(c.env)));
+webApi.put('/index/paused',async c=>{
+ const input=await jsonBody(c.req.raw,z.object({paused:z.boolean()}).strict(),1024);
+ return asJson(await setIndexQueuePaused(c.env,input.paused));
+});
 webApi.get('/index/tasks',async(c)=>{
  const q=parseQuery(c.req.url,z.object({state:z.enum(['pending','running','retry','failed','done','waiting']).optional(),query:z.string().max(200).optional(),offset:z.coerce.number().int().min(0).max(1000000).optional()}));
  return asJson(await indexTasks(c.env,q.state,q.query,q.offset));
@@ -438,7 +449,9 @@ webApi.get('/index/tasks/:id',async(c)=>{
 });
 webApi.post('/index/tasks/:id/retry',async(c)=>{
  const id=uuid.parse(c.req.param('id')),input=await jsonBody(c.req.raw,z.object({rebuild:z.boolean().optional()}).strict());
- return asJson(await retryIndex(c.env,id,input.rebuild));
+ const queued=await retryIndex(c.env,id,input.rebuild);
+ if(await indexQueuePaused(c.env))c.executionCtx.waitUntil(processIndexJobs(c.env,1,id).catch(e=>console.error('Manual index retry failed',e)));
+ return asJson(queued);
 });
 webApi.get('/storage',async(c)=>asJson(await storageOverview(c.env)));
 webApi.get('/index/rebuild/preview',async(c)=>asJson(await previewIndexRebuild(c.env)));

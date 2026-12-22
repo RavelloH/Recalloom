@@ -1,6 +1,7 @@
 import type { Env } from '../types.js';
 import { StorageError } from '../types.js';
 import { tagGuard } from './catalog.js';
+import { autoTaggingEnabled, autoTaggingGuard } from '../background-controls.js';
 
 export const CLEF_MODEL = '@cf/cloudflare/clef-flash' as const;
 // Both document classification and relation propagation use Clef-flash 9B.
@@ -19,6 +20,7 @@ type DocumentRow = {
 type TagRow = {
   id: string; name: string; description: string; kind: 'smart' | 'fixed';
 };
+type VersionedTagRow = TagRow & { metadataRevision: number };
 type Association = {
   recordId: string; tagId: string; source: 'manual' | 'auto';
   sourceRevision: number | null; confidence: number | null; reason:string; evidence:string;
@@ -57,13 +59,13 @@ async function associations(env: Env, ids: string[]): Promise<Association[]> {
   ).bind(json(ids)).all<Association>()).results;
 }
 
-async function tags(env: Env, ids: string[]): Promise<TagRow[]> {
+async function tags(env: Env, ids: string[]): Promise<VersionedTagRow[]> {
   if (!ids.length) return [];
   return (await env.DB.prepare(
-    `SELECT id,name,description,kind FROM tags
+    `SELECT id,name,description,kind,metadata_revision AS metadataRevision FROM tags
        WHERE merged_into IS NULL AND kind='smart'
        AND id IN (SELECT value FROM json_each(?))`
-  ).bind(json(ids)).all<TagRow>()).results;
+  ).bind(json(ids)).all<VersionedTagRow>()).results;
 }
 
 async function suppressed(env: Env, ids: string[]) {
@@ -317,8 +319,9 @@ async function spread(
     const desired = new Map<string, number>();
     for (const tagId of targetIds) {
       const probability = scores.get(doc.id + ':' + tagId)!;
-      // A vanished source can retract a stale automatic edge but not create a new one.
-      if (probability >= TAG_THRESHOLD && (sourceTags.has(tagId) && current.has(doc.id)))
+      // Existing edges stand on their own score; only new ones need the source to carry the tag.
+      const linked = neighbourAssoc.some(a => a.recordId === doc.id && a.tagId === tagId);
+      if (probability >= TAG_THRESHOLD && (linked || (sourceTags.has(tagId) && current.has(doc.id))))
         desired.set(tagId, probability);
     }
     guards.push(tagGuard(env,
@@ -335,7 +338,8 @@ export async function prepareDocumentTags(
   overrides: Partial<Pick<DocumentRow, 'name' | 'description'>> = {},
   signal?:AbortSignal
 ): Promise<TagPlan> {
-  const catalog = await env.DB.prepare('SELECT version FROM tag_catalog_state WHERE id=1').first<{version:number}>();
+  if (!await autoTaggingEnabled(env))
+    return { guards: [], statements: [], current: [], affected: [], decisions: 0 };
   const source = (await documents(env, [recordId]))[0];
   if (!source || source.status === 'archived')
     return { guards: [], statements: [], current: [], affected: [], decisions: 0 };
@@ -384,7 +388,13 @@ export async function prepareDocumentTags(
   const spreadResult = await spread(env, source, neighbours, after, changed,
     activeDocs, relatedAssoc, byId, ignores,signal);
   const guards = [
-    tagGuard(env,'EXISTS(SELECT 1 FROM tag_catalog_state WHERE id=1 AND version=?)',[catalog?.version??0]),
+    autoTaggingGuard(env),
+    // Only the definitions read here may invalidate this plan, not unrelated tag edits.
+    tagGuard(env,
+      `NOT EXISTS(SELECT 1 FROM json_each(?) j LEFT JOIN tags t
+        ON t.id=json_extract(j.value,'$[0]') AND t.metadata_revision=json_extract(j.value,'$[1]')
+        AND t.merged_into IS NULL WHERE t.id IS NULL)`,
+      [json(tagList.map(tag => [tag.id, tag.metadataRevision]))]),
     ...activeDocs.map(doc => tagGuard(env,
       'EXISTS(SELECT 1 FROM records r JOIN record_contents c ON c.record_id=r.id WHERE r.id=? AND r.metadata_revision=? AND c.revision=?)',
       [doc.id, doc.metadataRevision, doc.revision])),
@@ -412,7 +422,8 @@ export async function prepareManualTagSpread(
   env: Env, recordId: string, tag: TagRow | TagRow[], presentAfter: boolean
 ): Promise<Pick<TagPlan, 'guards' | 'statements' | 'decisions'>> {
   const changedTags = (Array.isArray(tag) ? tag : [tag]).filter(item => item.kind === 'smart');
-  if (!changedTags.length) return { guards: [], statements: [], decisions: 0 };
+  if (!changedTags.length || !await autoTaggingEnabled(env))
+    return { guards: [], statements: [], decisions: 0 };
   const source = (await documents(env, [recordId]))[0];
   if (!source || source.status === 'archived')
     return { guards: [], statements: [], decisions: 0 };
@@ -427,7 +438,7 @@ export async function prepareManualTagSpread(
     presentAfter ? new Set(changedTags.map(item => item.id)) : new Set(),
     new Set(changedTags.map(item => item.id)),
     docs, assoc, new Map(changedTags.map(item => [item.id,item])), ignores);
-  return result;
+  return { ...result, guards: [autoTaggingGuard(env), ...result.guards] };
 }
 
 export async function existingVectors(env: Env, recordId: string) {
@@ -440,7 +451,8 @@ export async function existingVectors(env: Env, recordId: string) {
 export async function prepareTagDefinitionChanges(
   env: Env, tag: TagRow
 ): Promise<Pick<TagPlan, 'guards' | 'statements' | 'decisions'>> {
-  if (tag.kind === 'fixed') return { guards: [], statements: [], decisions: 0 };
+  if (tag.kind === 'fixed' || !await autoTaggingEnabled(env))
+    return { guards: [], statements: [], decisions: 0 };
   const rows = (await env.DB.prepare(
     `SELECT record_id AS id FROM record_tags WHERE tag_id=?
      UNION SELECT related_id AS id FROM smart_tag_evidence
@@ -455,7 +467,7 @@ export async function prepareTagDefinitionChanges(
   const targets = docs.filter(doc=>
     !ignores.has(doc.id+':'+tag.id) &&
     !linked.some(row=>row.recordId===doc.id && row.tagId===tag.id && row.source==='manual'));
-  const guards: D1PreparedStatement[]=[];
+  const guards: D1PreparedStatement[]=[autoTaggingGuard(env)];
   const statements: D1PreparedStatement[]=[];
   let decisions=0;
   for(let i=0;i<targets.length;i+=16) {

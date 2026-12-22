@@ -193,6 +193,10 @@
   flex: none;
 }
 
+.settings-panel + .settings-panel {
+  margin-top: 16px;
+}
+
 .settings-panel h2 {
   margin: 0 0 18px;
   font-size: 17px;

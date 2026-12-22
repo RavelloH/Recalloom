@@ -5,6 +5,7 @@ import {now,newId,event,recordExtras,nameCheck} from './internal.js';
 import {getRecord} from './record-core.js';
 import {assignTag} from '../tags/mutations.js';
 import { existingVectors, prepareDocumentTags } from '../tags/engine.js';
+import { autoTaggingEnabled } from '../background-controls.js';
 export async function updateMeta(env:Env,id:string,updates:{
   name?:string;folderId?:string|null;status?:RecordStatus;description?:string;expectedMetadataRevision?:number
 },actor='agent'){
@@ -43,7 +44,7 @@ export async function updateMeta(env:Env,id:string,updates:{
  // If an index is pending, its own final tagging phase will use the latest description.
  let tagPlan: Awaited<ReturnType<typeof prepareDocumentTags>> | null = null;
  if (description !== row.description && name === row.name && status === row.status &&
-     status !== 'archived') {
+     status !== 'archived' && await autoTaggingEnabled(env)) {
    const idx = await env.DB.prepare(
      'SELECT state,indexed_revision FROM index_jobs WHERE record_id=?'
    ).bind(id).first<{state:string;indexed_revision:number|null}>();

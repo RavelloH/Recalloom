@@ -278,10 +278,17 @@ export async function mergeTag(
       'UPDATE records SET metadata_revision=metadata_revision+1,updated_at=? WHERE id IN (SELECT record_id FROM record_tags WHERE tag_id=? UNION SELECT record_id FROM record_tag_suppressions WHERE tag_id=?)'
     ).bind(ts, source.id, source.id),
     env.DB.prepare(
-      "UPDATE record_tags SET source='manual',reason='',evidence='',source_revision=NULL,generated_at=NULL WHERE tag_id=? AND source='auto' AND record_id IN (SELECT record_id FROM record_tags WHERE tag_id=? AND source='manual')"
+      "UPDATE record_tags SET source='manual',reason='',evidence='',source_revision=NULL,generated_at=NULL,confidence=NULL WHERE tag_id=? AND source='auto' AND record_id IN (SELECT record_id FROM record_tags WHERE tag_id=? AND source='manual')"
     ).bind(target.id, source.id),
+    // A fixed target cannot hold automatic links: keep them as manual, except where it was ignored.
     env.DB.prepare(
-      'INSERT OR IGNORE INTO record_tags(record_id,tag_id,source,reason,evidence,source_revision,generated_at) SELECT record_id,?,source,reason,evidence,source_revision,generated_at FROM record_tags WHERE tag_id=?'
+      "DELETE FROM record_tags WHERE tag_id=? AND source='auto' AND record_id IN (SELECT record_id FROM record_tag_suppressions WHERE tag_id=?) AND EXISTS(SELECT 1 FROM tags WHERE id=? AND kind='fixed')"
+    ).bind(source.id, target.id, target.id),
+    env.DB.prepare(
+      "UPDATE record_tags SET source='manual',reason='',evidence='',source_revision=NULL,generated_at=NULL,confidence=NULL WHERE tag_id=? AND source='auto' AND EXISTS(SELECT 1 FROM tags WHERE id=? AND kind='fixed')"
+    ).bind(source.id, target.id),
+    env.DB.prepare(
+      'INSERT OR IGNORE INTO record_tags(record_id,tag_id,source,reason,evidence,source_revision,generated_at,confidence) SELECT record_id,?,source,reason,evidence,source_revision,generated_at,confidence FROM record_tags WHERE tag_id=?'
     ).bind(target.id, source.id),
     env.DB.prepare('DELETE FROM record_tags WHERE tag_id=?').bind(source.id),
     env.DB.prepare(

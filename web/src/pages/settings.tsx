@@ -13,6 +13,7 @@ import {useAppearance} from '../theme';
 import {useConfirmDialog} from '../confirm-dialog';
 import {SettingsIndexing} from '../settings-indexing';
 import {SettingsStorage} from '../settings-storage';
+import {SettingsAutoTags} from '../settings-auto-tags';
 import {PageTitle,ErrorText} from './shared';
 
 const destinations:Array<{to:string;name:string;icon:IconName}>=[
@@ -69,11 +70,11 @@ export function SettingsPage(){
    {destinations.map(({to,name,icon})=><Tab key={to} href={to} value={to} label={name} className={'settings-tab'+(pathname===to?' active':'')} icon={<Icon name={icon} size="sm"/>}/>)}
   </TabList>
   <AutoResizer><AutoTransition transitionKey={error?'error':'none'}>{Boolean(error)&&<ErrorText error={error}/>}</AutoTransition></AutoResizer>
-  {pathname==='/settings'&&<Card className="settings-panel" padding={5}>
+  {pathname==='/settings'&&<><Card className="settings-panel" padding={5}>
    <h2>显示偏好</h2>
    <div className="settings-field"><Selector label="主题" width="100%" value={mode} onChange={value=>setMode(value as typeof mode)} options={[{value:'system',label:'跟随系统'},{value:'light',label:'浅色'},{value:'dark',label:'深色'}]}/></div>
    <div className="settings-field"><Selector label="界面密度" width="100%" value={density} onChange={value=>setDensity(value as typeof density)} options={[{value:'comfortable',label:'标准'},{value:'compact',label:'紧凑'}]}/></div>
-  </Card>}
+  </Card><SettingsAutoTags/></>}
   {oauth&&<AccessSection title="已授权的 Agent" description="查看客户端及其访问权限。撤销授权后，相关访问和刷新令牌会失效。"
    count={grantItems.length} pending={grants.isPending} error={grants.error} refreshing={grants.isFetching}
    onRefresh={()=>void grants.refetch()} emptyTitle="暂无已授权 Agent" emptyDescription="Agent 通过 OAuth 连接后会显示在这里。"

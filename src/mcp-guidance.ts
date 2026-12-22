@@ -111,12 +111,12 @@ export const TOOL_GUIDANCE={
  },
  index_diagnostics:{
   title:'Inspect vector indexing health',
-  description:'Read current-version coverage, queue counts, stage/retry errors, current pending-task age distribution and vector cleanup status without processing jobs.',
+  description:'Read current-version coverage, queue counts, stage/retry errors, current pending-task age distribution, vector cleanup status whether the owner has paused the index queue (paused) and whether automatic tagging is enabled, without processing jobs.',
   destructive:false
  },
  index_pending:{
   title:'Process queued index jobs',
-  description:'Process queued semantic indexing and permanent-deletion vector cleanup. Writes normally start indexing in the background; Cron is a recovery fallback. Supply recordId to reset retry attempts for one record, plus rebuild=true for a completed index. Alters Vectorize, not record content.',
+  description:'Process queued semantic indexing and permanent-deletion vector cleanup. Writes normally start indexing in the background; Cron is a recovery fallback. Supply recordId to reset retry attempts for one record, plus rebuild=true for a completed index. Alters Vectorize, not record content. While the owner has paused the index queue, no index job runs and the result reports paused; do not retry, only deletion cleanup proceeds.',
   destructive:false
  },
  read_many:{

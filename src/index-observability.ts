@@ -3,6 +3,7 @@ import {StorageError} from './types.js';
 import {EMBEDDING_DIMENSIONS,EMBEDDING_MODEL} from './indexing.js';
 import {INDEX_JOB_UPSERT} from './index-queue.js';
 import {sha256} from './version.js';
+import {indexQueuePaused} from './background-controls.js';
 
 export async function indexOverview(env:Env,nowMs=Date.now()){
  const [counts,coverage,ages,cleanup]=await Promise.all([
@@ -15,7 +16,7 @@ export async function indexOverview(env:Env,nowMs=Date.now()){
  const labels=['<1 分钟','1–5 分钟','5–30 分钟','≥30 分钟'];
  const ageBuckets=labels.map((time,bucket)=>({time,pending:ages.results.find(r=>r.bucket===bucket)?.pending??0,retry:ages.results.find(r=>r.bucket===bucket)?.retry??0}));
  const unknown=ages.results.find(r=>r.bucket===4);if(unknown)ageBuckets.push({time:'时间未知',pending:unknown.pending,retry:unknown.retry});
- return {counts:counts.results,coverage,ageBuckets,cleanup,last,model:EMBEDDING_MODEL,dimensions:EMBEDDING_DIMENSIONS,sampledAt:new Date(nowMs).toISOString()};
+ return {paused:await indexQueuePaused(env),counts:counts.results,coverage,ageBuckets,cleanup,last,model:EMBEDDING_MODEL,dimensions:EMBEDDING_DIMENSIONS,sampledAt:new Date(nowMs).toISOString()};
 }
 
 type RemoteIndexInfo={status:string;count:number|null;dimensions:number|null;processedAt:string|null;sampledAt:string};

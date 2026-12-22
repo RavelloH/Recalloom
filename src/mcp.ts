@@ -1,4 +1,5 @@
 import { smartTagStatus, restoreIgnoredTag, acceptAutoTags } from './tags/smart.js';
+import { autoTaggingEnabled, indexQueuePaused } from './background-controls.js';
 import { McpServer } from '@modelcontextprotocol/server';
 import {getTag,queryTags} from './tags/catalog.js';
 import {assignTag,createTag,updateTag,tagImpact,mergeTag,deleteTag} from './tags/mutations.js';
@@ -289,12 +290,13 @@ const toolDefinitions:Record<RecalloomToolName,ToolDefinition>={
   restore_record:{schema:toolSchemas.restore_record,write:true,action:(env,actor,x)=>store.restoreRecord(env,x.id,x.targetRevision,x.expectedRevision,actor)},
   changes:{schema:toolSchemas.changes,write:false,action:(env,actor,x)=>store.changesSince(env,x.cursor,x.limit)},
   search:{schema:toolSchemas.search,write:false,action:async (env,actor,x)=>{const {results,...rest}=await search(env,x);return {...rest,items:results,page:{hasMore:false,nextCursor:null}};}},
-  index_diagnostics:{schema:toolSchemas.index_diagnostics,write:false,action:async (env,actor)=>{const [counts,failures,vectorCleanup]=await Promise.all([
+  index_diagnostics:{schema:toolSchemas.index_diagnostics,write:false,action:async (env,actor)=>{const [counts,autoTagging,failures,vectorCleanup]=await Promise.all([
       indexOverview(env),
+      autoTaggingEnabled(env),
       env.DB.prepare("SELECT id,record_id,revision,indexed_revision,state,stage,attempts,last_error,started_at,next_retry_at,lease_expires_at FROM index_jobs WHERE state IN ('retry','failed') ORDER BY created_at DESC LIMIT 20").all(),
       env.DB.prepare('SELECT record_id AS recordId,state,attempts,last_error AS lastError FROM vector_delete_jobs ORDER BY created_at DESC LIMIT 20').all()
-    ]);return {...counts,recentFailures:failures.results,vectorCleanup:vectorCleanup.results};}},
-  index_pending:{schema:toolSchemas.index_pending,write:true,action:async (env,actor,x)=>{if(x.recordId)await retryIndex(env,x.recordId,x.rebuild);return {vectorCleanup:await processVectorDeleteJobs(env,x.limit??3),...await processIndexJobs(env,x.limit??3,x.recordId)};}},
+    ]);return {...counts,autoTagging:{enabled:autoTagging},recentFailures:failures.results,vectorCleanup:vectorCleanup.results};}},
+  index_pending:{schema:toolSchemas.index_pending,write:true,action:async (env,actor,x)=>{if(await indexQueuePaused(env))return {paused:true,processed:0,results:[],vectorCleanup:await processVectorDeleteJobs(env,x.limit??3)};if(x.recordId)await retryIndex(env,x.recordId,x.rebuild);return {vectorCleanup:await processVectorDeleteJobs(env,x.limit??3),...await processIndexJobs(env,x.limit??3,x.recordId)};}},
   read_many:{schema:toolSchemas.read_many,write:false,action:(env,actor,x)=>agent.readMany(env,x.items,x.maxChars)},
   diff_revisions:{schema:toolSchemas.diff_revisions,write:false,action:(env,actor,x)=>agent.diffRevisions(env,x.id,x.fromRevision,x.toRevision)},
   list_tags:{schema:toolSchemas.list_tags,write:false,action:(env,actor,x)=>queryTags(env,x)},

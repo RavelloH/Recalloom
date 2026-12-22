@@ -4,6 +4,7 @@ import { StorageError } from './types.js';
 import { paragraphChunks,paragraphChunkSpans } from './search-ranking.js';
 import { sha256 } from './version.js';
 import { tagBatch, tagGuard } from './tags/catalog.js';
+import { autoTaggingEnabled, indexQueuePaused } from './background-controls.js';
 
 export const EMBEDDING_MODEL = '@cf/google/embeddinggemma-2';
 export const EMBEDDING_DIMENSIONS = 512;
@@ -94,6 +95,8 @@ export async function processIndexJobs(
     last_error='Background execution timed out'
     WHERE state='running' AND lease_expires_at<?`
   ).bind(timestamp, timestamp).run();
+  // Naming one record is an explicit request; only queue consumption pauses.
+  if (!recordId && await indexQueuePaused(env)) return { processed: 0, results: [], paused: true };
   const jobs = (await env.DB.prepare(
     `SELECT id,record_id,revision,generation,attempts,stage,indexed_revision,vector_generation
      FROM index_jobs WHERE (state='pending' OR (state='retry' AND next_retry_at<=?))
@@ -183,7 +186,7 @@ export async function processIndexJobs(
         ).bind(job.record_id, job.revision).all<{ id: string }>()).results;
         total = rows.length;
         // Tag classification uses a bounded leading sample, not every vector.
-        const sample=rows.slice(0,3);
+        const sample=await autoTaggingEnabled(env)?rows.slice(0,3):[];
         const stored = sample.length ? await withinBudget(() => env.VECTORIZE.getByIds(sample.map(row => row.id))) : [];
         const byId = new Map(stored.map(row => [row.id, row]));
         if (stored.length !== sample.length || sample.some(row => !validVector(Array.from(byId.get(row.id)?.values??[]))))

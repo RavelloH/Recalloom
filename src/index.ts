@@ -151,9 +151,9 @@ function provider(env:Env,request:Request){
       }
     },
     defaultHandler:{
-      fetch(req:Request,e:Env){
+      fetch(req:Request,e:Env,c:ExecutionContext){
         const path=new URL(req.url).pathname;
-        if(path.startsWith('/api/'))return webApi.fetch(req,e);
+        if(path.startsWith('/api/'))return webApi.fetch(req,e,c);
         if(path==='/authorize')return authorize(req,e);
         if(path==='/health'||path==='/')return Response.json({name:'Recalloom',version:'0.1.0',mcp:origin+'/mcp',status:'production'},{headers:{'cache-control':'no-store'}});
         return new Response('Not Found',{status:404});

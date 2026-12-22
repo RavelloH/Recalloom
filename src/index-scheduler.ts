@@ -1,5 +1,6 @@
 import {drainIndexJobs,processIndexJobs} from './indexing.js';
 import {processMemoryIndexJobs,collectMemoryVectorGarbage,memoryIndexDueDelay} from './memory/indexing.js';
+import {indexQueuePaused} from './background-controls.js';
 import type {Env} from './types.js';
 
 export type IndexWakeMessage={token:string};
@@ -10,7 +11,8 @@ const MEMORY_SLICE_MS=15_000;
 
 async function nextWakeDelay(env:Env){
  const now=iso();
- const row=await env.DB.prepare(`SELECT MIN(CASE WHEN state='pending' THEN ?
+ // Paused knowledge jobs must not count as due, or the consumer would keep waking itself.
+ const row=await indexQueuePaused(env)?null:await env.DB.prepare(`SELECT MIN(CASE WHEN state='pending' THEN ?
     WHEN state='retry' THEN next_retry_at ELSE lease_expires_at END) AS due FROM index_jobs
     WHERE state IN ('pending','retry','running')`).bind(now).first<{due:string|null}>();
  const knowledge=row?.due?Math.max(0,Math.ceil((Date.parse(row.due)-Date.now())/1000)):null;
