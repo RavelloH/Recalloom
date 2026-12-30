@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {readFileSync,writeFileSync} from 'node:fs';
+import {existsSync,readFileSync,writeFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {lexicalProjection,lexicalMatch} from '../../src/search-lexical-tokens.js';
 import {paragraphChunkSpans} from '../../src/search-ranking.js';
@@ -171,10 +171,11 @@ async function seedVectors(documents:typeof seeded){
  const source=documents.flatMap(({id,name,content})=>paragraphChunkSpans(name+'\n'+content).map(({text,start,end},ordinal)=>({
   id:namespace+'-'+id.slice(-12)+'-'+ordinal,recordId:id,ordinal,name,text,start:Math.max(0,start-name.length-1),end:end-name.length-1,
  })));
+ const upserts:string[]=[];
  for(let i=0;i<source.length;i+=48){
-  await Promise.all(Array.from({length:3},async(_,slot)=>{
+  const parts=await Promise.all(Array.from({length:3},async(_,slot)=>{
    const part=source.slice(i+slot*16,i+(slot+1)*16);
-   if(!part.length)return;
+   if(!part.length)return [];
    seedEmbeddingCalls++;
    const embedded=await cloud<{data:Array<{embedding:number[]}>}>(root+'/ai/run/@cf/google/embeddinggemma-2',
     {input:part.map(({name,text})=>'title: '+name.replace(/\.md$/,'')+' | text: '+text),dimensions:512});
@@ -185,13 +186,17 @@ async function seedVectors(documents:typeof seeded){
     'INSERT INTO search_chunks(chunk_id,record_id,revision,chunk_index,content,source_start,source_end) VALUES(?,?,1,?,?,?,?)',
     [row.id,row.recordId,row.ordinal,row.text,row.start,row.end]
    )));
-   registered.push(...vectors.map(row=>row.id));
-   await cloud(vectorRoute+'/upsert',vectors.map(row=>JSON.stringify(row)).join('\n'),true);
+   return vectors;
   }));
+  for(const vector of parts.flat())upserts.push(JSON.stringify(vector));
  }
+ // Submit one mutation per population increment. Polling each short model
+ // batch would measure the index's serial mutation queue instead of search.
+ registered.push(...source.map(row=>row.id));
+ await cloud(vectorRoute+'/upsert',upserts.join('\n')+'\n',true);
  const samples=source.filter((_,n)=>n%48===0||n===source.length-1).map(row=>row.id);
  assert.ok(samples.length>0&&samples.length<=20);
- for(let i=0;i<70;i++){
+ for(let i=0;i<150;i++){
   vectorPolls++;
   const result=await cloud<Array<{id:string;namespace:string}>>(vectorRoute+'/get_by_ids',{ids:samples});
   if(result.length===samples.length&&result.every(item=>item.namespace===namespace&&samples.includes(item.id)))return;
@@ -217,6 +222,11 @@ if(checkpoint){
  seed=checkpoint.seed??seed;
  seedEmbeddingCalls=checkpoint.seedEmbeddingCalls??0;
  vectorPolls=checkpoint.vectorPolls??0;
+ if(existsSync(output+'.diagnostics')){
+  const prior=JSON.parse(readFileSync(output+'.diagnostics','utf8')) as {diagnostics:typeof diagnostics;capped:typeof capped};
+  diagnostics.push(...prior.diagnostics);
+  capped.push(...prior.capped);
+ }
 }
 try{
  if(!scratchCount){
