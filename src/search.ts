@@ -26,8 +26,8 @@ export type SearchInput={
 type SearchResult={
   results:SearchHit[];count:number;mode:SearchMode;indexMayLag:boolean;
   granularity?:SearchGranularity;documentCount?:number;passageCount?:number;
-  passagesPerDocument?:number;degraded?:true;unavailableChannels?:Array<'literal'|'semantic'>;
-  lexicalIndexMayLag?:boolean;
+  passagesPerDocument?:number;degraded?:true;unavailableChannels?:Array<'bm25'|'literal'|'semantic'>;
+  lexicalIndexMayLag?:boolean;semanticIndexMayLag?:boolean;
   navigation?:{match:'exact'|'ambiguous'|'missing';candidateCount?:number};
 };
 type Original=SearchDocument&{id:string;status:string;folderName?:string|null;path?:string};
@@ -46,6 +46,7 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
   if(!Number.isFinite(minScore)||minScore<0||minScore>1)throw new StorageError('INVALID_MIN_SCORE');
   const metadata=mode!=='semantic';
   const mixed=mode==='hybrid'||mode==='auto';
+  const passageHybrid=mixed&&env.SEARCH_V2_HYBRID!=='false';
   const semantic=mode==='semantic'||mixed;
   const lexicalResults:SearchRow[]=[];
   const titleMatches=new Map<string,number>();
@@ -100,6 +101,7 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
     const lexical=await searchLexical(env,query,scope,bind,limit);
     return {...await passages(lexical.candidates,lexical.indexMayLag),lexicalIndexMayLag:lexical.indexMayLag};
   }
+  if(mixed&&!/[\p{L}\p{N}\p{S}]/u.test(query))return resultFor([],false);
   if(mixed && (isFullUuid(query)||isShortIdRef(query)||query.startsWith('/'))){
     let clause:string,params:string[];
     if(query.startsWith('/')){
@@ -170,7 +172,7 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
       const exact=await passages(exactTitles,false);
       if(exact.count)return {...exact,navigation:{match:'exact'}};
     }
-    if(literalAvailable && input.granularity && /^(?:[a-f\d]{10,64}|[#@][\p{L}\p{N}_][\w./-]*|[a-z\d]+(?:_[a-z\d]+)+)$/iu.test(query)){
+    if(literalAvailable && (input.granularity||passageHybrid) && /^(?:[a-f\d]{10,64}|[#@][\p{L}\p{N}_][\w./-]*|[a-z\d]+(?:[_-][a-z\d]+)+)$/iu.test(query)){
       const matches=lexicalResults.filter(row=>row.score===1);
       return passages(matches,false);
     }
@@ -178,7 +180,7 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
   const semanticTask=(async()=>{
     if(semantic){
       const vector=(await embed(env,['task: search result | query: '+query]))[0]!;
-      const idOnly=Boolean(input.granularity);
+      const idOnly=Boolean(input.granularity)||passageHybrid;
       const result=await env.VECTORIZE.query(vector,{
         topK:Math.min(idOnly?100:50,Math.max(20,limit*5)),returnMetadata:idOnly?'none':'all'
       });
@@ -211,6 +213,28 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
       }
     }
   })();
+  if(passageHybrid){
+    const [literal,lexical,vector]=await Promise.allSettled([lexicalTask,searchLexical(env,query,scope,bind,limit),semanticTask]);
+    if(lexical.status==='rejected'&&vector.status==='rejected')throw lexical.reason;
+    const lexicalCandidates=lexical.status==='fulfilled'?lexical.value.candidates:[];
+    const semanticRows=vector.status==='fulfilled'?semanticCandidates.sort((a,b)=>b.score-a.score):[];
+    const literalRows=literal.status==='fulfilled'?lexicalResults:[];
+    const inRankOrder:SearchRow[]=[];
+    for(let index=0;index<Math.max(lexicalCandidates.length,semanticRows.length,literalRows.length);index++){
+      for(const channel of [literalRows,lexicalCandidates,semanticRows]){
+        if(channel[index])inRankOrder.push(channel[index]!);
+      }
+    }
+    const unavailableChannels:Array<'bm25'|'literal'|'semantic'>=[];
+    if(lexical.status==='rejected')unavailableChannels.push('bm25');
+    if(vector.status==='rejected')unavailableChannels.push('semantic');
+    if(literal.status==='rejected')unavailableChannels.push('literal');
+    const lexicalIndexMayLag=lexical.status==='fulfilled'&&lexical.value.indexMayLag;
+    const semanticIndexMayLag=vector.status==='fulfilled';
+    const response=await passages(inRankOrder,lexicalIndexMayLag||semanticIndexMayLag,true);
+    return {...response,lexicalIndexMayLag,semanticIndexMayLag,
+      ...(unavailableChannels.length?{degraded:true,unavailableChannels}:{})};
+  }
   const unavailableChannels:Array<'literal'|'semantic'>=[];
   if(mode==='hybrid'||mode==='auto'){
     const [lexical,vector]=await Promise.allSettled([lexicalTask,semanticTask]);

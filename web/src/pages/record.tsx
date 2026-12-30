@@ -31,7 +31,7 @@ import {TasksPage} from './tasks';
 import {TaskListWorkbenchHeader} from '../tasks/toolbar';
 
 export function RecordPage(){
- const {task:focusTaskId}=useSearch({strict:false}) as {task?:string};const {recordId}=useParams({strict:false}) as {recordId:string};const nav=useNavigate();const qc=useQueryClient();const q=useQuery({...recordQuery(recordId),refetchOnWindowFocus:'always',refetchInterval:60_000});const [metaOpen,setMetaOpen]=useState(false),[localPanels,setLocalPanels]=useState<DocumentPanel[]>([]),[historyTarget,setHistoryTarget]=useState<HTMLDivElement|null>(null),[outlineTarget,setOutlineTarget]=useState<{key:string;token:number}|null>(null),[outline,setOutline]=useState<DocumentOutline|null>(null),[error,setError]=useState<unknown>(null);
+ const {task:focusTaskId,evidence}=useSearch({strict:false}) as {task?:string;evidence?:string};const {recordId}=useParams({strict:false}) as {recordId:string};const nav=useNavigate();const qc=useQueryClient();const q=useQuery({...recordQuery(recordId),refetchOnWindowFocus:'always',refetchInterval:60_000});const [metaOpen,setMetaOpen]=useState(false),[localPanels,setLocalPanels]=useState<DocumentPanel[]>([]),[historyTarget,setHistoryTarget]=useState<HTMLDivElement|null>(null),[outlineTarget,setOutlineTarget]=useState<{key:string;token:number}|null>(null),[outline,setOutline]=useState<DocumentOutline|null>(null),[error,setError]=useState<unknown>(null);
  const docked=useWorkspaceDocked(),outlinePinned=useOutlineOpen();
  const documentPanels:DocumentPanel[]=docked
   ?[...localPanels.filter(panel=>panel!=='outline'),...(outlinePinned?['outline' as const]:[])]
@@ -133,6 +133,7 @@ export function RecordPage(){
   :<TaskListWorkbenchHeader item={item} focusTitle={focusTitle} onRename={next=>saveMeta({name:next})}
     onDetails={()=>setMetaOpen(value=>!value)} detailsOpen={metaOpen}/>}
  <AutoResizer>{Boolean(error)&&<div className="doc-notice"><ErrorText error={error}/></div>}</AutoResizer>
+ {evidence&&<RecordEvidence key={recordId+':'+evidence} recordId={recordId} evidence={evidence}/>}
  <div className="record-layout"><div className="record-main">{item.kind==='task_list'?<><AutoResizer>{archiveNotice&&<div className="doc-notice">{archiveNotice}</div>}</AutoResizer><TasksPage key={recordId} recordId={recordId} focusTaskId={focusTaskId} recordActions={pageActions}/></>:<React.Suspense fallback={<div className="editor-pending" aria-busy="true"/>}><RecordEditorChunk key={recordId} item={item} jumpToHeading={outlineTarget}
   pageActions={tabletPanelActions?undefined:pageActions} archiveNotice={archiveNotice} onSaved={()=>{void refresh();}} historyTarget={historyTarget} historyOpen={documentPanels.includes('history')}
   outlineOpen={documentPanels.includes('outline')} onOutlineChange={setOutline}
@@ -147,4 +148,23 @@ export function RecordPage(){
   characters={currentPresentation?.characters??0} editors={editorNames}
   onHistoryTarget={setHistoryTarget}/>)}
  </div></div>;
+}
+
+function RecordEvidence({recordId,evidence}:{recordId:string;evidence:string}){
+ const [revision,lineStart,lineEnd]=evidence.split('.').map(Number) as [number,number,number];
+ const target=useRef<HTMLElement>(null);
+ const q=useQuery({
+  queryKey:['record-evidence',recordId,revision,lineStart,lineEnd],
+  queryFn:({signal})=>api<{content:string;revision:number;lineStart:number;returnedLines:number}>(
+   '/records/'+recordId+'?'+queryString({revision,lineStart,maxLines:Math.min(2000,Math.max(1,lineEnd-lineStart+1))}),{signal}),
+ });
+ useEffect(()=>{
+  if(!q.data)return;
+  target.current?.focus({preventScroll:true});
+  target.current?.scrollIntoView({block:'nearest'});
+ },[q.data]);
+ return <section className="record-evidence" ref={target} tabIndex={-1} aria-label="搜索命中的原文">
+  <h2>修订 {revision} · 第 {lineStart}{lineEnd>lineStart?'–'+lineEnd:''} 行</h2>
+  {q.isPending?<Skeleton width="65%" height={16}/>:q.isError?<ErrorText error={q.error}/>:<pre>{q.data.content}</pre>}
+ </section>;
 }

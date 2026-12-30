@@ -109,3 +109,32 @@ test('an explicit unavailable FTS reader fails instead of reporting a successful
     await assert.rejects(f.find('reference'),/no such table/);
   }finally{f.sql.close();}
 });
+
+test('hybrid combines overlapping lexical and semantic evidence and exposes separate failures',async()=>{
+  const f=setup();
+  try{
+    const body='Robot calibration determines the usable range before launch.';
+    f.seed('unit',body);
+    await f.drain();
+    f.sql.prepare(`INSERT INTO search_chunks(chunk_id,record_id,revision,chunk_index,content,source_start,source_end)
+      VALUES('sample','unit',1,0,?,0,?)`).run('unit.md\n'+body,body.length);
+    f.env.AI={run:async()=>({data:[{embedding:new Array<number>(512).fill(.1)}]})} as unknown as typeof f.env.AI;
+    const goodVector={query:async()=>({matches:[{id:'sample',score:.93}]})} as unknown as typeof f.env.VECTORIZE;
+    f.env.VECTORIZE=goodVector;
+    const input={query:'calibration range',mode:'hybrid' as const,granularity:'passage' as const};
+    const combined=await search(f.env,input);
+    assert.equal(combined.count,1);
+    assert.deepEqual(new Set(combined.results[0]?.matchSources),new Set(['bm25','semantic']));
+    assert.equal(combined.results[0]?.revision,1);
+    f.env.VECTORIZE={query:async()=>{throw Error('Vector unavailable');}} as unknown as typeof f.env.VECTORIZE;
+    const lexicalOnly=await search(f.env,input);
+    assert.equal(lexicalOnly.results[0]?.source,'bm25');
+    assert.deepEqual(lexicalOnly.unavailableChannels,['semantic']);
+    f.sql.exec('DROP TABLE search_lexical_fts');
+    await assert.rejects(search(f.env,input),/no such table/);
+    f.env.VECTORIZE=goodVector;
+    const semanticOnly=await search(f.env,input);
+    assert.equal(semanticOnly.results[0]?.source,'semantic');
+    assert.deepEqual(semanticOnly.unavailableChannels,['bm25']);
+  }finally{f.sql.close();}
+});

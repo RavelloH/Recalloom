@@ -7,9 +7,10 @@ import type {RelationsResponse,GraphResponse} from './graph-types';
 export const queryClient=new QueryClient({defaultOptions:{queries:{retry:1,staleTime:15_000,refetchOnWindowFocus:false}}});
 
 export type FolderDetail={id:string;name:string;parentId:string|null;description?:string;metadataRevision:number};
-export type SearchMode='auto'|'literal'|'metadata'|'semantic'|'hybrid';
-export type SearchHit={id:string;name:string;kind?:string;description?:string;snippet?:string;snippetFormat?:'text'|'markdown';revision?:number;chunkIndex?:number;lineStart?:number;lineEnd?:number;path?:string;folderName?:string|null;score?:number;semanticScore?:number;source?:'literal'|'metadata'|'semantic'|'hybrid'};
-export type SearchResult={items:SearchHit[];indexMayLag?:boolean;degraded?:boolean;unavailableChannels?:Array<"literal"|"semantic">};
+export type SearchMode='auto'|'literal'|'metadata'|'semantic'|'hybrid'|'lexical';
+export type SearchGranularity='document'|'passage'|'grouped';
+export type SearchHit={id:string;name:string;kind?:string;description?:string;snippet?:string;snippetFormat?:'text'|'markdown';revision?:number;chunkIndex?:number;lineStart?:number;lineEnd?:number;path?:string;folderName?:string|null;score?:number;semanticScore?:number;source?:'exact'|'literal'|'metadata'|'bm25'|'semantic'|'hybrid';passageId?:string;headingPath?:string[];passages?:SearchHit[]};
+export type SearchResult={items:SearchHit[];indexMayLag?:boolean;lexicalIndexMayLag?:boolean;semanticIndexMayLag?:boolean;passageCount?:number;documentCount?:number;degraded?:boolean;unavailableChannels?:Array<'bm25'|'literal'|'semantic'>;navigation?:{match:'exact'|'ambiguous'|'missing'}};
 
 export const recordQuery=(id:string)=>queryOptions({queryKey:['record',id],queryFn:()=>record(id)});
 /** The editor pins its base on mount, so a cached record must be refreshed first. */
@@ -54,11 +55,11 @@ export const activityPagesQuery=()=>infiniteQueryOptions({
 });
 
 /** The quick switcher and the search page share this query, so both show the same ranking. */
-export const searchQuery=(query:string,mode:SearchMode='auto',limit=30)=>queryOptions({
- queryKey:['search',query,mode,limit],
+export const searchQuery=(query:string,mode:SearchMode='auto',limit=30,granularity?:SearchGranularity)=>queryOptions({
+ queryKey:['search',query,mode,limit,granularity],
  queryFn:async({signal})=>{
-  const run=(m:SearchMode)=>api<SearchResult>('/search?'+queryString({query,mode:m,limit}),{signal});
-  if(mode!=='auto')return run(mode);
+  const run=(m:SearchMode)=>api<SearchResult>('/search?'+queryString({query,mode:m,limit,granularity}),{signal});
+  if(mode!=='auto'||granularity)return run(mode);
   // Semantic search depends on Workers AI; when it is unavailable, keyword results still answer.
   try{return await run('auto');}catch(error){if(signal.aborted)throw error;return {...(await run('literal')),degraded:true};}
  },
@@ -69,6 +70,7 @@ export const searchModes:Array<{value:SearchMode;label:string;hint:string}>=[
  {value:'auto',label:'智能',hint:'关键词与语义结合'},
  {value:'literal',label:'关键词',hint:'标题与正文中的精确文本'},
  {value:'metadata',label:'名称',hint:'只匹配名称与描述'},
+ {value:'lexical',label:'全文',hint:'按词项相关度检索原文'},
  {value:'semantic',label:'语义',hint:'按含义查找相关片段'}
 ];
-export const isSearchMode=(value:unknown):value is SearchMode=>typeof value==='string'&&['auto','literal','metadata','semantic','hybrid'].includes(value);
+export const isSearchMode=(value:unknown):value is SearchMode=>typeof value==='string'&&['auto','literal','metadata','semantic','hybrid','lexical'].includes(value);

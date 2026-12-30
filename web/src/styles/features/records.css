@@ -600,3 +600,6 @@
     margin-top: 10px;
   }
 }
+.record-evidence { margin-block: 16px; min-width: 0; }
+.record-evidence h2 { margin-block: 0 8px; font-size: var(--rk-font-body); }
+.record-evidence pre { margin: 0; max-block-size: 28rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }

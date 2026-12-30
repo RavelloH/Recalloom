@@ -10,6 +10,7 @@ import {embed, EMBEDDING_MODEL} from '../../src/indexing.js';
 import {paragraphChunkSpans} from '../../src/search-ranking.js';
 import {memoryFixture} from '../../test/memory-fixture.js';
 import {baseline, cases, documentIds, documents, folders, type DocumentKey, type SearchCase} from './corpus.js';
+import {enqueueLexicalBackfill,processLexicalIndex} from '../../src/search-lexical-index.js';
 
 const {values:options} = parseArgs({options:{
   cloud:{type:'boolean'}, validate:{type:'boolean'}, output:{type:'string'},
@@ -17,9 +18,13 @@ const {values:options} = parseArgs({options:{
   split:{type:'string'},
   cases:{type:'string'},
   granularity:{type:'string'},
+  'with-lexical-index':{type:'boolean'},
+  exact:{type:'boolean'},
+  cache:{type:'string'},
 }});
 assert.ok(!options.split || ['tune','locked'].includes(options.split));
 assert.ok(!options.granularity || ['document','passage','grouped'].includes(options.granularity));
+assert.ok(!options.exact||options.cloud,'Exact comparison requires cloud Gemma embeddings');
 const checksum = (text:string)=>createHash('sha256').update(text).digest('hex');
 const snapshot = (path:string)=>execFileSync('git',['show',`${baseline}:${path}`],{encoding:'utf8'});
 const revisionOf = (id:string)=>corpus.get(id)?.revision;
@@ -43,7 +48,8 @@ if(options.validate){
 }
 
 type Hit={id:string; revision:number; source:string; score:number; snippet:string; lineStart?:number; lineEnd?:number;
-  sourceStart?:number; sourceEnd?:number; passageId?:string; passages?:Hit[]};
+  sourceStart?:number; sourceEnd?:number; passageId?:string; passages?:Hit[];
+  snippetContext?:{start:number;end:number;prefix?:string}};
 type Trace={embeddingCalls:number;embeddingInputs:number;vectorCalls:number;d1Queries:number;vectorRanks:Array<{id:string;score:number}>};
 const trace=():Trace=>({embeddingCalls:0,embeddingInputs:0,vectorCalls:0,d1Queries:0,vectorRanks:[]});
 const sqlFixture=memoryFixture();
@@ -88,16 +94,41 @@ const account=process.env.CLOUDFLARE_ACCOUNT_ID??(accounts.length===1?accounts[0
 if(options.cloud) assert.ok(account,'Select a single Cloudflare account with CLOUDFLARE_ACCOUNT_ID');
 const vzRoute=`/accounts/${account}/vectorize/v2/indexes/${index}`;
 const vectors:string[]=[];
+const pool:Array<{id:string;values:number[];metadata:Chunk['metadata']}>=[];
+const embeddingCache=new Map<string,number[]>();
+if(options.cache){
+  try{
+    for(const [key,value] of Object.entries(JSON.parse(readFileSync(options.cache,'utf8')) as Record<string,number[]>))
+      embeddingCache.set(key,value);
+  }catch(error){
+    if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
+  }
+}
+function cosine(a:number[],b:number[]){
+  let dot=0,x=0,y=0;
+  for(let i=0;i<a.length;i++){dot+=a[i]!*b[i]!;x+=a[i]!**2;y+=b[i]!**2;}
+  return dot/Math.sqrt(x*y);
+}
 const env = {DB:db,
   AI:{async run(model:string, input:{input:string[];dimensions:number}){
     calls.embeddingCalls++;
     calls.embeddingInputs+=input.input.length;
     assert.equal(model,EMBEDDING_MODEL);
-    return cf('/accounts/'+account+'/ai/run/'+model,input);
+    const keys=input.input.map(text=>checksum(model+'\n'+text));
+    const missing=keys.flatMap((key,index)=>embeddingCache.has(key)?[]:[{key,text:input.input[index]!}]);
+    if(missing.length){
+      const actual=await cf<{data:Array<{embedding:number[]}>}>('/accounts/'+account+'/ai/run/'+model,{...input,input:missing.map(item=>item.text)});
+      assert.equal(actual.data.length,missing.length);
+      for(const [index,item] of missing.entries())embeddingCache.set(item.key,actual.data[index]!.embedding);
+    }
+    return {data:keys.map(key=>({embedding:embeddingCache.get(key)!}))};
   }},
   VECTORIZE:{async query(vector:number[], config:VectorizeQueryOptions){
     calls.vectorCalls++;
-    const result=await cf<{matches:Array<{id:string;score:number}>}>(vzRoute+'/query',{...config,vector,namespace});
+    const result=options.exact?{matches:pool.map(({id,values,metadata})=>({
+      id,score:cosine(vector,values),...(config.returnMetadata==='all'?{metadata}:{})
+    })).sort((a,b)=>b.score-a.score||a.id.localeCompare(b.id)).slice(0,config.topK)}
+      :await cf<{matches:Array<{id:string;score:number}>}>(vzRoute+'/query',{...config,vector,namespace});
     calls.vectorRanks=result.matches.map(({id, score})=>({id,score}));
     return result;
   }},
@@ -125,6 +156,13 @@ for(const [id, doc] of corpus){
     published.run(vectorId,id,indexedRevision,ordinal,span.text,start,end);
     chunks.push({id:vectorId,input:'title: '+name.replace(/\.md$/i,'')+' | text: '+span.text,
       metadata:{record_id:id,revision:indexedRevision,chunk_index:ordinal}});
+  }
+}
+if(options['with-lexical-index']){
+  await enqueueLexicalBackfill(sqlFixture.env,30);
+  while(sqlFixture.count('search_lexical_jobs')){
+    const tick=await processLexicalIndex(sqlFixture.env,3);
+    assert.ok(tick.advanced && !tick.failures,'Lexical benchmark setup stalled');
   }
 }
 
@@ -156,8 +194,14 @@ function score(test:SearchCase, hits:Hit[]) {
       const normalized=hit.snippet.replace(/\r\n|\r/g,'\n').trim();
       const validSpan=hit.sourceStart===undefined || (Number.isInteger(hit.sourceStart) &&
         hit.sourceStart>=0 && hit.sourceEnd!==undefined && hit.sourceEnd>hit.sourceStart && hit.sourceEnd<=doc.body.length &&
-        1+doc.body.slice(0,hit.sourceStart).split(/\r\n|\r|\n/).length-1===hit.lineStart);
-      if(validSpan && hit.lineStart>=1 && hit.lineEnd<=lines.length && normalized && available.includes(normalized)) located++;
+        doc.body.slice(0,hit.sourceStart).split(/\r\n|\r|\n/).length===hit.lineStart &&
+        doc.body.slice(0,hit.sourceEnd-1).split(/\r\n|\r|\n/).length===hit.lineEnd);
+      const context=hit.snippetContext;
+      const validSnippet=context?context.start>=0 && context.end<=doc.body.length &&
+        hit.snippet===(context.prefix??'')+doc.body.slice(context.start,context.end) &&
+        (!context.prefix || doc.body.slice(0,context.start).replace(/\r\n|\r/g,'\n').includes(context.prefix))
+        :available.includes(normalized);
+      if(validSpan && hit.lineStart>=1 && hit.lineEnd<=lines.length && normalized && validSnippet) located++;
       else invalid++;
     }
     const matches = stale ? [] : test.evidence.flatMap((judg,index)=>{
@@ -187,19 +231,30 @@ function score(test:SearchCase, hits:Hit[]) {
 const entries=[];
 try {
   if(options.cloud){
-    const remote=await cf<{name:string;config:{dimensions:number}}>(vzRoute);
-    assert.equal(remote.name,index);
-    assert.equal(remote.config.dimensions,512);
+    if(!options.exact){
+      const remote=await cf<{name:string;config:{dimensions:number}}>(vzRoute);
+      assert.equal(remote.name,index);
+      assert.equal(remote.config.dimensions,512);
+    }
     for(let i=0;i<chunks.length;i+=8){
       const batch=chunks.slice(i,i+8);
       const embedded=await embed(env,batch.map(chunk=>chunk.input));
+      if(options.exact){
+        pool.push(...batch.map(({id,metadata},j)=>({id,metadata,values:embedded[j]!})));
+        continue;
+      }
       // Keep the list before the write. A successful upload can precede a network timeout.
       vectors.push(...batch.map(chunk=>chunk.id));
       await cf(vzRoute+'/upsert',batch.map(({id,metadata},j)=>JSON.stringify({id,metadata,namespace,values:embedded[j]})).join('\n'),true);
     }
+    if(options.exact){
+      const prompts=suite.filter(test=>test.query.trim() && !['literal','metadata'].includes(test.mode))
+        .map(test=>'task: search result | query: '+test.query.trim());
+      for(let i=0;i<prompts.length;i+=8)await embed(env,prompts.slice(i,i+8));
+    }
     const [probe]=await embed(env,['task: search result | query: Kestrel snapshots']);
     let ready=false;
-    for(let i=0;i<45;i++){
+    for(let i=0;i<65;i++){
       const all=await env.VECTORIZE.query(probe!,{topK:50,returnMetadata:'all'});
       const idOnly=await env.VECTORIZE.query(probe!,{topK:100,returnMetadata:'none'});
       ready=all.matches.length===Math.min(50,chunks.length) && idOnly.matches.length===Math.min(100,chunks.length);
@@ -208,7 +263,8 @@ try {
           first50Overlap:all.matches.filter(match=>idOnly.matches.slice(0,50).some(candidate=>match.id===candidate.id)).length}));
         break;
       }
-      await new Promise(resolve=>setTimeout(resolve,2000));
+      if(i%10===0)console.error(JSON.stringify({annReady:false,full:all.matches.length,idOnly:idOnly.matches.length,attempt:i+1}));
+      await new Promise(resolve=>setTimeout(resolve,3000));
     }
     assert.ok(ready,'Isolated ANN did not return the seeded candidate counts before the deadline');
   }
@@ -263,7 +319,8 @@ try {
   const report={
     base:baseline,implementation:options.implementation,granularity:options.granularity??'implicit document',
     model:options.cloud?EMBEDDING_MODEL:null,
-    environment:options.cloud?'Node + local SQLite + isolated Vectorize and Workers AI REST':'Node + local SQLite (lexical subset)',
+    environment:options.exact?'Node + local SQLite + fixed Gemma embeddings and exact cosine':
+      options.cloud?'Node + local SQLite + isolated Vectorize and Workers AI REST':'Node + local SQLite (lexical subset)',
     corpusHashes:[...corpus].map(([id, doc])=>({id,revision:doc.revision,sha256:checksum(doc.body)})),
     labelsHash:checksum(readFileSync(new URL('./corpus.ts',import.meta.url),'utf8').replace(/\r\n/g,'\n')),
     setup,summaries,entries,
@@ -271,6 +328,7 @@ try {
   if(options.output) writeFileSync(options.output,JSON.stringify(report,null,2)+'\n');
   console.log(JSON.stringify({base:baseline,summaries},null,2));
 }finally{
+  if(options.cache)writeFileSync(options.cache,JSON.stringify(Object.fromEntries(embeddingCache)));
   for(let i=0;i<vectors.length;i+=20) await cf(vzRoute+'/delete_by_ids',{ids:vectors.slice(i,i+20)});
   sql.close();
 }

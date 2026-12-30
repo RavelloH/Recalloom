@@ -201,6 +201,9 @@ function mergeCandidate(prior:EvidenceCandidate,next:EvidenceCandidate){
   if(next.row.semanticScore!==undefined && (prior.row.semanticScore??-1)<next.row.semanticScore){
     prior.row={...prior.row,semanticScore:next.row.semanticScore,chunkIndex:next.row.chunkIndex};
   }
+  if(next.row.lexicalScore!==undefined && (prior.row.lexicalScore??Infinity)>next.row.lexicalScore){
+    prior.row={...prior.row,lexicalScore:next.row.lexicalScore};
+  }
 }
 
 export function renderPassages(
@@ -223,9 +226,17 @@ export function renderPassages(
     else siblings.push(candidate);
     byDocument.set(candidate.row.id,siblings);
   }
-  const score=(candidate:EvidenceCandidate)=>hybrid
-    ? reciprocalRankFusion(candidate.ranks.literal,candidate.ranks.semantic)
-    : candidate.row.score;
+  const promotesCurrent=/(?:当前|现在|目前|最新|\b(?:current|latest|now)\b)/iu.test(query);
+  const score=(candidate:EvidenceCandidate)=>{
+    if(!hybrid)return candidate.row.score;
+    const {literal,bm25,semantic}=candidate.ranks;
+    const lexical=Math.min(literal??Infinity,bm25??Infinity);
+    const lexicalRank=Number.isFinite(lexical)?lexical:undefined;
+    const combined=reciprocalRankFusion(lexicalRank,semantic);
+    const weakAgreement=lexicalRank!==undefined && lexicalRank>8 && semantic!==undefined && (candidate.row.semanticScore??0)<.73;
+    const ranked=weakAgreement?Math.max(reciprocalRankFusion(lexicalRank),reciprocalRankFusion(undefined,semantic))+.025:combined;
+    return promotesCurrent && candidate.row.status==='superseded'?ranked*.87:ranked;
+  };
   const ranked=[...byDocument.values()].flat().sort((a,b)=>score(b)-score(a)||
     (b.row.semanticScore??0)-(a.row.semanticScore??0)||
     (a.span?.start??0)-(b.span?.start??0)||a.row.id.localeCompare(b.row.id));
@@ -247,8 +258,9 @@ export function renderPassages(
     const lineEnd=location?lineAt(document.content,Math.max(location.start,location.end-1)):undefined;
     if(chars+shown.snippet.length>MAX_TOTAL_CHARS)break;
     chars+=shown.snippet.length;
+    const both=sources.includes('semantic')&&(sources.includes('bm25')||sources.includes('literal'));
     const hit:SearchHit={...rest,...shown,lineStart,lineEnd,status:document.status,
-      score:score(candidate),source:sources.includes('literal')&&sources.includes('semantic')?'hybrid':row.source,
+      score:score(candidate),source:both?'hybrid':row.source,
       path:document.path,headingPath:lineStart===undefined?[]:headingPath(document.content,lineStart),
       matchSources:sources,channelRanks:ranks,evidence,
       ...(location?{sourceStart:location.start,sourceEnd:location.end,
