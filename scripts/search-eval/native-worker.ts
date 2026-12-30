@@ -2,19 +2,23 @@ import {search,type SearchInput} from '../../src/search.js';
 import {processLexicalIndex} from '../../src/search-lexical-index.js';
 import type {Env} from '../../src/types.js';
 import {sha256} from '../../src/version.js';
+import {createMcpHandler} from '@modelcontextprotocol/server';
+import {handleMcpRequest,MCP_MAX_REQUEST_BODY_SIZE} from '../../src/mcp-http.js';
 
 export const scratchTables=[
  'record_contents','records','folders','search_chunks','search_lexical_jobs',
  'search_lexical_publications','search_lexical_chunks','search_lexical_fts',
- 'search_lexical_retired','search_lexical_backfill',
+ 'search_lexical_retired','search_lexical_backfill','web_sessions',
 ] as const;
 
 export function scratchSql(sql:string,prefix:string){
- return sql.replace(/\b(?:search_lexical_[a-z_]+|record_contents|records|folders|search_chunks)\b/g,table=>prefix+table);
+ return sql.replace(/\b(?:search_lexical_[a-z_]+|record_contents|records|folders|search_chunks|web_sessions)\b/g,table=>prefix+table);
 }
 
 type WorkerBinding=Pick<Env,'DB'|'AI'|'VECTORIZE'> & {BENCH_PREFIX:string;BENCH_KEY_HASH:string;BENCH_NAMESPACE:string};
 type BaselineSearch=(env:Env,input:SearchInput)=>Promise<unknown>;
+type NativeRoutes={api:(request:Request,env:Env)=>Response|Promise<Response>;
+ mcp:(env:Env,scopes:string[],actor:string,onWrite?:()=>void,requestedTool?:string)=>ReturnType<typeof import('../../src/mcp.js').createRecalloomServer>};
 
 function sqlStage(sql:string){
  if(sql.includes('AS matchPosition'))return 'literal';
@@ -25,7 +29,7 @@ function sqlStage(sql:string){
  return 'other';
 }
 
-export function nativeSearchWorker(baseline:BaselineSearch,control?:BaselineSearch){
+export function nativeSearchWorker(baseline:BaselineSearch,control?:BaselineSearch,routes?:Record<string,NativeRoutes>){
  let instance:string|undefined,sequence=0;
  return {
   async fetch(request:Request,binding:WorkerBinding){
@@ -35,6 +39,8 @@ export function nativeSearchWorker(baseline:BaselineSearch,control?:BaselineSear
       !/^sv2r_[a-f\d]{12}_$/.test(binding.BENCH_PREFIX)||!/^sv2r-[a-f\d]{12}$/.test(binding.BENCH_NAMESPACE))
     return new Response(null,{status:404});
    const url=new URL(request.url);
+   const route=url.pathname.split('/')[1]!;
+   const protocol=url.pathname.split('/')[2];
    const lean=url.searchParams.get('measure')==='lean';
    const isolation={instance:instance??=crypto.randomUUID(),sequence:++sequence};
    const fault=url.searchParams.get('fault');
@@ -86,7 +92,7 @@ export function nativeSearchWorker(baseline:BaselineSearch,control?:BaselineSear
     },
    };
    const env={
-    DB:db,SEARCH_V2_HYBRID:url.pathname==='/fallback'?'false':undefined,
+    DB:db,MAIN_SECRET:binding.BENCH_KEY_HASH,SEARCH_V2_HYBRID:route==='fallback'?'false':undefined,
     AI:{run(model:string,input:unknown){
      stats.embeddingCalls++;
      stats.embeddingInputs+=Array.isArray((input as {text?:unknown}).text)?(input as {text:unknown[]}).text.length:1;
@@ -102,6 +108,26 @@ export function nativeSearchWorker(baseline:BaselineSearch,control?:BaselineSear
    } as unknown as Env;
    const start=performance.now();
    try{
+    const handlers=routes?.[route==='fallback'?'candidate':route];
+    if(protocol&&handlers&&(protocol==='api'||protocol==='mcp')){
+     let response:Response;
+     if(protocol==='api'){
+      const input=await request.json<Record<string,string|number|boolean>>();
+      const target=new URL('/api/search',url);
+      for(const [key,value] of Object.entries(input))target.searchParams.set(key,String(value));
+      response=await handlers.api(new Request(target,{headers:{cookie:'__Host-recalloom_session='+auth.slice(7)}}),env);
+     }else{
+      const target=new URL('/mcp',url);
+      const inner=new Request(target,{method:'POST',body:request.body,headers:{'content-type':'application/json',
+       accept:'application/json, text/event-stream','MCP-Protocol-Version':'2025-06-18'}});
+      response=await handleMcpRequest(name=>createMcpHandler(()=>handlers.mcp(env,['notes:read'],'isolated-native-benchmark',undefined,name),
+       {legacy:'stateless',maxRequestBodySize:MCP_MAX_REQUEST_BODY_SIZE}),inner);
+     }
+     const body=await response.arrayBuffer();
+     const headers=new Headers(response.headers);
+     headers.set('x-bench-meta',JSON.stringify({stats,isolation,wallMs:performance.now()-start}));
+     return new Response(body,{status:response.status,headers});
+    }
     const input=await request.json<SearchInput>();
     if(url.pathname==='/index')return Response.json({result:await processLexicalIndex(env,3),stats,isolation,wallMs:performance.now()-start});
     let result:unknown;

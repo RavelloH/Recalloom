@@ -3,6 +3,7 @@ import {existsSync,readFileSync,writeFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {lexicalProjection,lexicalMatch} from '../../src/search-lexical-tokens.js';
 import {paragraphChunkSpans} from '../../src/search-ranking.js';
+import {webHmacHex} from '../../src/web-keys.js';
 import {scratchSql,scratchTables} from './native-worker.js';
 
 // This harness never provisions resources. It runs only against named RC1
@@ -12,10 +13,11 @@ const longOnly=process.argv.includes('--long-only');
 const resume=process.argv.includes('--resume');
 const longPairs=longOnly||process.argv.includes('--long-pairs');
 const wrapperControl=process.argv.includes('--wrapping-control');
+const release=process.argv.includes('--release');
 const lean=process.argv.includes('--lean');
 const naturalOnly=wrapperControl||process.argv.includes('--natural-only');
 const selectedSizes=process.argv.find(arg=>arg.startsWith('--sizes='))?.slice(8).split(',').map(Number)??[12,120,480];
-assert.ok(selectedSizes.length&&selectedSizes.every((size,index)=>[12,120,480].includes(size)&&(index===0||size>selectedSizes[index-1]!)));
+assert.ok(selectedSizes.length&&selectedSizes.every((size,index)=>[12,120,480,1000].includes(size)&&(index===0||size>selectedSizes[index-1]!)));
 const requestLimit=Number(process.argv.find(arg=>arg.startsWith('--limit='))?.slice(8)??5);
 assert.ok([5,10,30].includes(requestLimit));
 const closure=process.argv.includes('--closure');
@@ -65,19 +67,28 @@ interface Stats{queries:number;rowsRead:number;rowsWritten:number;d1Ms:number;em
 interface Invocation{result:{count:number;results:Array<{id:string;sourceStart?:number;sourceEnd?:number;snippet?:string}>;sourceCodeUnits?:number;
   published?:number;advanced?:number;failures?:number;degraded?:boolean;unavailableChannels?:string[]};stats:Stats;wallMs:number;clientMs:number;
   isolation:{instance:string;sequence:number};sentAt:number;rayId?:string}
-async function native(route:string,query:Record<string,unknown>,details=false,origin=base):Promise<Invocation>{
+type Protocol='api'|'mcp';
+async function native(route:string,query:Record<string,unknown>,details=false,origin=base,protocol?:Protocol):Promise<Invocation>{
  const start=performance.now();
  const sentAt=Date.now();
- const endpoint=wrapperControl?(route==='baseline'?'control?measure=lean':'control'):
+ const endpoint=protocol?route+'/'+protocol+(details?'':'?measure=lean'):wrapperControl?(route==='baseline'?'control?measure=lean':'control'):
   route==='controlDetailed'?'control':route+(lean&&!details&&!route.includes('?')?'?measure=lean':'');
  const response=await fetch(origin+'/'+endpoint,{
   method:'POST',headers:{authorization:'Bearer '+key,'content-type':'application/json'},
-  body:JSON.stringify(query),signal:AbortSignal.timeout(20000),
+  body:JSON.stringify(protocol==='mcp'?{jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'search',arguments:query}}:query),signal:AbortSignal.timeout(20000),
  });
  if(!response.ok)throw Error(route+' HTTP '+response.status+' '+(await response.text()).slice(0,400));
- const result=await response.json() as Invocation;
  const rayId=response.headers.get('x-bench-ray')??response.headers.get('cf-ray')??undefined;
- return {...result,clientMs:performance.now()-start,sentAt,rayId};
+ const raw=await response.text();
+ const data=protocol==='mcp'?raw.split(/\r?\n/).find(line=>line.startsWith('data:'))?.slice(5)??raw:raw;
+ const value=JSON.parse(data) as Partial<Invocation>&{items?:Invocation['result']['results'];count?:number;
+  result?:{structuredContent?:{result?:{items:Invocation['result']['results'];count:number}};isError?:boolean}};
+ if(!protocol)return {...value as Invocation,clientMs:performance.now()-start,sentAt,rayId};
+ const payload=protocol==='api'?value:value.result?.structuredContent?.result;
+ if(!payload||!Array.isArray(payload.items)||value.result?.isError)throw Error(protocol+' search failed '+JSON.stringify(value).slice(0,300));
+ const meta=JSON.parse(response.headers.get('x-bench-meta')??'null');
+ assert.ok(meta?.stats);
+ return {...meta,result:{...payload,results:payload.items},clientMs:performance.now()-start,sentAt,rayId};
 }
 
 const idFor=(i:number)=>'a9010000-1234-4abc-8abc-'+i.toString(16).padStart(12,'0');
@@ -106,12 +117,15 @@ const queries=[
  '闸门维护完成后钥匙交给谁？','值班交接时应该核对哪些清单和联系人？','食品温度应当测量容器的哪个位置？',
 ];
 const subjects=['operations','safety','materials','training','indoor station','outdoor station','backup','vendor handover','inspection','weather','repair','evening shift'];
-const seeded=Array.from({length:480},(_,i)=>{
+const folderId=idFor(9000);
+const seeded=Array.from({length:Math.max(...selectedSizes)},(_,i)=>{
  const [topic,primary,followUp]=topics[i%topics.length]!;
  const subject=subjects[Math.floor(i/topics.length)%subjects.length]!;
  const lines=Array.from({length:22+(i%15)},(_,j)=>`${j+1}. ${subjects[(i+j*3)%subjects.length]} ${j%2===0?primary:followUp}`);
  const structured=i===0?'\n\nDeployment commit deadbeef. Routes /submit and /api/collect. Identifier session_id. Ｓｅｓｓｉｏｎ_ｉｄ.':'';
- return {id:idFor(i),name:`${topic} ${subject} ${i}.md`,content:`# ${topic}\r\n\r\n${primary}${structured}\n\n## ${subject}\n\n${lines.join('\n')}`};
+ const extra=release&&i%83===8?('\n\n补充记录。'+primary).repeat(230):'';
+ return {id:idFor(i),name:`${topic} ${subject} ${i}.md`,content:`# ${topic}\r\n\r\n${primary}${structured}\n\n## ${subject}\n\n${lines.join('\n')}${extra}`,
+  folder:release&&i%5===0?folderId:null,pending:release&&i>=480&&i%47===0,legacy:release&&i%19===0};
 });
 const requestSet=[
  ...queries.map(query=>({query,mode:'auto'})),
@@ -127,6 +141,9 @@ const concurrent:Array<{version:string;batchClientMs:number;samples:Invocation[]
 const explains:Array<Record<string,unknown>>=[];
 let longIndex:Record<string,unknown>|undefined;
 const checks:Record<string,unknown>={};
+type ReleaseSample={size:number;cohort:string;route:string;protocol:Protocol;round:number;limit:'default'|30;query:string;
+ sentAt:number;sample?:Omit<Invocation,'result'>;count?:number;error?:string};
+const releaseSamples:ReleaseSample[]=[];
 let databaseSizeBefore=(await single('SELECT 1')).meta.size_after;
 let seed=0x5e2f2042;
 function shuffle<T>(items:readonly T[]){
@@ -142,25 +159,25 @@ function shuffle<T>(items:readonly T[]){
 async function insert(documents:typeof seeded){
  for(let i=0;i<documents.length;i+=16){
   const part=documents.slice(i,i+16);
-  const raw=JSON.stringify(part.map(({id,name,content})=>({
-   id,name,content,title:lexicalProjection(name),chunks:paragraphChunkSpans(name+'\n'+content).map(({text,start,end})=>({
+  const raw=JSON.stringify(part.map(({id,name,content,folder,pending})=>({
+   id,name,content,folder,pending,title:lexicalProjection(name),chunks:paragraphChunkSpans(name+'\n'+content).map(({text,start,end})=>({
     body:lexicalProjection(text),start:Math.max(0,start-name.length-1),end:Math.max(0,end-name.length-1),
    })),
   })));
   await batch([
-   q(`INSERT INTO records(id,name,kind,status,description,updated_at)
-     SELECT value->>'id',value->>'name','document','active','','2026-12-30' FROM json_each(?)`,[raw]),
+   q(`INSERT INTO records(id,name,kind,status,description,updated_at,folder_id)
+     SELECT value->>'id',value->>'name','document','active','','2026-12-30', value->>'folder' FROM json_each(?)`,[raw]),
    q(`INSERT INTO record_contents(record_id,content,revision) SELECT value->>'id',value->>'content',1 FROM json_each(?)`,[raw]),
    q(`INSERT INTO search_lexical_chunks(record_id,generation,ordinal,source_start,source_end)
      SELECT d.value->>'id',j.generation,c.key,c.value->>'start',c.value->>'end' FROM json_each(?) d
-     JOIN search_lexical_jobs j ON j.record_id=d.value->>'id' JOIN json_each(d.value,'$.chunks') c`,[raw]),
+     JOIN search_lexical_jobs j ON j.record_id=d.value->>'id' JOIN json_each(d.value,'$.chunks') c WHERE d.value->>'pending'=0`,[raw]),
    q(`INSERT INTO search_lexical_fts(rowid,title,body)
      SELECT l.id,d.value->>'title',c.value->>'body' FROM json_each(?) d JOIN search_lexical_chunks l ON l.record_id=d.value->>'id'
      JOIN json_each(d.value,'$.chunks') c ON c.key=l.ordinal`,[raw]),
    q(`INSERT INTO search_lexical_publications(record_id,revision,name,generation,projection)
      SELECT j.record_id,j.revision,j.name,j.generation,j.projection FROM search_lexical_jobs j
-     JOIN json_each(?) ON j.record_id=value->>'id'`,[raw]),
-   q(`DELETE FROM search_lexical_jobs WHERE record_id IN (SELECT value->>'id' FROM json_each(?))`,[raw]),
+     JOIN json_each(?) ON j.record_id=value->>'id' WHERE value->>'pending'=0`,[raw]),
+   q(`DELETE FROM search_lexical_jobs WHERE record_id IN (SELECT value->>'id' FROM json_each(?) WHERE value->>'pending'=0)`,[raw]),
   ]);
  }
 }
@@ -168,8 +185,9 @@ async function insert(documents:typeof seeded){
 const population:Array<{size:number;vectors:number;d1SizeBytes:number}>=[];
 let seedEmbeddingCalls=0,vectorPolls=0;
 async function seedVectors(documents:typeof seeded){
- const source=documents.flatMap(({id,name,content})=>paragraphChunkSpans(name+'\n'+content).map(({text,start,end},ordinal)=>({
-  id:namespace+'-'+id.slice(-12)+'-'+ordinal,recordId:id,ordinal,name,text,start:Math.max(0,start-name.length-1),end:end-name.length-1,
+ const source=documents.flatMap(({id,name,content,legacy})=>paragraphChunkSpans(name+'\n'+content).map(({text,start,end},ordinal)=>({
+  id:namespace+'-'+id.slice(-12)+'-'+ordinal,recordId:id,ordinal,name,text,
+  start:legacy?null:Math.max(0,start-name.length-1),end:legacy?null:end-name.length-1,
  })));
  const upserts:string[]=[];
  for(let i=0;i<source.length;i+=48){
@@ -193,8 +211,9 @@ async function seedVectors(documents:typeof seeded){
  // Submit one mutation per population increment. Polling each short model
  // batch would measure the index's serial mutation queue instead of search.
  registered.push(...source.map(row=>row.id));
- await cloud(vectorRoute+'/upsert',upserts.join('\n')+'\n',true);
- const samples=source.filter((_,n)=>n%48===0||n===source.length-1).map(row=>row.id);
+ for(let i=0;i<upserts.length;i+=750)await cloud(vectorRoute+'/upsert',upserts.slice(i,i+750).join('\n')+'\n',true);
+ const sampleStep=Math.ceil(source.length/18);
+ const samples=source.filter((_,n)=>n%sampleStep===0||n===source.length-1).map(row=>row.id);
  assert.ok(samples.length>0&&samples.length<=20);
  for(let i=0;i<150;i++){
   vectorPolls++;
@@ -210,11 +229,11 @@ const scratchCount=(await single("SELECT count(*) AS n FROM sqlite_schema WHERE 
 assert.ok(resume||scratchCount===0);
 const checkpoint=resume?JSON.parse(readFileSync(output+'.partial','utf8')) as {
  population:typeof population;measurements:typeof measurements;registeredIds:string[];explains?:typeof explains;databaseSizeBefore?:number;
- seed?:number;seedEmbeddingCalls?:number;vectorPolls?:number;prefix?:string;
+ seed?:number;seedEmbeddingCalls?:number;vectorPolls?:number;prefix?:string;releaseSamples?:ReleaseSample[];
 }:undefined;
 if(checkpoint){
  assert.ok(checkpoint.prefix===prefix||checkpoint.registeredIds.every(id=>id.startsWith(namespace+'-')));
- assert.ok(checkpoint.measurements.length>0);
+ assert.ok(checkpoint.measurements.length>0||checkpoint.releaseSamples?.length);
  population.push(...checkpoint.population);
  measurements.push(...checkpoint.measurements);
  explains.push(...(checkpoint.explains??[]));
@@ -222,11 +241,85 @@ if(checkpoint){
  seed=checkpoint.seed??seed;
  seedEmbeddingCalls=checkpoint.seedEmbeddingCalls??0;
  vectorPolls=checkpoint.vectorPolls??0;
+ releaseSamples.push(...(checkpoint.releaseSamples??[]));
  if(existsSync(output+'.diagnostics')){
   const prior=JSON.parse(readFileSync(output+'.diagnostics','utf8')) as {diagnostics:typeof diagnostics;capped:typeof capped};
   diagnostics.push(...prior.diagnostics);
   capped.push(...prior.capped);
  }
+}
+async function releaseProfile(size:number){
+ const run=async(cohort:string,route:string,protocol:Protocol,round:number,limit:'default'|30,query:string,
+    options:Record<string,unknown>={})=>{
+  const input={query,...(limit==='default'?{}:{limit}),...options};
+  const started:ReleaseSample={size,cohort,route,protocol,round,limit,query,sentAt:Date.now()};
+  try{
+   const {result,...sample}=await native(route,input,cohort==='diagnostic',
+    cohort==='capped'?`http://127.0.0.1:${cappedPort}`:base,protocol);
+   releaseSamples.push({...started,sentAt:sample.sentAt,sample,count:result.count});
+  }catch(error){releaseSamples.push({...started,error:String(error)});}
+ };
+ const save=()=>writeFileSync(output+'.partial',JSON.stringify({prefix,population,measurements,releaseSamples,
+  registeredIds:registered,explains,databaseSizeBefore,seed,seedEmbeddingCalls,vectorPolls},null,2));
+ const successfulPreflight=releaseSamples.filter(sample=>sample.cohort==='preflight'&&sample.count);
+ if(successfulPreflight.length<6){
+  for(const route of ['baseline','candidate','control']){
+   for(const protocol of ['api','mcp'] as const)await run('preflight',route,protocol,0,'default','deadbeef');
+  }
+  save();
+  const latest=releaseSamples.slice(-6);
+  assert.ok(latest.every(sample=>sample.count),JSON.stringify(latest.map(({route,protocol,count,error})=>({route,protocol,count,error}))));
+ }
+ for(let round=0;round<9;round++){
+  for(const limit of shuffle(['default',30] as const)){
+   const order=shuffle(queries);
+   for(let i=0;i<order.length;i+=3){
+    const jobs=order.slice(i,i+3).map(query=>({query,routes:shuffle(['baseline','candidate'])}));
+    await Promise.all(jobs.map(async({query,routes})=>{
+     for(const route of routes)await run('primary',route,'api',round,limit,query);
+    }));
+   }
+  }
+  save();
+  console.log(JSON.stringify({releaseSize:size,round:round+1,requests:releaseSamples.length}));
+ }
+ if(size===1000){
+  for(const limit of ['default',30] as const){
+   const order=shuffle(queries);
+   for(let i=0;i<order.length;i+=3){
+    const jobs=order.slice(i,i+3).map(query=>({query,routes:shuffle(['control','candidate'])}));
+    await Promise.all(jobs.map(async({query,routes})=>{
+     for(const route of routes){
+      await run('diagnostic',route,'api',0,limit,query);
+      await run('scoped-legacy',route,'api',0,limit,query,{folderId});
+     }
+    }));
+   }
+  }
+  for(const route of ['control','candidate']){
+   for(let i=0;i<6;i++)await run('long-ann',route,'api',i,'default',topics[8]![0],{mode:'semantic',minScore:.45});
+  }
+ }
+ if(cappedPort){
+  const duration=size===1000?360_000:90_000;
+  const started=Date.now();
+  const slots=Math.ceil(duration/5000);
+  for(let i=0;i<slots;i++){
+   const order=shuffle(queries);
+   const jobs=[{query:order[0]!,limit:'default' as const},{query:order[1]!,limit:30 as const}];
+   await Promise.all(jobs.map(async({query,limit},slot)=>{
+    const protocol=(i+slot)%2===0?'api':'mcp';
+    for(const route of shuffle(['baseline','candidate']))await run('capped',route,protocol,i,limit,query);
+   }));
+   if(i%6===5){save();console.log(JSON.stringify({releaseSize:size,cappedSlots:i+1,elapsedMs:Date.now()-started}));}
+   const wait=started+(i+1)*5000-Date.now();
+   if(wait>0)await new Promise(resolve=>setTimeout(resolve,wait));
+  }
+  if(size===1000)for(const protocol of ['api','mcp'] as const){
+   await Promise.all(queries.map((query,i)=>run('rollback','fallback',protocol,i,'default',query)));
+  }
+ }
+ save();
 }
 try{
  if(!scratchCount){
@@ -237,7 +330,14 @@ try{
   CREATE TABLE record_contents(record_id TEXT PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,content TEXT NOT NULL,revision INTEGER NOT NULL);
   CREATE TABLE search_chunks(chunk_id TEXT PRIMARY KEY,record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
     revision INTEGER NOT NULL,chunk_index INTEGER NOT NULL,content TEXT NOT NULL,source_start INTEGER,source_end INTEGER);
+  CREATE TABLE web_sessions(id TEXT PRIMARY KEY,token_hash TEXT NOT NULL UNIQUE,created_at INTEGER NOT NULL,last_seen_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,user_agent_hint TEXT NOT NULL,revoked_at INTEGER);
  `);
+  if(release){
+   const now=Date.now();
+   await single('INSERT INTO web_sessions VALUES(?,?,?,?,?,?,NULL)',['isolated-native',await webHmacHex(keyHash,'session',key),now,now,now+30*86400_000,'benchmark']);
+   await single("INSERT INTO folders(id,name) VALUES(?,'Synthetic scope')",[folderId]);
+  }
   for(const migration of ['0047_search_lexical.sql','0048_lexical_resume.sql']){
    await single(readFileSync('migrations/'+migration,'utf8'));
   }
@@ -271,6 +371,10 @@ try{
    }
   }
   if(!population.some(item=>item.size===size))population.push({size,vectors:registered.length,d1SizeBytes:(await single('SELECT 1')).meta.size_after});
+  if(release){
+   if(!releaseSamples.some(sample=>sample.size===size&&sample.cohort==='primary'&&sample.round===8))await releaseProfile(size);
+   continue;
+  }
   const legacy=await single(`EXPLAIN QUERY PLAN SELECT r.id FROM records r
    JOIN record_contents c ON c.record_id=r.id WHERE instr(lower(c.content),lower(?))>0 ORDER BY r.updated_at DESC LIMIT 30`,
    ['Galena relay reset switch']);
@@ -331,7 +435,10 @@ try{
    writeFileSync(output+'.diagnostics',JSON.stringify({diagnostics,capped},null,2));
   }
  }
- if(naturalOnly){
+ if(release){
+  writeFileSync(output,JSON.stringify({population,releaseSamples,registeredIds:registered,seedEmbeddingCalls,vectorPolls,
+   d1SharedSizeBefore:databaseSizeBefore,d1SharedSizeAfter:(await single('SELECT 1')).meta.size_after},null,2));
+ }else if(naturalOnly){
   const storage=(await single('SELECT 1')).meta.size_after;
   writeFileSync(output,JSON.stringify({population,explains,measurements,diagnostics,capped,registeredIds:registered,wrapperControl,lean,requestLimit,
    d1SharedSizeBefore:databaseSizeBefore,d1SharedSizeAfter:storage},null,2));
