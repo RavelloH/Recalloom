@@ -9,7 +9,7 @@ import {documentCollectionScope} from './collection-filters.js';
 import type {DocumentCollectionRule} from './collection-model.js';
 import {isFullUuid,isShortIdRef} from './short-id.js';
 import {resolvePath} from './storage/folders.js';
-import {recordPaths} from './record-paths.js';
+import {loadPassageSources} from './search-source.js';
 import {renderPassages,searchGranularities,type SearchCandidate,type SearchGranularity,type SearchHit} from './search-passage.js';
 import {searchLexical} from './search-lexical.js';
 import {workersAiReranker} from './search-rerank.js';
@@ -31,10 +31,9 @@ type SearchResult={
   rerankState?:'applied'|'unavailable';
   lexicalIndexMayLag?:boolean;semanticIndexMayLag?:boolean;
   semanticExpansionUnavailable?:true;
+  partialResults?:{sourceBudget?:true;snippetBudget?:true};
   navigation?:{match:'exact'|'ambiguous'|'missing';candidateCount?:number};
 };
-type Original=SearchDocument&{id:string;status:string;folderName?:string|null;path?:string};
-const MAX_SOURCE_READ_BYTES=4*1024*1024;
 
 export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
   const query=input.query.trim(),mode=input.mode??'auto',limit=input.limit??10;
@@ -62,7 +61,7 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
       const originals=(await env.DB.prepare("SELECT r.id,r.name,c.revision,c.content FROM records r JOIN record_contents c ON c.record_id=r.id WHERE r.status<>'archived' AND r.id IN ("+missing.map(()=>'?').join(',')+")").bind(...missing.map(row=>row.id)).all()).results as Array<SearchDocument&{id:string}>;
       for(const document of originals)documents.set(document.id,document);
     }
-    return rows.flatMap(({sourceText,folderName,sourceSpan,...row})=>{
+    return rows.flatMap(({sourceText,folderName,sourceSpan,matchPosition,...row})=>{
       const document=documents.get(row.id);
       if((document&&document.revision!==row.revision)||(missing.some(candidate=>candidate.id===row.id)&&!document))return [];
       return [{...row,...(input.includeFolderName?{folderName:folderName??null}:{}),...searchExcerpt(query,sourceText,document,row.chunkIndex,sourceSpan)}];
@@ -70,6 +69,7 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
   };
   const semanticCandidates:SearchRow[]=[];
   let semanticExpansionUnavailable=false;
+  let expandSemantic:(()=>Promise<boolean>)|undefined;
   const filterSql=["r.status != 'archived'"];
   const bind:(string|number)[]=[];
   if(input.collectionRule){
@@ -87,24 +87,8 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
   const scope=filterSql.join(' AND ');
   const resultFor=(results:SearchHit[],indexMayLag:boolean):SearchResult=>({results,count:results.length,mode,indexMayLag});
   const passages=async(rows:SearchRow[],indexMayLag:boolean,hybrid=false,rerankRequested=false):Promise<SearchResult>=>{
-    const budget=Math.min(60,Math.max(12,limit*2));
-    const ids=[...new Set(rows.map(row=>row.id))].slice(0,budget);
-    const current=new Map<string,Original>();
-    if(ids.length){
-      const originals=(await env.DB.prepare(
-        `WITH bounded AS (
-          SELECT r.id,r.name,r.status,c.revision,r.folder_id,
-            sum(length(CAST(c.content AS BLOB))) OVER (ORDER BY CAST(j.key AS INTEGER)) AS bytes
-          FROM json_each(?) j JOIN records r ON r.id=j.value JOIN record_contents c ON c.record_id=r.id
-          WHERE ${scope}
-        )
-        SELECT b.id,b.name,b.status,b.revision,c.content,f.name AS folderName FROM bounded b
-        JOIN record_contents c ON c.record_id=b.id LEFT JOIN folders f ON f.id=b.folder_id WHERE b.bytes<=?`
-      ).bind(JSON.stringify(ids),...bind,MAX_SOURCE_READ_BYTES).all<Original>()).results;
-      const paths=await recordPaths(env,originals.map(row=>row.id));
-      for(const row of originals)current.set(row.id,{...row,path:paths.get(row.id)});
-    }
-    const rendered=await renderPassages(query,rows,current,granularity,limit,groupLimit,hybrid,input.includeFolderName,
+    const source=await loadPassageSources(env,query,rows,scope,bind);
+    const {truncated:snippetBudget,...rendered}=await renderPassages(query,rows,source.current,granularity,limit,groupLimit,hybrid,input.includeFolderName,
       rerankRequested&&input.rerank?workersAiReranker(env):undefined);
     if(rendered.rerankState){
       const ids=[...new Set(rendered.results.map(hit=>hit.id))];
@@ -117,6 +101,9 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
       rendered.passageCount=rendered.results.reduce((sum,hit)=>sum+(hit.passages?.length??1),0);
     }
     return {...resultFor(rendered.results,indexMayLag),...rendered,granularity,
+      ...(source.truncated||snippetBudget?{degraded:true,partialResults:{
+        ...(source.truncated?{sourceBudget:true}:{}),...(snippetBudget?{snippetBudget:true}:{})
+      }}:{}),
       ...(rendered.rerankState==='unavailable'?{degraded:true,unavailableChannels:['rerank']}:{}),
       ...(granularity==='grouped'?{passagesPerDocument:groupLimit}:{})};
   };
@@ -125,13 +112,14 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
     return {...await passages(lexical.candidates,lexical.indexMayLag,false,true),lexicalIndexMayLag:lexical.indexMayLag};
   }
   if(mixed&&!/[\p{L}\p{N}\p{S}]/u.test(query))return resultFor([],false);
-  if(mixed && (isFullUuid(query)||isShortIdRef(query)||query.startsWith('/'))){
+  const navigationReference=mixed&&(isFullUuid(query)||isShortIdRef(query)||query.startsWith('/'));
+  if(navigationReference){
     let clause:string,params:string[];
     if(query.startsWith('/')){
       let resolved;
       try { resolved=await resolvePath(env,query); }
       catch(error){
-        if(!(error instanceof StorageError)||error.code!=='PATH_NOT_FOUND')throw error;
+        if(!(error instanceof StorageError)||!['PATH_NOT_FOUND','INVALID_VIRTUAL_PATH'].includes(error.code))throw error;
       }
       clause='r.id=?';
       params=[resolved?.kind==='record'?resolved.id!:''];
@@ -147,24 +135,28 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
       clause+' AND '+scope+' ORDER BY r.id LIMIT 31'
     ).bind(...params,...bind).all<Omit<SearchRow,'score'|'source'|'sourceText'>>()).results;
     const rows=matches.map(row=>({...row,score:1,source:'exact' as const,sourceText:''}));
-    const exact=await passages(rows,false);
-    return {...exact,navigation:{match:matches.length>1?'ambiguous':matches.length?'exact':'missing',
-      ...(matches.length>1?{candidateCount:matches.length}:{})}};
+    if(rows.length){
+      const exact=await passages(rows,false);
+      if(exact.count)return {...exact,navigation:{match:matches.length>1?'ambiguous':'exact',
+        ...(matches.length>1?{candidateCount:matches.length}:{})}};
+    }
   }
-  const lexicalTask=(async()=>{
+  const retrieveLiteral=async(onlyUnpublished=false)=>{
     if(metadata){
       const nonAsciiQuery=query.replace(/[\x00-\x7f]/g,'');
       const unicodeCaseFold=nonAsciiQuery.toLowerCase()!==nonAsciiQuery.toUpperCase();
       // SQLite lower() folds ASCII. Preserve JS scoring for case-bearing Unicode.
-      const candidateContent=unicodeCaseFold?'c.content':'substr(c.content,1,8192)';
-      const bodyComplete=unicodeCaseFold?'1':'CASE WHEN length(c.content)<=8192 THEN 1 ELSE 0 END';
+      const candidateContent='substr(c.content,1,8192)';
+      const bodyComplete='CASE WHEN length(c.content)<=8192 THEN 1 ELSE 0 END';
       const folderMatch="(lower(r.name) IN ('readme','readme.md') AND instr(lower(COALESCE(f.name,'')),lower(?))>0)";
+      const pending=onlyUnpublished?
+        ' AND NOT EXISTS (SELECT 1 FROM search_lexical_publications p WHERE p.record_id=r.id AND p.revision=c.revision AND p.name=r.name AND p.projection=1)':'';
       const clause=mode==='metadata'
         ?'(instr(lower(r.name),lower(?))>0 OR instr(lower(r.description),lower(?))>0 OR '+folderMatch+')'
         :'(instr(lower(r.name),lower(?))>0 OR instr(lower(c.content),lower(?))>0'+(mode==='literal'?'':' OR '+folderMatch)+')';
       const records=(await env.DB.prepare(
         'SELECT r.id,r.name,r.kind,r.status,c.revision,'+candidateContent+' AS content,instr(lower(c.content),lower(?)) AS matchPosition,'+bodyComplete+' AS bodyComplete,f.name AS folderName FROM records r JOIN record_contents c ON c.record_id=r.id LEFT JOIN folders f ON f.id=r.folder_id WHERE '
-        +scope+' AND '+clause+" ORDER BY CASE WHEN lower(r.name)=lower(?) OR lower(r.name)=lower(?)||'.md' OR (lower(r.name) IN ('readme','readme.md') AND lower(f.name)=lower(?)) THEN 0 ELSE 1 END,r.updated_at DESC LIMIT ?"
+        +scope+pending+' AND '+clause+" ORDER BY CASE WHEN lower(r.name)=lower(?) OR lower(r.name)=lower(?)||'.md' OR (lower(r.name) IN ('readme','readme.md') AND lower(f.name)=lower(?)) THEN 0 ELSE 1 END,r.updated_at DESC LIMIT ?"
       ).bind(query,...bind,query,query,...(mode==='literal'?[]:[query]),query,query,query,Math.min(90,Math.max(30,limit*3))).all()).results as Array<{
         id:string;name:string;kind:string;status:string;revision:number;content:string;bodyComplete?:number;matchPosition?:number;folderName?:string|null
       }>;
@@ -174,11 +166,12 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
         const titles=[row.name,heading?.level===1?heading.title:''];
         if(/^readme(?:\.md)?$/i.test(row.name)&&row.folderName)titles.push(row.folderName);
         titleMatches.set(row.id,titleMatch(titles));
-        const pos=unicodeCaseFold||row.matchPosition===undefined?row.content.toLowerCase().indexOf(query.toLowerCase()):row.matchPosition-1;
+        const pos=(unicodeCaseFold&&row.bodyComplete!==0)||row.matchPosition===undefined
+          ?row.content.toLowerCase().indexOf(query.toLowerCase()):row.matchPosition-1;
         const candidate:SearchRow={id:row.id,name:row.name,kind:row.kind,status:row.status,revision:row.revision,
           score:mode==='metadata'?0.8:pos<0?0.8:1,
           source:mode==='metadata'?'metadata':'literal',
-          sourceText:row.content,folderName:row.folderName};
+          sourceText:row.content,folderName:row.folderName,matchPosition:row.matchPosition};
         lexicalResults.push(candidate);
         const title=query.toLowerCase().replace(/\.md$/,'');
         if(titles.some(name=>name.toLowerCase().replace(/\.md$/,'')===title))exactTitles.push({...candidate,score:1,source:'exact'});
@@ -186,26 +179,66 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
       // Own titles rank above body mentions, with recency preserved for ties.
       lexicalResults.sort((a,b)=>(titleMatches.get(b.id)!-titleMatches.get(a.id)!)||b.score-a.score);
     }
-  })();
-  if(mixed){
-    // Complete the exact-title probe before requesting an embedding. Literal
-    // and semantic failures still have independent outcomes below.
+  };
+  const structured=mixed && (navigationReference ||
+    /^(?:[a-f\d]{7,64}|[#@][\p{L}\p{N}_][\w./-]*|[a-z\d]+(?:[_-][a-z\d]+)+|[^\s]+[/\\][^\s]+|[^\s]+\.[a-z\d]{1,12})$/iu.test(query));
+  if(passageHybrid && !navigationReference){
+    // Probe only names and README aliases. No full-text scan precedes ANN/BM25.
+    const records=(await env.DB.prepare(
+      `WITH candidates AS (
+        SELECT id FROM records WHERE status<>'archived' AND lower(name) IN (?,?)
+        UNION SELECT a.id FROM folders f JOIN records a ON a.folder_id=f.id
+        WHERE lower(f.name)=? AND lower(a.name) IN ('readme','readme.md')
+      )
+      SELECT r.id,r.name,r.kind,r.status,c.revision FROM candidates n JOIN records r ON r.id=n.id
+        JOIN record_contents c ON c.record_id=r.id WHERE ${scope} ORDER BY r.id LIMIT 31`
+    ).bind(query.toLowerCase(),query.toLowerCase().replace(/\.md$/,'')+'.md',query.toLowerCase(),...bind)
+      .all<Omit<SearchRow,'score'|'source'|'sourceText'>>()).results;
+    if(records.length){
+      const exact=await passages(records.map(row=>({...row,score:1,source:'exact',sourceText:''})),false);
+      if(exact.count)return {...exact,navigation:records.length===1?{match:'exact'}:
+        {match:'ambiguous',candidateCount:records.length}};
+    }
+  }
+  if(structured){
+    await retrieveLiteral();
+    const matches=lexicalResults.filter(row=>row.score===1);
+    if(matches.length)return passages(matches,false);
+    // Token matches alone do not identify the referenced record or symbol.
+    // Allow a normalized spelling only when it is present in verified text.
+    if(passageHybrid){
+      const alternate=await searchLexical(env,query,scope,bind,limit).catch(()=>null);
+      if(alternate?.candidates.length){
+        const lexical=await passages(alternate.candidates,alternate.indexMayLag);
+        const normalized=query.normalize('NFKC').toLowerCase();
+        const verified=(hit:SearchHit)=>hit.snippet.normalize('NFKC').toLowerCase().includes(normalized);
+        const results=lexical.results.flatMap(hit=>{
+          if(!hit.passages)return verified(hit)?[hit]:[];
+          const matches=hit.passages.filter(verified);
+          return matches.length?[{...matches[0]!,passages:matches}]:[];
+        });
+        if(results.length)return {...lexical,results,count:results.length,documentCount:new Set(results.map(hit=>hit.id)).size,
+          passageCount:results.reduce((count,hit)=>count+(hit.passages?.length??1),0)};
+      }
+    }
+    return {...resultFor([],false),...(navigationReference?{navigation:{match:'missing'}}:{})};
+  }
+  const lexicalTask=passageHybrid?undefined:retrieveLiteral();
+  if(mixed && lexicalTask){
+    // Retain exact-heading behavior on the legacy reader.
     const literalAvailable=await lexicalTask.then(()=>true,()=>false);
-    if(exactTitles.length){
+    if(literalAvailable && exactTitles.length){
       const exact=await passages(exactTitles,false);
       if(exact.count)return {...exact,navigation:exactTitles.length===1
         ?{match:'exact'}:{match:'ambiguous',candidateCount:exactTitles.length}};
-    }
-    if(literalAvailable && (input.granularity||passageHybrid) && /^(?:[a-f\d]{10,64}|[#@][\p{L}\p{N}_][\w./-]*|[a-z\d]+(?:[_-][a-z\d]+)+)$/iu.test(query)){
-      const matches=lexicalResults.filter(row=>row.score===1);
-      return passages(matches,false);
     }
   }
   const semanticTask=(async()=>{
     if(semantic){
       const vector=(await embed(env,['task: search result | query: '+query]))[0]!;
       const idOnly=Boolean(input.granularity)||passageHybrid||Boolean(input.rerank);
-      const topK=Math.min(idOnly?100:50,Math.max(20,limit*5));
+      const cap=idOnly?100:50;
+      let topK=Math.min(cap,Math.max(20,limit*5));
       const seen=new Set<string>();
       const retrieve=async(size:number)=>{
         const result=await env.VECTORIZE.query(vector,{topK:size,returnMetadata:idOnly?'none':'all'});
@@ -240,37 +273,66 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
         }
         return result.matches.length;
       };
-      const received=await retrieve(topK);
-      if(idOnly && received===topK && topK<100 && bind.length && semanticCandidates.length<limit){
-        // Search a larger bounded window once when the global results filled
-        // topK but the authoritative D1 scope rejected most candidates.
-        try{await retrieve(Math.min(100,topK*2));}
-        catch(error){
-          if(!semanticCandidates.length)throw error;
-          semanticExpansionUnavailable=true;
-        }
-      }
+      let received=await retrieve(topK);
+      const schedule=()=>{
+        expandSemantic=received>=topK && topK<cap?async()=>{
+          topK=Math.min(cap,topK*2);
+          try{
+            received=await retrieve(topK);
+            schedule();
+            return true;
+          }catch{
+            semanticExpansionUnavailable=true;
+            expandSemantic=undefined;
+            return false;
+          }
+        }:undefined;
+      };
+      schedule();
     }
   })();
+  const withExpansion=async(getRows:()=>SearchRow[],indexMayLag:boolean,hybrid=false,rerankRequested=false)=>{
+    if(expandSemantic){
+      let preview=await passages(getRows(),indexMayLag,hybrid);
+      const located=(response:SearchResult)=>response.results.filter(hit=>
+        (hit.passages??[hit]).some(candidate=>candidate.sourceStart!==undefined&&!candidate.locationDegraded)).length;
+      while(expandSemantic && located(preview)<limit && await expandSemantic()){
+        preview=await passages(getRows(),indexMayLag,hybrid);
+      }
+      if(!input.rerank||!rerankRequested)return preview;
+    }
+    return passages(getRows(),indexMayLag,hybrid,rerankRequested);
+  };
   if(passageHybrid){
-    const [literal,lexical,vector]=await Promise.allSettled([lexicalTask,searchLexical(env,query,scope,bind,limit),semanticTask]);
+    const [lexical,vector]=await Promise.allSettled([searchLexical(env,query,scope,bind,limit),semanticTask]);
     if(lexical.status==='rejected'&&vector.status==='rejected')throw lexical.reason;
     const lexicalCandidates=lexical.status==='fulfilled'?lexical.value.candidates:[];
-    const semanticRows=vector.status==='fulfilled'?semanticCandidates.sort((a,b)=>b.score-a.score):[];
-    const literalRows=literal.status==='fulfilled'?lexicalResults:[];
-    const inRankOrder:SearchRow[]=[];
-    for(let index=0;index<Math.max(lexicalCandidates.length,semanticRows.length,literalRows.length);index++){
-      for(const channel of [literalRows,lexicalCandidates,semanticRows]){
-        if(channel[index])inRankOrder.push(channel[index]!);
+    const lexicalIndexMayLag=lexical.status==='fulfilled'&&lexical.value.indexMayLag;
+    let literalFailed=false;
+    if(lexical.status==='rejected'||lexicalIndexMayLag||!lexicalCandidates.length){
+      await retrieveLiteral(lexical.status==='fulfilled'&&lexicalIndexMayLag&&lexicalCandidates.length>0)
+        .catch(()=>{literalFailed=true;});
+      if(exactTitles.length){
+        const exact=await passages(exactTitles,false);
+        if(exact.count)return {...exact,navigation:exactTitles.length===1?{match:'exact'}:
+          {match:'ambiguous',candidateCount:exactTitles.length}};
       }
     }
+    const getRows=()=>{
+      const semanticRows=vector.status==='fulfilled'?semanticCandidates.sort((a,b)=>b.score-a.score):[];
+      const literalRows=literalFailed?[]:lexicalResults;
+      const interleaved:SearchRow[]=[];
+      for(let index=0;index<Math.max(lexicalCandidates.length,semanticRows.length,literalRows.length);index++){
+        for(const channel of [literalRows,lexicalCandidates,semanticRows])if(channel[index])interleaved.push(channel[index]!);
+      }
+      return interleaved;
+    };
     const unavailableChannels:Array<'bm25'|'literal'|'semantic'|'rerank'>=[];
     if(lexical.status==='rejected')unavailableChannels.push('bm25');
     if(vector.status==='rejected')unavailableChannels.push('semantic');
-    if(literal.status==='rejected')unavailableChannels.push('literal');
-    const lexicalIndexMayLag=lexical.status==='fulfilled'&&lexical.value.indexMayLag;
+    if(literalFailed)unavailableChannels.push('literal');
     const semanticIndexMayLag=vector.status==='fulfilled';
-    const response=await passages(inRankOrder,lexicalIndexMayLag||semanticIndexMayLag,true,true);
+    const response=await withExpansion(getRows,lexicalIndexMayLag||semanticIndexMayLag,true,true);
     if(response.rerankState==='unavailable')unavailableChannels.push('rerank');
     return {...response,lexicalIndexMayLag,semanticIndexMayLag,
       ...(semanticExpansionUnavailable?{degraded:true,semanticExpansionUnavailable:true}:{}),
@@ -283,9 +345,9 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
     if(lexical.status==='rejected'){lexicalResults.length=0;titleMatches.clear();unavailableChannels.push('literal');}
     if(vector.status==='rejected'){semanticCandidates.length=0;unavailableChannels.push('semantic');}
   }else await Promise.all([lexicalTask,semanticTask]);
-  if(input.granularity||(semantic&&input.rerank)){
-    semanticCandidates.sort((a,b)=>b.score-a.score);
-    const response=await passages([...lexicalResults,...semanticCandidates],semantic,mixed,semantic);
+  if(input.granularity||(semantic&&input.rerank)||(mode==='semantic'&&(expandSemantic||semanticCandidates.some(row=>row.chunkIndex!==undefined)))||
+     (mode==='literal'&&lexicalResults.some(row=>!documents.has(row.id)))){
+    const response=await withExpansion(()=>[...lexicalResults,...semanticCandidates.sort((a,b)=>b.score-a.score)],semantic,mixed,semantic);
     const channels=[...unavailableChannels,...(response.unavailableChannels??[])];
     return {...response,...(channels.length?{degraded:true,unavailableChannels:channels}:{}),
       ...(semanticExpansionUnavailable?{degraded:true,semanticExpansionUnavailable:true}:{})};

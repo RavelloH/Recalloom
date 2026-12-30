@@ -4,6 +4,7 @@ import {memoryFixture} from './memory-fixture.js';
 import {search} from '../src/search.js';
 import {enqueueLexicalBackfill,lexicalIndexDiagnostics,processLexicalIndex,retireLexicalChunks} from '../src/search-lexical-index.js';
 import {lexicalMatch} from '../src/search-lexical-tokens.js';
+import {paragraphChunkSpans} from '../src/search-ranking.js';
 
 const date='2026-12-30T04:00:00.000Z';
 function setup(legacy=false){
@@ -60,6 +61,7 @@ test('bounded backfill and edit races only publish the newest complete generatio
     f.seed('old','legacy evidence');
     const {readFileSync}=await import('node:fs');
     f.sql.exec(readFileSync('migrations/0047_search_lexical.sql','utf8'));
+    f.sql.exec(readFileSync('migrations/0048_lexical_resume.sql','utf8'));
     assert.equal(f.count('search_lexical_jobs'),0);
     assert.deepEqual(await enqueueLexicalBackfill(f.env,1),{enqueued:1,complete:false});
     assert.deepEqual(await enqueueLexicalBackfill(f.env,1),{enqueued:0,complete:true});
@@ -107,6 +109,61 @@ test('an explicit unavailable FTS reader fails instead of reporting a successful
   const f=setup(true);
   try{
     await assert.rejects(f.find('reference'),/no such table/);
+  }finally{f.sql.close();}
+});
+
+test('resumes the same FTS projection after interruption and reads only bounded source slices',async()=>{
+  const f=setup();
+  const long='汉字😀及英文条目。\r\n\r\n'.repeat(29500)+'\r\n只在最后出现的术语 星型光环。\u00a0\r\n';
+  try{
+    f.seed('long',long);
+    let transfer=0,batches=0;
+    while(f.count('search_lexical_jobs')){
+      const progress=await processLexicalIndex(f.env,1);
+      assert.equal(progress.advanced,1);
+      transfer+=progress.sourceCodeUnits;
+      batches++;
+      if(batches===1){
+        assert.equal(f.count('search_lexical_publications'),0);
+        assert.equal(f.sql.prepare('SELECT next_ordinal FROM search_lexical_jobs WHERE record_id=\'long\'').get()?.next_ordinal,12);
+      }
+      assert.ok(batches<80);
+    }
+    const expected=paragraphChunkSpans('long.md\n'+long).map(span=>({
+      start:Math.max(0,span.start-8),end:Math.max(0,span.end-8)
+    }));
+    const actual=f.sql.prepare('SELECT source_start AS start,source_end AS end FROM search_lexical_chunks ORDER BY ordinal').all();
+    assert.deepEqual(actual.map(row=>({...row})),expected);
+    assert.ok(transfer<long.length*batches/10);
+    const result=await f.find('星型光环');
+    assert.ok(long.slice(result.results[0]?.sourceStart,result.results[0]?.sourceEnd).includes('星型光环'));
+  }finally{f.sql.close();}
+});
+
+test('recovers a partial legacy checkpoint once and rejects the cursor of a superseded generation',async()=>{
+  const f=memoryFixture('0047_search_lexical.sql');
+  const source='原始发布计划。🪶\r\n'.repeat(2600);
+  try{
+    f.sql.exec("INSERT INTO records(id,name,kind,created_at,updated_at) VALUES('old','old.md','document','2026-01-01','2026-01-01')");
+    f.sql.prepare("INSERT INTO record_contents(record_id,content,revision,content_sha256) VALUES('old',?,1,'fixture')").run(source);
+    const {readFileSync}=await import('node:fs');
+    const active=String(f.sql.prepare('SELECT generation FROM search_lexical_jobs').get()?.generation);
+    for(const [ordinal,span] of paragraphChunkSpans('old.md\n'+source,1200,12).entries()){
+      f.sql.prepare("INSERT INTO search_lexical_chunks(record_id,generation,ordinal,source_start,source_end) VALUES('old',?,?,?,?)")
+        .run(active,ordinal,Math.max(0,span.start-7),Math.max(0,span.end-7));
+    }
+    f.sql.exec('UPDATE search_lexical_jobs SET next_ordinal=12');
+    f.sql.exec(readFileSync('migrations/0048_lexical_resume.sql','utf8'));
+    assert.equal((await processLexicalIndex(f.env,1)).legacyRecoveries,1);
+    const checkpoint=f.sql.prepare('SELECT resume_generation,resume_utf16 FROM search_lexical_jobs').get()!;
+    assert.equal(checkpoint.resume_generation,active);
+    assert.ok(Number(checkpoint.resume_utf16)>0);
+    f.sql.exec("UPDATE record_contents SET revision=2,content='replacement evidence only' WHERE record_id='old'");
+    const fresh=await processLexicalIndex(f.env,1);
+    assert.equal(fresh.legacyRecoveries,0);
+    assert.equal(fresh.sourceCodeUnits,'replacement evidence only'.length);
+    assert.equal(fresh.published,1);
+    assert.equal((await search(f.env,{query:'replacement',mode:'lexical'})).results[0]?.revision,2);
   }finally{f.sql.close();}
 });
 

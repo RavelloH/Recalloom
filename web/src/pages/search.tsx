@@ -39,6 +39,7 @@ export function SearchPage(){
  const warning=unavailable.length
   ?('暂不可用的检索通道：'+unavailable.map(source=>({bm25:'全文',literal:'关键词',semantic:'语义',rerank:'精排'})[source]).join('、')+'。')
   :q.data?.semanticExpansionUnavailable?'语义搜索未能扩展候选，当前显示已取得的结果。'
+  :q.data?.partialResults?'已达到原文读取或片段展示上限，当前显示部分结果。'
   :q.data?.lexicalIndexMayLag?'新内容的全文索引可能略有延迟。'
   :q.data?.indexMayLag?'新内容的语义索引可能略有延迟。':null;
 

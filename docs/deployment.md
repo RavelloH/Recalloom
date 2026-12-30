@@ -64,7 +64,7 @@ Worker 创建后，在其 **Settings → Variables and Secrets** 中添加运行
 
 ### 全文索引迁移
 
-迁移 0047 新增独立的全文索引、待处理任务和发布代际。迁移后产生的正文修订会加入全文任务。旧正文通过 `index_pending(channel="lexical")` 分页入队，进度由 `index_diagnostics.lexical` 返回。词法回填和重建不会调用向量模型。
+迁移 0047 新增独立的全文索引、待处理任务和发布代际。迁移 0048 增加同代际的可恢复原文偏移，保留现有全文发布及向量格式。迁移后产生的正文修订会加入全文任务。旧正文通过 `index_pending(channel="lexical")` 分页入队，进度由 `index_diagnostics.lexical` 返回。词法回填和重建不会调用向量模型。
 
 分批上线时，可以先将 `SEARCH_V2_HYBRID=false` 设为旧混合检索路径，验证全文读写和回填后再切到新融合。需要停止全文后台处理时，可设置 `SEARCH_V2_LEXICAL_BACKGROUND=false`。独立的管理命令仍能明确排队或执行一批全文任务；原有向量索引继续运行。新旧 Worker 在迁移后共用数据库写入路径前，先验证触发器、回填和版本回滚。优先通过上述开关回退并保留索引及原文，数据库级回退使用升级前的备份或恢复点。
 

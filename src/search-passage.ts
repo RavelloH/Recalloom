@@ -13,9 +13,10 @@ export type SearchCandidate={
   id:string;name:string;kind:string;status:string;revision:number;score:number;
   source:SearchChannel|'hybrid';sourceText:string;
   chunkIndex?:number;sourceSpan?:SearchSpan;semanticScore?:number;lexicalScore?:number;folderName?:string|null;
+  matchPosition?:number;
 };
 export type SearchEvidence=SearchSpan & {source:SearchChannel};
-export type SearchHit=Omit<SearchCandidate,'sourceText'|'sourceSpan'> & {
+export type SearchHit=Omit<SearchCandidate,'sourceText'|'sourceSpan'|'matchPosition'> & {
   snippet:string;snippetFormat:'markdown'|'text';lineStart?:number;lineEnd?:number;
   path?:string;headingPath?:string[];sourceStart?:number;sourceEnd?:number;
   passageId?:string;evidence?:SearchEvidence[];locationDegraded?:true;
@@ -124,9 +125,10 @@ function display(content:string,span:SearchSpan,query:string){
 type EvidenceCandidate={
   row:SearchCandidate; span?:SearchSpan; match?:SearchSpan;
   evidence:SearchEvidence[]; ranks:Partial<Record<SearchChannel,number>>;
-  locationDegraded?:true;
+  locationDegraded?:true;window?:SourceWindow;
 };
-type PassageDocument=SearchDocument & {path?:string;folderName?:string|null;status:string};
+export type SourceWindow={start:number;lines:number;content:string};
+export type PassageDocument=SearchDocument & {path?:string;folderName?:string|null;status:string;windows?:SourceWindow[]};
 
 function candidateChannel(row:SearchCandidate):SearchChannel{
   return row.source==='hybrid'?'semantic':row.source;
@@ -138,6 +140,17 @@ function gather(query:string,rows:SearchCandidate[],documents:Map<string,Passage
     const document=documents.get(row.id);
     if(!document || document.revision!==row.revision)continue;
     const content=document.content,source=candidateChannel(row),ranks={[source]:ranked.get(row)!};
+    if(document.windows && source==='literal'){
+      for(const window of document.windows){
+        const absolutize=(span:SearchSpan)=>({start:span.start+window.start,end:span.end+window.start});
+        for(const local of literalSpans(query,window.content)){
+          const match=absolutize(local);
+          const span=absolutize(expandMatch(window.content,local));
+          candidates.push({row,span,match,ranks,evidence:[{...match,source}],window});
+        }
+      }
+      continue;
+    }
     if(source==='semantic'){
       const span=verifiedSourceSpan(row.sourceText,document,row.chunkIndex,row.sourceSpan);
       const local=span?literalSpans(query,content.slice(span.start,span.end))[0]:undefined;
@@ -146,7 +159,8 @@ function gather(query:string,rows:SearchCandidate[],documents:Map<string,Passage
       continue;
     }
     if(source==='bm25'){
-      const span=row.sourceSpan && row.sourceSpan.start>=0 && row.sourceSpan.end<=content.length?row.sourceSpan:undefined;
+      const span=row.sourceSpan && Number.isInteger(row.sourceSpan.start) && Number.isInteger(row.sourceSpan.end) &&
+        row.sourceSpan.start>=0 && row.sourceSpan.end>row.sourceSpan.start && row.sourceSpan.end<=content.length?row.sourceSpan:undefined;
       candidates.push({row,span,ranks,evidence:span?[{...span,source}]:[]});
       continue;
     }
@@ -165,6 +179,7 @@ function gather(query:string,rows:SearchCandidate[],documents:Map<string,Passage
       }
       continue;
     }
+    if(source==='literal' && row.matchPosition && !matches.length)continue;
     const span=content?searchSnippetRange(query,content,1200):undefined;
     candidates.push({row,span,ranks,evidence:[]});
   }
@@ -199,6 +214,7 @@ function mergeCandidate(prior:EvidenceCandidate,next:EvidenceCandidate){
   if(next.match && !prior.match){
     prior.match=next.match;
     prior.span=next.span;
+    prior.window=next.window;
   }
   if(next.row.semanticScore!==undefined && (prior.row.semanticScore??-1)<next.row.semanticScore){
     prior.row={...prior.row,semanticScore:next.row.semanticScore,chunkIndex:next.row.chunkIndex};
@@ -216,6 +232,7 @@ function diversifyPassages(ranked:EvidenceCandidate[],score:(candidate:EvidenceC
     const first=remaining[0]!;
     const repeats=counts.get(first.row.id)??0;
     const alternate=repeats?remaining.findIndex(candidate=>
+      candidate.locationDegraded===first.locationDegraded &&
       score(first)-score(candidate)<=.012 && (counts.get(candidate.row.id)??0)<repeats
     ):-1;
     const [candidate]=remaining.splice(Math.max(0,alternate),1);
@@ -256,7 +273,8 @@ export async function renderPassages(
     const ranked=weakAgreement?Math.max(reciprocalRankFusion(lexicalRank),reciprocalRankFusion(undefined,semantic))+.025:combined;
     return promotesCurrent && candidate.row.status==='superseded'?ranked*.87:ranked;
   };
-  const ranked=[...byDocument.values()].flat().sort((a,b)=>score(b)-score(a)||
+  const ranked=[...byDocument.values()].flat().sort((a,b)=>
+    Number(Boolean(a.locationDegraded))-Number(Boolean(b.locationDegraded))||score(b)-score(a)||
     (b.row.semanticScore??0)-(a.row.semanticScore??0)||
     (a.span?.start??0)-(b.span?.start??0)||a.row.id.localeCompare(b.row.id));
   let rerankState:'applied'|'unavailable'|undefined;
@@ -268,10 +286,12 @@ export async function renderPassages(
     for(const [index,candidate] of ranked.entries()){
       if(considered.length===RERANK_CANDIDATES||chars>=RERANK_TOTAL_CHARS)break;
       if(index>=RERANK_CANDIDATES||!candidate.span)continue;
-      const {span,row}=candidate;
+      const {span,row,window}=candidate;
       const document=documents.get(row.id)!;
-      const heading=headingPath(document.content,lineAt(document.content,span.start)).at(-1);
-      const text=(row.name+'\n'+(heading?heading+'\n':'')+document.content.slice(span.start,span.end))
+      const source=window?.content??document.content;
+      const offset=window?.start??0;
+      const heading=headingPath(source,lineAt(source,span.start-offset)).at(-1);
+      const text=(row.name+'\n'+(heading?heading+'\n':'')+source.slice(span.start-offset,span.end-offset))
         .slice(0,Math.min(RERANK_CONTEXT_CHARS,RERANK_TOTAL_CHARS-chars)).replace(/[\uD800-\uDBFF]$/,'');
       if(!text.trim())continue;
       chars+=text.length;
@@ -296,29 +316,39 @@ export async function renderPassages(
       }
     }
   }
-  let chars=0,passageCount=0;
+  let chars=0,passageCount=0,truncated=false;
   const hits:SearchHit[]=[];
   const groups=new Map<string,SearchHit[]>();
   const ordered=granularity==='passage'&&rerankState!=='applied'?diversifyPassages(ranked,score,limit):ranked;
   for(const candidate of ordered){
-    const {row,span,ranks,evidence}=candidate;
+    const {row,span,ranks,evidence,window}=candidate;
     let group=groups.get(row.id);
     if(granularity==='passage' && hits.length>=limit)break;
     if(granularity!=='passage' && !group && groups.size>=limit)continue;
     if(group && granularity!=='passage' && group.length>=(granularity==='document'?1:passagesPerDocument))continue;
     const document=documents.get(row.id)!;
     const sources=Object.keys(ranks) as SearchChannel[];
-    const {sourceText,sourceSpan,folderName,...rest}=row;
-    const shown=span?display(document.content,span,query):searchExcerpt(query,sourceText.slice(0,MAX_SNIPPET_CHARS));
+    const {sourceText,sourceSpan,folderName,matchPosition,...rest}=row;
+    const source=window?.content??document.content;
+    const offset=window?.start??0;
+    const shown=span?display(source,{start:span.start-offset,end:span.end-offset},query):
+      searchExcerpt(query,sourceText.slice(0,MAX_SNIPPET_CHARS));
+    if(window && 'snippetContext' in shown){
+      shown.snippetContext.start+=offset;
+      shown.snippetContext.end+=offset;
+      // A suffix alone cannot establish Markdown fence state.
+      if(offset)shown.snippetFormat='text';
+    }
     const location=span;
-    const lineStart=location?lineAt(document.content,location.start):undefined;
-    const lineEnd=location?lineAt(document.content,Math.max(location.start,location.end-1)):undefined;
-    if(chars+shown.snippet.length>MAX_TOTAL_CHARS)break;
+    const localLine=location?lineAt(source,location.start-offset):undefined;
+    const lineStart=localLine===undefined?undefined:localLine+(window?.lines??0);
+    const lineEnd=location?lineAt(source,Math.max(location.start,location.end-1)-offset)+(window?.lines??0):undefined;
+    if(chars+shown.snippet.length>MAX_TOTAL_CHARS){truncated=true;continue;}
     chars+=shown.snippet.length;
     const both=sources.includes('semantic')&&(sources.includes('bm25')||sources.includes('literal'));
     const hit:SearchHit={...rest,...shown,lineStart,lineEnd,status:document.status,
       score:score(candidate),source:both?'hybrid':row.source,
-      path:document.path,headingPath:lineStart===undefined?[]:headingPath(document.content,lineStart),
+      path:document.path,headingPath:localLine===undefined?[]:headingPath(source,localLine),
       matchSources:sources,channelRanks:ranks,evidence,
       ...(location?{sourceStart:location.start,sourceEnd:location.end,
         passageId:`${row.id}:${row.revision}:1:${location.start}-${location.end}`}:{}),
@@ -332,5 +362,5 @@ export async function renderPassages(
     if(granularity!=='grouped')hits.push(hit);
   }
   if(granularity==='grouped')for(const passages of groups.values())hits.push({...passages[0]!,passages});
-  return {results:hits,passageCount,documentCount:groups.size,rerankState};
+  return {results:hits,passageCount,documentCount:groups.size,rerankState,truncated};
 }

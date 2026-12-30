@@ -23,6 +23,8 @@ semantic 使用 Vectorize，异步分块索引可能滞后；不可把“未检�
 
 需要直接比较多处原文时，使用 `granularity="passage"`。此时 `limit` 和 `count` 按片段计算。若选择 `grouped`，两者按文档计算，每组返回至多 `passagesPerDocument` 条片段（默认 3，最大 8）。省略粒度或选择 `document` 时，每篇文档最多一条。片段的 `sourceStart` 和 `sourceEnd` 是 UTF-16 半开区间，`evidence` 标记各通道的证据范围，`snippetContext` 单独标记展示范围及补充表头。定位失败时使用 `locationDegraded`，只读原文时仍以指定修订为准。
 
+`auto` 和 `hybrid` 优先返回范围内的精确记录或候选记录。路径、记录 ID、短 ID 或技术标识符在无法直接定位时仍会查找正文引用。向量候选饱和时可以有限扩召回，扩展故障标记为 `semanticExpansionUnavailable`。达到原文读取或片段展示上限时，`partialResults.sourceBudget` 或 `partialResults.snippetBudget` 会说明当前结果不完整。
+
 全文索引由 D1 独立维护。新正文尚未发布时，`lexicalIndexMayLag` 提示可能漏召回，可以用 `literal` 检查精确原文。管理员可用 `index_pending(channel="lexical")` 分页安排历史回填，查看 `index_diagnostics.lexical` 的覆盖率和失败计数。该操作不会生成向量。
 
 `rerank=true` 可为全文、语义或混合检索请求 Workers AI 精排。默认关闭。原文范围及版本不由模型生成。精排超时或响应异常时，返回首轮排序并标记 `rerankState="unavailable"`。
