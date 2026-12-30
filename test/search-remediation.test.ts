@@ -70,6 +70,51 @@ test('structured text remains searchable when there is no visible navigation mat
  }finally{f.sql.close();}
 });
 
+test('structured queries isolate literal and BM25 failures in every result shape',async()=>{
+ const f=setup();
+ try{
+  f.seed(main,'Deploy.md','Deployment uses deadbeef and ／ｓｕｂｍｉｔ.',folder);
+  f.seed(other,'Outside.md','A different record contains deadbeef.');
+  await processLexicalIndex(f.env,3);
+  const prepare=f.env.DB.prepare.bind(f.env.DB);
+  let failLiteral=false,failBm25=false;
+  f.env.DB.prepare=(sql:string)=>{
+   if((failLiteral&&sql.includes('AS matchPosition'))||(failBm25&&sql.includes('search_lexical_fts MATCH'))){
+    throw new Error('injected search channel failure');
+   }
+   return prepare(sql);
+  };
+  for(const granularity of [undefined,'document','passage','grouped'] as const){
+   const scoped={granularity,folderId:folder};
+   failLiteral=true;failBm25=false;
+   for(const query of ['deadbeef','/submit']){
+    const result=await search(f.env,{...scoped,query});
+    assert.deepEqual(result.results.map(hit=>hit.id),[main]);
+    assert.equal(result.degraded,true);
+    assert.deepEqual(result.unavailableChannels,['literal']);
+   }
+   failLiteral=false;failBm25=true;
+   const literal=await search(f.env,{...scoped,query:'deadbeef'});
+   assert.deepEqual(literal.results.map(hit=>hit.id),[main]);
+   assert.equal(literal.degraded,undefined);
+   const uncertain=await search(f.env,{...scoped,query:'absent_hash'});
+   assert.equal(uncertain.count,0);
+   assert.equal(uncertain.degraded,true);
+   assert.deepEqual(uncertain.unavailableChannels,['bm25']);
+   failLiteral=true;
+   const unavailable=await search(f.env,{...scoped,query:'/absent'});
+   assert.equal(unavailable.count,0);
+   assert.equal(unavailable.navigation,undefined);
+   assert.equal(unavailable.degraded,true);
+   assert.deepEqual(unavailable.unavailableChannels,['literal','bm25']);
+   const exact=await search(f.env,{...scoped,query:'/Project/Deploy.md'});
+   assert.equal(exact.navigation?.match,'exact');
+   assert.equal(exact.degraded,undefined);
+  }
+  assert.equal(f.embeddings(),0);
+ }finally{f.sql.close();}
+});
+
 test('six large records and a later short record retain bounded tail evidence',async()=>{
  const f=setup();
  try{
@@ -166,7 +211,7 @@ test('mixed-source budget skips large late fits and reports the partial result',
   for(let i=0;i<11;i++){
    const id='big-'+i.toString().padStart(2,'0');
    f.seed(id,'Big '+i+'.md',large,folder);
-   f.chunk(id,id,0,'needle',large.length-6,large.length);
+   f.chunk(id,id,0,'needle',null,null);
    matches.push({id,score:.98-i*.001});
   }
   f.seed('later','Later.md',short,folder,'2026-12-29T00:00:00.000Z');
@@ -178,6 +223,49 @@ test('mixed-source budget skips large late fits and reports the partial result',
   assert.ok(result.results.some(hit=>hit.id==='big-00'));
   assert.equal(result.partialResults?.sourceBudget,true);
   assert.equal(result.degraded,true);
+ }finally{f.sql.close();}
+});
+
+test('known lexical and ANN spans use bounded UTF-16 source windows and reuse them on expansion',async()=>{
+ const f=setup();
+ try{
+  const prefix='汉字🪶\r\n'.repeat(18_000);
+  const passage='尾部校准 Target validation evidence.';
+  const content=prefix+passage;
+  f.seed(main,'Long.md',content,folder);
+  f.seed(other,'Short.md','Another validation result.',folder);
+  await enqueueLexicalBackfill(f.env,30);
+  for(let i=0;i<15;i++)await processLexicalIndex(f.env,3);
+  const matches=[];
+  for(let i=0;i<20;i++){
+   f.chunk('long-'+i,main,i,passage,prefix.length,content.length);
+   matches.push({id:'long-'+i,score:.99});
+  }
+  f.chunk('short',other,0,'Another validation result.',0,'Another validation result.'.length);
+  matches.push({id:'short',score:.93});
+  f.vectors(matches);
+  let windows=0,fullReads=0;
+  const prepare=f.env.DB.prepare.bind(f.env.DB);
+  f.env.DB.prepare=(sql:string)=>{
+   if(sql.includes('positions(ordinal,lo,hi,probe)'))windows++;
+   if(sql.includes('SELECT r.id,r.name,r.status,c.revision,c.content'))fullReads++;
+   return prepare(sql);
+  };
+  const lexical=await search(f.env,{query:'尾部校准',mode:'lexical',granularity:'passage',folderId:folder});
+  assert.ok(lexical.results[0]?.snippet.includes(passage));
+  assert.equal(lexical.results[0]?.lineEnd,18001);
+  assert.equal(windows,1);
+  const semantic=await search(f.env,{query:'validation',mode:'semantic',granularity:'document',limit:2,folderId:folder});
+  assert.deepEqual(semantic.results.map(hit=>hit.id),[main,other]);
+  const hit=semantic.results[0]!;
+  assert.equal(hit.sourceStart,prefix.length);
+  assert.equal(hit.sourceEnd,content.length);
+  assert.equal(hit.lineStart,18001);
+  assert.equal(hit.lineEnd,18001);
+  assert.equal(content.slice(hit.snippetContext!.start,hit.snippetContext!.end),hit.snippet);
+  assert.deepEqual(f.calls,[20,40]);
+  assert.equal(windows,2);
+  assert.equal(fullReads,0);
  }finally{f.sql.close();}
 });
 

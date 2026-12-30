@@ -35,7 +35,10 @@ type SearchResult={
   navigation?:{match:'exact'|'ambiguous'|'missing';candidateCount?:number};
 };
 
-export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
+type PassagePreview={sources?:Awaited<ReturnType<typeof loadPassageSources>>;snippets:NonNullable<Parameters<typeof renderPassages>[9]>};
+type ObserveSearch=(stage:'sourceFetch'|'sourceRender',elapsedMs:number)=>void;
+
+export async function search(env:Env,input:SearchInput,observe?:ObserveSearch):Promise<SearchResult> {
   const query=input.query.trim(),mode=input.mode??'auto',limit=input.limit??10;
   const granularity=input.granularity??'document',groupLimit=input.passagesPerDocument??3;
   const intentScore=prepareSemanticIntent(query);
@@ -86,10 +89,18 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
   }
   const scope=filterSql.join(' AND ');
   const resultFor=(results:SearchHit[],indexMayLag:boolean):SearchResult=>({results,count:results.length,mode,indexMayLag});
-  const passages=async(rows:SearchRow[],indexMayLag:boolean,hybrid=false,rerankRequested=false):Promise<SearchResult>=>{
-    const source=await loadPassageSources(env,query,rows,scope,bind);
+  const passages=async(rows:SearchRow[],indexMayLag:boolean,hybrid=false,rerankRequested=false,preview?:PassagePreview):Promise<SearchResult>=>{
+    const started=observe?performance.now():0;
+    const source=await loadPassageSources(env,query,rows,scope,bind,preview?.sources?.current);
+    if(preview){
+      source.truncated ||= preview.sources?.truncated??false;
+      preview.sources=source;
+    }
+    observe?.('sourceFetch',performance.now()-started);
+    const rendering=observe?performance.now():0;
     const {truncated:snippetBudget,...rendered}=await renderPassages(query,rows,source.current,granularity,limit,groupLimit,hybrid,input.includeFolderName,
-      rerankRequested&&input.rerank?workersAiReranker(env):undefined);
+      rerankRequested&&input.rerank?workersAiReranker(env):undefined,preview?.snippets);
+    observe?.('sourceRender',performance.now()-rendering);
     if(rendered.rerankState){
       const ids=[...new Set(rendered.results.map(hit=>hit.id))];
       const eligible=(await env.DB.prepare(`SELECT r.id,c.revision FROM records r
@@ -201,27 +212,38 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
     }
   }
   if(structured){
-    await retrieveLiteral();
-    const matches=lexicalResults.filter(row=>row.score===1);
-    if(matches.length)return passages(matches,false);
+    const unavailableChannels:NonNullable<SearchResult['unavailableChannels']>=[];
+    const literalAvailable=await retrieveLiteral().then(()=>true,()=>false);
+    if(!literalAvailable)unavailableChannels.push('literal');
+    const matches=literalAvailable?lexicalResults.filter(row=>row.score===1):[];
+    const literal=matches.length?await passages(matches,false):undefined;
+    if(literal?.count)return literal;
+    let lexical:SearchResult|undefined;
     // Token matches alone do not identify the referenced record or symbol.
     // Allow a normalized spelling only when it is present in verified text.
     if(passageHybrid){
-      const alternate=await searchLexical(env,query,scope,bind,limit).catch(()=>null);
-      if(alternate?.candidates.length){
-        const lexical=await passages(alternate.candidates,alternate.indexMayLag);
-        const normalized=query.normalize('NFKC').toLowerCase();
-        const verified=(hit:SearchHit)=>hit.snippet.normalize('NFKC').toLowerCase().includes(normalized);
-        const results=lexical.results.flatMap(hit=>{
-          if(!hit.passages)return verified(hit)?[hit]:[];
-          const matches=hit.passages.filter(verified);
-          return matches.length?[{...matches[0]!,passages:matches}]:[];
-        });
-        if(results.length)return {...lexical,results,count:results.length,documentCount:new Set(results.map(hit=>hit.id)).size,
-          passageCount:results.reduce((count,hit)=>count+(hit.passages?.length??1),0)};
+      const alternate=await searchLexical(env,query,scope,bind,limit).catch(()=>undefined);
+      if(!alternate)unavailableChannels.push('bm25');
+      else{
+        lexical=await passages(alternate.candidates,alternate.indexMayLag);
+        lexical.lexicalIndexMayLag=alternate.indexMayLag;
       }
     }
-    return {...resultFor([],false),...(navigationReference?{navigation:{match:'missing'}}:{})};
+    const normalized=query.normalize('NFKC').toLowerCase();
+    const verified=(hit:SearchHit)=>hit.snippet.slice(hit.snippetContext?.prefix?.length??0).normalize('NFKC').toLowerCase().includes(normalized);
+    const results=lexical?.results.flatMap(hit=>{
+      if(!hit.passages)return verified(hit)?[hit]:[];
+      const matches=hit.passages.filter(verified);
+      return matches.length?[{...matches[0]!,passages:matches}]:[];
+    })??[];
+    const response={...resultFor([],false),...lexical,...resultFor(results,lexical?.indexMayLag??false),granularity,
+      documentCount:new Set(results.map(hit=>hit.id)).size,
+      passageCount:results.reduce((count,hit)=>count+(hit.passages?.length??1),0),
+      ...(granularity==='grouped'?{passagesPerDocument:groupLimit}:{})};
+    if(literal?.partialResults)response.partialResults={...literal.partialResults,...lexical?.partialResults};
+    if(unavailableChannels.length)return {...response,degraded:true,unavailableChannels};
+    if(response.partialResults)return {...response,degraded:true};
+    return {...response,...(!results.length&&navigationReference?{navigation:{match:'missing'}}:{})};
   }
   const lexicalTask=passageHybrid?undefined:retrieveLiteral();
   if(mixed && lexicalTask){
@@ -292,14 +314,21 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
     }
   })();
   const withExpansion=async(getRows:()=>SearchRow[],indexMayLag:boolean,hybrid=false,rerankRequested=false)=>{
-    if(expandSemantic){
-      let preview=await passages(getRows(),indexMayLag,hybrid);
+    const nextExpansion=()=>expandSemantic;
+    let expand=nextExpansion();
+    if(expand){
+      const cache:PassagePreview={snippets:new Map()};
+      let preview=await passages(getRows(),indexMayLag,hybrid,false,cache);
       const located=(response:SearchResult)=>response.results.filter(hit=>
         (hit.passages??[hit]).some(candidate=>candidate.sourceStart!==undefined&&!candidate.locationDegraded)).length;
-      while(expandSemantic && located(preview)<limit && await expandSemantic()){
-        preview=await passages(getRows(),indexMayLag,hybrid);
+      while(expand && located(preview)<limit){
+        const expanded=await expand();
+        preview=await passages(getRows(),indexMayLag,hybrid,false,cache);
+        if(!expanded)break;
+        expand=nextExpansion();
       }
       if(!input.rerank||!rerankRequested)return preview;
+      return passages(getRows(),indexMayLag,hybrid,rerankRequested,cache);
     }
     return passages(getRows(),indexMayLag,hybrid,rerankRequested);
   };

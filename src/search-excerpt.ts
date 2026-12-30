@@ -41,6 +41,10 @@ function sourceRegion(content:string,start:number,end:number){
  return {source:prefix+content.slice(start,end),start:contextStart,end,plain:false,lineStart:contextLine,lineEnd:lineEndNumber};
 }
 
+export function matchesIndexedSpan(raw:string,source:string,startsBody:boolean){
+ return startsBody?raw.endsWith(source):raw===source;
+}
+
 export function verifiedSourceSpan(raw:string,document:SearchDocument,chunkIndex?:number,sourceSpan?:{start:number;end:number}){
  if(chunkIndex!==undefined||sourceSpan){
   const prefix=document.name.length+1;
@@ -48,7 +52,7 @@ export function verifiedSourceSpan(raw:string,document:SearchDocument,chunkIndex
    const {start,end}=sourceSpan;
    // Offsets are into the original body, not the filename-prefixed projection.
    if(Number.isInteger(start)&&Number.isInteger(end)&&start>=0&&end>start&&end<=document.content.length&&
-      (start===0?raw.endsWith(document.content.slice(start,end)):raw===document.content.slice(start,end)))
+      matchesIndexedSpan(raw,document.content.slice(start,end),start===0))
     return {start,end};
   }else if(chunkIndex!==undefined){
    // Older published chunks retain their original boundary algorithm.

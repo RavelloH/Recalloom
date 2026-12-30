@@ -8,9 +8,12 @@ const MAX_FULL_BYTES=12*1024*1024;
 const MAX_RECORDS=90;
 const MAX_WINDOWS=8;
 const MAX_WINDOW_BYTES=2*1024*1024;
+const SPAN_CONTEXT=512;
+const MAX_INDEXED_SPAN=4096;
 
 type Original=Omit<PassageDocument,'content'> & {id:string;bytes:number;embeddedNul:number;content:string|null};
 type WindowRow=Omit<SourceWindow,'content'> & {id:string;revision:number;ordinal:number;content:string|null};
+type SpanRequest={id:string;revision:number;start:number;end:number};
 
 function utf16Length(value:string){
  let withoutLeadingBytes=value;
@@ -26,7 +29,8 @@ const newlineCount=(value:string)=>{
  return `length(${normalized})-length(replace(${normalized},char(10),''))`;
 };
 
-export async function loadPassageSources(env:Env,query:string,rows:SearchCandidate[],scope:string,bind:(string|number)[]){
+export async function loadPassageSources(env:Env,query:string,rows:SearchCandidate[],scope:string,bind:(string|number)[],
+ previous?:Map<string,PassageDocument>){
  const byRecord=new Map<string,SearchCandidate[]>();
  for(const row of rows){
   const prior=byRecord.get(row.id);
@@ -39,15 +43,20 @@ export async function loadPassageSources(env:Env,query:string,rows:SearchCandida
  const originals=(await env.DB.prepare(`WITH RECURSIVE eligible AS MATERIALIZED (
    SELECT r.id,r.name,r.status,r.folder_id,c.revision,f.name AS folderName,CAST(j.key AS INTEGER) AS priority,
      length(CAST(c.content AS BLOB)) AS bytes,instr(c.content,char(0)) AS embeddedNul,
-     CASE WHEN length(CAST(c.content AS BLOB))<=? THEN c.content END AS content
-   FROM json_each(?) j JOIN records r ON r.id=j.value JOIN record_contents c ON c.record_id=r.id
+     CASE WHEN length(CAST(c.content AS BLOB))<=? AND (json_extract(j.value,'$.revision') IS NOT c.revision
+       OR json_extract(j.value,'$.name') IS NOT r.name) THEN c.content END AS content
+   FROM json_each(?) j JOIN records r ON r.id=json_extract(j.value,'$.id') JOIN record_contents c ON c.record_id=r.id
    LEFT JOIN folders f ON f.id=r.folder_id WHERE ${scope}
   ), ${recordPathChain('SELECT id,folder_id,name,0 FROM eligible')}
   SELECT e.*, '/'||chain.path AS path FROM eligible e LEFT JOIN chain
    ON chain.record_id=e.id AND chain.folder_id IS NULL ORDER BY e.priority`)
-  .bind(INLINE_BYTES,JSON.stringify(ids),...bind).all<Original>()).results;
+  .bind(INLINE_BYTES,JSON.stringify(ids.map(id=>{
+   const cached=previous?.get(id);
+   return {id,...(cached&&!cached.partial?{revision:cached.revision,name:cached.name}:{})};
+  })),...bind).all<Original>()).results;
  const metadata=new Map(originals.map(row=>[row.id,row]));
  const windows:Array<{id:string;revision:number;position:number}>=[];
+ const spans:SpanRequest[]=[];
  const full:Original[]=[];
  for(const record of originals){
   const candidates=byRecord.get(record.id)!.filter(row=>row.revision===record.revision);
@@ -56,13 +65,32 @@ export async function loadPassageSources(env:Env,query:string,rows:SearchCandida
    current.set(record.id,{...record,content:record.content});
    continue;
   }
-  const literal=candidates[0]!;
-  if(!record.embeddedNul && candidates.every(row=>row.source==='literal') && literal.matchPosition && literal.matchPosition>0){
-   windows.push({id:record.id,revision:record.revision,position:literal.matchPosition});
-  }else full.push(record);
+  const prior=previous?.get(record.id);
+  const cached=prior?.revision===record.revision && prior.name===record.name?prior:undefined;
+  const literal=candidates.find(row=>row.source==='literal' && row.matchPosition && row.matchPosition>0);
+  const needsFull=record.embeddedNul || candidates.some(row=>
+   !row.sourceSpan && !(row.source==='literal' && row.matchPosition && row.matchPosition>0));
+  if(cached && !cached.partial){
+   current.set(record.id,{...record,content:cached.content});
+   if(record.bytes>INLINE_BYTES && needsFull)full.push(record);
+   continue;
+  }
+  if(cached)current.set(record.id,{...record,content:'',partial:true,windows:cached.windows,spanWindows:cached.spanWindows});
+  if(needsFull)full.push(record);
+  if(record.embeddedNul)continue; // SQLite character positions stop at NUL.
+  if(literal && !cached?.windows)windows.push({id:record.id,revision:record.revision,position:literal.matchPosition!});
+  const seen=new Set<number>();
+  for(const row of candidates){
+   const span=row.sourceSpan;
+   if(!span || !Number.isSafeInteger(span.start) || !Number.isSafeInteger(span.end) || span.start<0 ||
+      span.end<=span.start || span.end-span.start>MAX_INDEXED_SPAN || span.end>record.bytes)continue;
+   if(seen.has(span.start) || cached?.spanWindows?.has(span.start))continue;
+   spans.push({id:record.id,revision:record.revision,...span});
+   seen.add(span.start);
+  }
  }
  // Limit bytes pulled from SQLite even for compatibility hits that require
- // their complete original (legacy vector offsets and mixed source spans).
+ // their complete original (for example, a legacy vector with no offsets).
  // A large declined candidate never consumes the budget of a later record.
  let fullBytes=0;
  let batch:Original[]=[];
@@ -81,21 +109,73 @@ export async function loadPassageSources(env:Env,query:string,rows:SearchCandida
   batch=[];batchBytes=0;
  };
  for(const record of full){
-  if(record.bytes>FULL_BATCH_BYTES||fullBytes+record.bytes>MAX_FULL_BYTES){truncated=true;continue;}
-  if(batchBytes+record.bytes>FULL_BATCH_BYTES)await loadFull();
+  if(record.bytes>FULL_BATCH_BYTES||fullBytes+record.bytes>MAX_FULL_BYTES){
+   if(!current.get(record.id)?.partial)current.delete(record.id);
+   truncated=true;continue;
+  }
   fullBytes+=record.bytes;
+  if(current.get(record.id)?.partial===undefined && current.has(record.id))continue;
+  if(batchBytes+record.bytes>FULL_BATCH_BYTES)await loadFull();
   batchBytes+=record.bytes;
   batch.push(record);
  }
  await loadFull();
+ const encoder=new TextEncoder();
+ let windowBytes=0;
+ for(const document of current.values()){
+  for(const window of document.windows??[])windowBytes+=encoder.encode(window.content).byteLength;
+  for(const window of document.spanWindows?.values()??[])windowBytes+=encoder.encode(window.content).byteLength;
+ }
+ const indexed=spans.filter(({id})=>current.get(id)?.partial??true);
+ for(let i=0;i<indexed.length;i+=16){
+  if(windowBytes>=MAX_WINDOW_BYTES){truncated=true;break;}
+  // SQLite counts code points. The total supplementary count bounds the
+  // binary search for the UTF-16 offset. For BMP-only text the bounds agree.
+  const list=(await env.DB.prepare(`WITH RECURSIVE
+    requested AS MATERIALIZED (
+     SELECT CAST(j.key AS INTEGER) AS ordinal,r.id,c.revision,c.content AS body,
+       json_extract(j.value,'$.start') AS target,length(c.content) AS points,${utf16Length('c.content')} AS units
+     FROM json_each(?) j JOIN records r ON r.id=json_extract(j.value,'$.id')
+     JOIN record_contents c ON c.record_id=r.id
+     WHERE c.revision=json_extract(j.value,'$.revision') AND ${scope}
+    ), positions(ordinal,lo,hi,probe) AS (
+     SELECT ordinal,max(0,target-(units-points)),min(target,points),NULL FROM requested WHERE target<units
+     UNION ALL
+     SELECT p.ordinal,CASE WHEN probe<=r.target THEN (lo+hi+1)/2 ELSE lo END,
+       CASE WHEN probe>r.target THEN (lo+hi+1)/2-1 ELSE hi END,
+       CASE WHEN probe IS NULL THEN ${utf16Length('substr(r.body,1,(lo+hi+1)/2)')} END
+     FROM positions p JOIN requested r ON r.ordinal=p.ordinal WHERE lo<hi
+    ), starts AS (
+     SELECT r.id,r.revision,r.ordinal,r.body,max(0,p.lo-${SPAN_CONTEXT}) AS left
+     FROM requested r JOIN positions p ON p.ordinal=r.ordinal AND p.lo=p.hi
+    ), aligned AS (
+     SELECT *,left-CASE WHEN left>0 AND substr(body,left,2)=char(13)||char(10) THEN 1 ELSE 0 END AS point
+     FROM starts
+    ), sliced AS MATERIALIZED (
+     SELECT id,revision,ordinal,substr(body,point+1,${MAX_INDEXED_SPAN+SPAN_CONTEXT*2+2}) AS content,
+       substr(body,1,point) AS prefix FROM aligned
+    )
+    SELECT id,revision,ordinal,content,${utf16Length('prefix')} AS start,${newlineCount('prefix')} AS lines
+    FROM sliced ORDER BY ordinal`).bind(JSON.stringify(indexed.slice(i,i+16)),...bind).all<WindowRow>()).results;
+  for(const row of list){
+   if(row.content===null)continue;
+   const bytes=encoder.encode(row.content).byteLength;
+   if(windowBytes+bytes>MAX_WINDOW_BYTES){truncated=true;continue;}
+   windowBytes+=bytes;
+   const record=metadata.get(row.id)!;
+   const document=current.get(row.id)??{...record,content:'',partial:true};
+   document.spanWindows??=new Map();
+   document.spanWindows.set(indexed[i+row.ordinal]!.start,{start:row.start,lines:row.lines,content:row.content});
+   current.set(row.id,document);
+  }
+ }
  // Literal positions from instr() are code-point offsets. Only the window
  // crosses the binding, with the prefix summarized in SQLite for exact JS
  // offsets and CRLF-aware line numbering. Each query reads at most eight
  // windows from a small group of records.
- let windowBytes=0;
+ const pending=windows.filter(({id})=>current.get(id)?.partial??true);
  const width=512+Array.from(query).length+1536;
- const encoder=new TextEncoder();
- for(let i=0;i<windows.length;i+=4){
+ for(let i=0;i<pending.length;i+=4){
   if(windowBytes>=MAX_WINDOW_BYTES){truncated=true;break;}
   const list=(await env.DB.prepare(`WITH RECURSIVE
     options(needle,max_hits,width) AS (VALUES(?,?,?)),
@@ -129,15 +209,15 @@ export async function loadPassageSources(env:Env,query:string,rows:SearchCandida
     )
     SELECT id,revision,ordinal,content,${utf16Length('prefix')} AS start,${newlineCount('prefix')} AS lines
     FROM sliced ORDER BY priority,ordinal`).bind(query.toLowerCase(),MAX_WINDOWS,width,
-    JSON.stringify(windows.slice(i,i+4)),...bind).all<WindowRow>()).results;
+    JSON.stringify(pending.slice(i,i+4)),...bind).all<WindowRow>()).results;
   for(const row of list){
    if(row.content===null){truncated=true;continue;}
    const bytes=encoder.encode(row.content).byteLength;
    if(windowBytes+bytes>MAX_WINDOW_BYTES){truncated=true;continue;}
    windowBytes+=bytes;
    const record=metadata.get(row.id)!;
-   const document=current.get(row.id)??{...record,content:'',windows:[]};
-   document.windows!.push({start:row.start,lines:row.lines,content:row.content});
+   const document=current.get(row.id)??{...record,content:'',partial:true};
+   (document.windows??=[]).push({start:row.start,lines:row.lines,content:row.content});
    current.set(row.id,document);
   }
  }
