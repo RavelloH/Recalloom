@@ -6,6 +6,9 @@ Run from the repository root with Node.js 24 and the frozen dependencies.
 pnpm exec tsx scripts/search-eval/run.ts --validate
 pnpm exec tsx scripts/search-eval/run.ts --output .agents/search-v2/p0-local.json
 pnpm exec tsx scripts/search-eval/run.ts --cloud --output .agents/search-v2/p0-cloud.json
+pnpm exec tsx scripts/search-eval/run.ts --cloud --with-lexical-index --granularity passage --output .agents/search-v2/candidate-ann.json
+pnpm exec tsx scripts/search-eval/run.ts --cloud --exact --cache .agents/search-v2/embedding-cache.json --with-lexical-index --granularity passage --rerank --output .agents/search-v2/candidate-rerank.json
+pnpm exec tsx scripts/search-eval/d1.ts
 ```
 
 Create the ignored output directory before running. The offline run uses the 13 metadata, literal and empty-query probes. The cloud run needs `CLOUDFLARE_API_TOKEN` and, for a multi-account token, `CLOUDFLARE_ACCOUNT_ID`. It uses the existing isolated `recalloom-memory-v2-rc1-knowledge` index, a random namespace, and Workers AI. It uploads only public or synthetic test text and cleans up only IDs from its own run. No production records or index are used. Local SQLite runs all repository migrations.
@@ -13,6 +16,8 @@ Create the ignored output directory before running. The offline run uses the 13 
 The corpus contains eight public documentation files read from the pinned source tree and ten synthetic records. The 118 queries divide into 32 tuning and 86 locked by document family. Evidence labels use one-based inclusive lines at the fixture revision. A hit earns at most one evidence label and only when it covers the full labeled interval. Navigation labels judge identity and revision. The locked queries cover routing, multiline evidence, scope, negation, technical tokens, freshness and no-answer probes. This is a small editorial benchmark with no production corpus, user feedback or independent annotation.
 
 Use `--implementation` to point at a separately extracted source tree and `--granularity` to test an explicit result shape. For the baseline, extract `src/` from commit `3c7f4c043a8febbdf0cfb381000c2f3c9ddd79b6` into an ignored directory under the repository so it can resolve the installed dependencies. Use the identical fixture and switch only the implementation when comparing. The runner records per-query rankings, errors, returned positions, scope violations and call counts. Wall time includes network round trips in cloud mode. Node process CPU and local SQL call counts are separate from Workers CPU, D1 rows read or billed usage.
+
+Use `--exact` to compare rankings against the same cached Gemma embeddings with exhaustive cosine similarity. Use `--rerank` to opt into the actual Workers AI adapter. An exact run excludes ANN effects and reuses embeddings preloaded into the local cache. Its timing results are separate from the managed Vectorize and uncached baselines. The D1 experiment needs the empty isolated RC database, creates prefixed temporary FTS tables there, tests the actual publication SQL and compares tokenizers, then removes its fixtures and schema objects.
 
 ## Baseline snapshot
 

@@ -107,3 +107,23 @@ test('ID-only D1 authority excludes stale generations and flags unverifiable leg
     assert.equal((await search(f.env,input)).count,0);
   }finally{f.sql.close();}
 });
+
+test('scoped semantic retrieval expands topK at most once and reuses its embedding',async()=>{
+  const f=setup();
+  try{
+    const calls:number[]=[];
+    f.env.VECTORIZE={query:async(_vector:number[],options:VectorizeQueryOptions)=>{
+      calls.push(options.topK!);
+      const matches=Array.from({length:20},(_,index)=>({id:'out-of-scope-'+index,score:.99}));
+      if(options.topK===40)matches.push({id:'probe-0',score:.95});
+      return {matches};
+    }} as typeof f.env.VECTORIZE;
+    const scoped=await search(f.env,{
+      query:'calibration',mode:'semantic',granularity:'passage',folderId:folder,limit:1,
+    });
+    assert.deepEqual(calls,[20,40]);
+    assert.equal(f.embeds(),1);
+    assert.equal(scoped.results[0]?.id,id);
+    assert.equal(scoped.count,1);
+  }finally{f.sql.close();}
+});

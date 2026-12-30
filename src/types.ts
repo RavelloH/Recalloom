@@ -18,6 +18,7 @@ export interface Env {
   /** Local fixture only: never call paid embedding services from browser regressions. */
   INDEX_BACKGROUND_ENABLED?: string;
   SEARCH_V2_HYBRID?: 'true'|'false';
+  SEARCH_V2_LEXICAL_BACKGROUND?: 'true'|'false';
 }
 export type RecordKind = 'document' | 'task_list';
 export type RecordStatus = 'draft' | 'active' | 'completed' | 'superseded' | 'archived';

@@ -161,6 +161,19 @@ async function main(){
   assertStatus(exactResult,200,'exact search');
   assert.equal(exactResult.data.navigation.match,'exact');
   assert.equal(exactResult.data.items[0].path,'/'+folderInfo.data.name+'/beacon.md');
+  const missing=await api('/api/search?granularity=passage&mode=literal&query=synthetic-no-match-98E0B');
+  assertStatus(missing,200,'missing literal query');
+  assert.equal(missing.data.count,0);
+  const lagging=await api('/api/search?granularity=passage&mode=lexical&query=beacon+calibration');
+  assertStatus(lagging,200,'lexical index lag');
+  assert.equal(lagging.data.lexicalIndexMayLag,true);
+  assert.equal(lagging.data.count,0);
+  console.log('PASS search example '+JSON.stringify({
+    passages:passageResult.data.items.map(({id,revision,lineStart,lineEnd,sourceStart,sourceEnd})=>({id,revision,lineStart,lineEnd,sourceStart,sourceEnd})),
+    grouped:{count:groupedResult.data.count,passageCount:groupedResult.data.passageCount},
+    exact:{match:exactResult.data.navigation.match,source:exactResult.data.items[0].source},
+    missing:missing.data.count,lagging:{count:lagging.data.count,lexicalIndexMayLag:lagging.data.lexicalIndexMayLag},
+  }));
   const overview=await api('/api/overview?folderId='+folderId);
   assertStatus(overview,200,'general knowledge overview');
   assert.equal(overview.data.folder.name,folder.data.name);

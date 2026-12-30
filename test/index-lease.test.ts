@@ -367,6 +367,7 @@ test('garbage collection retains async deletions and never deletes published IDs
 });
 test('queue schedules a short delayed retry without polling idle work',async()=>{
  const f=fixture();
+ f.env.SEARCH_V2_LEXICAL_BACKGROUND='false';
  await createRecord(f.env,{name:'retry.md',content:'body'});
  f.sql.prepare("UPDATE index_jobs SET state='retry',next_retry_at=?").run(new Date(Date.now()+10000).toISOString());
  const messages:Array<{message:IndexWakeMessage;delay?:number}>=[];
@@ -378,6 +379,22 @@ test('queue schedules a short delayed retry without polling idle work',async()=>
  assert.ok(messages[0]!.delay!>=9&&messages[0]!.delay!<=10);
  await scheduleIndexWork(f.env);
  assert.equal(messages.length,1);
+});
+
+test('queue wakes for pending lexical work while semantic indexing is paused',async()=>{
+ const f=fixture();
+ await createRecord(f.env,{name:'lexical-queue.md',content:'independent text'});
+ f.sql.prepare("UPDATE background_controls SET index_paused=1 WHERE id=1").run();
+ const messages:Array<{message:IndexWakeMessage;delay?:number}>=[];
+ f.env.INDEX_QUEUE={send:async(message:IndexWakeMessage,options?:{delaySeconds?:number})=>{
+   messages.push({message,delay:options?.delaySeconds});
+ }} as unknown as Env['INDEX_QUEUE'];
+ await scheduleIndexWork(f.env);
+ assert.equal(messages[0]?.delay,1);
+ await consumeIndexWake(f.env,messages[0]!.message);
+ assert.equal(f.sql.prepare('SELECT count(*) AS n FROM search_lexical_publications').get()?.n,1);
+ assert.equal(f.sql.prepare('SELECT state FROM index_jobs').get()?.state,'pending');
+ assert.equal(f.embeddings.length,0);
 });
 
 test('large garbage manifest reads respect Vectorize 20-ID limit',async()=>{

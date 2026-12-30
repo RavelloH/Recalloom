@@ -54,11 +54,11 @@ Cloudflare 构建环境曾出现已声明依赖在 pnpm 隔离目录中无法解
 | `pnpm test:migrations` | 临时本地 D1 数据迁移回放 | 不接触生产，但可能较慢 |
 | `pnpm test:editor` | 使用隔离 Worker/D1 的核心编辑器浏览器 E2E | 本地 `.dev.vars` + 浏览器 |
 
-- `.github/workflows/quality.yml` 在 Push/PR 上先检查 CodeMirror/Babel 依赖链接，再运行静态检查、单元测试、构建及包体预算检查，不执行远端 D1 迁移。
+- `.github/workflows/quality.yml` 在 Push/PR 上验证依赖链接、类型、单元测试、构建和包体预算，并用临时 Worker、D1 和浏览器检查搜索、MCP、Web API 和 OAuth。独立迁移任务在本地 D1 回放空库、旧库和重复应用场景。
 - `scripts/` 中的 E2E 可能属于核心套件或单独的可重复回归测试；单次开发任务的临时脚本应放在被 Git 忽略的 `.agents/`。
 - UI 回归不仅验证 SVG 或 DOM 是否存在，还应验证 Computed Style、可见性、尺寸和实际交互。`web-bundle-loading-e2e.mjs` 通过隔离浏览器请求记录确认路由、命令面板与原生滚动条策略不会提前下载功能脚本。
 - OAuth、归档/永久删除、关系网和迁移必须在隔离环境进行专项测试，不能用单元测试代替。
-- 本地迁移测试会启动隔离的 Wrangler/D1，执行成本高于纯单元测试，因此与快速 CI 分开运行。
+- 本地迁移测试会启动隔离的 Wrangler/D1，执行时间通常长于纯单元测试。
 
 ## 代码维护约定
 

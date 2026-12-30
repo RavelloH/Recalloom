@@ -164,13 +164,28 @@ try{
         if(rank===1)first++;
         if(rank>0)top3++;
       }
-      comparison.push({variant,first,top3,ranks,writes,reads:summarize(metrics.slice(searchStart)),
-        projectedUtf8Bytes:Buffer.byteLength(projections.join(''))});
+      const reads=summarize(metrics.slice(searchStart));
+      const blocks=await query(`SELECT coalesce(sum(length(block)),0) AS bytes FROM ${table}_data`);
+      comparison.push({variant,first,top3,ranks,writes,reads,
+        projectedUtf8Bytes:Buffer.byteLength(projections.join('')),ftsDataBlockBytes:blocks.results[0]?.bytes});
     }finally{
       await query(`DROP TABLE IF EXISTS ${table}`);
     }
   }
-  console.log(JSON.stringify({database,operations,indexed,plan:plan.results.map(row=>row.detail),comparison,overall:summarize(metrics)},null,2));
+  const table=prefix+'weights';
+  const weightComparison=[];
+  try{
+    await query(`CREATE VIRTUAL TABLE ${table} USING fts5(title,body)`);
+    await query(`INSERT INTO ${table}(rowid,title,body) VALUES (1,'Saffron relay','Calibration information'),(2,'Polar relay','Saffron relay controls the isolation switch'),(3,'Relay','Other records mention the Saffron relay')`);
+    for(const weight of [1,2,4]){
+      const rows=await query(`SELECT rowid,bm25(${table},?,1) AS score FROM ${table} WHERE ${table} MATCH ? ORDER BY score,rowid`,
+        [weight,lexicalMatch('Saffron relay')]);
+      weightComparison.push({titleWeight:weight,resultOrder:rows.results.map(row=>row.rowid)});
+    }
+  }finally{
+    await query(`DROP TABLE IF EXISTS ${table}`);
+  }
+  console.log(JSON.stringify({database,operations,indexed,plan:plan.results.map(row=>row.detail),comparison,weightComparison,overall:summarize(metrics)},null,2));
 }finally{
   await query('DELETE FROM records WHERE id IN (SELECT value FROM json_each(?))',[JSON.stringify(ids)]);
   await query('DELETE FROM folders WHERE id IN (SELECT value FROM json_each(?))',[JSON.stringify(folders)]);

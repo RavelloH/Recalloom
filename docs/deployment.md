@@ -62,6 +62,12 @@ Worker 创建后，在其 **Settings → Variables and Secrets** 中添加运行
 
 已有实例升级 Memory V2 前，请先阅读 [升级与验收](memory-v2-upgrade.md)，准备备份并核对自动部署和回滚边界。
 
+### 全文索引迁移
+
+迁移 0047 新增独立的全文索引、待处理任务和发布代际。迁移后产生的正文修订会加入全文任务。旧正文通过 `index_pending(channel="lexical")` 分页入队，进度由 `index_diagnostics.lexical` 返回。词法回填和重建不会调用向量模型。
+
+分批上线时，可以先将 `SEARCH_V2_HYBRID=false` 设为旧混合检索路径，验证全文读写和回填后再切到新融合。需要停止全文后台处理时，可设置 `SEARCH_V2_LEXICAL_BACKGROUND=false`。独立的管理命令仍能明确排队或执行一批全文任务；原有向量索引继续运行。新旧 Worker 在迁移后共用数据库写入路径前，先验证触发器、回填和版本回滚。优先通过上述开关回退并保留索引及原文，数据库级回退使用升级前的备份或恢复点。
+
 ## 3. 连接 MCP 客户端
 
 部署完成后，在支持 Streamable HTTP MCP 和 OAuth 的客户端中添加：

@@ -30,9 +30,11 @@ type SearchResult={
   passagesPerDocument?:number;degraded?:true;unavailableChannels?:Array<'bm25'|'literal'|'semantic'|'rerank'>;
   rerankState?:'applied'|'unavailable';
   lexicalIndexMayLag?:boolean;semanticIndexMayLag?:boolean;
+  semanticExpansionUnavailable?:true;
   navigation?:{match:'exact'|'ambiguous'|'missing';candidateCount?:number};
 };
 type Original=SearchDocument&{id:string;status:string;folderName?:string|null;path?:string};
+const MAX_SOURCE_READ_BYTES=4*1024*1024;
 
 export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
   const query=input.query.trim(),mode=input.mode??'auto',limit=input.limit??10;
@@ -67,6 +69,7 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
     });
   };
   const semanticCandidates:SearchRow[]=[];
+  let semanticExpansionUnavailable=false;
   const filterSql=["r.status != 'archived'"];
   const bind:(string|number)[]=[];
   if(input.collectionRule){
@@ -89,9 +92,15 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
     const current=new Map<string,Original>();
     if(ids.length){
       const originals=(await env.DB.prepare(
-        'SELECT r.id,r.name,r.status,c.revision,c.content,f.name AS folderName FROM records r JOIN record_contents c ON c.record_id=r.id '+
-        'LEFT JOIN folders f ON f.id=r.folder_id WHERE r.id IN (SELECT value FROM json_each(?)) AND '+scope
-      ).bind(JSON.stringify(ids),...bind).all<Original>()).results;
+        `WITH bounded AS (
+          SELECT r.id,r.name,r.status,c.revision,r.folder_id,
+            sum(length(CAST(c.content AS BLOB))) OVER (ORDER BY CAST(j.key AS INTEGER)) AS bytes
+          FROM json_each(?) j JOIN records r ON r.id=j.value JOIN record_contents c ON c.record_id=r.id
+          WHERE ${scope}
+        )
+        SELECT b.id,b.name,b.status,b.revision,c.content,f.name AS folderName FROM bounded b
+        JOIN record_contents c ON c.record_id=b.id LEFT JOIN folders f ON f.id=b.folder_id WHERE b.bytes<=?`
+      ).bind(JSON.stringify(ids),...bind,MAX_SOURCE_READ_BYTES).all<Original>()).results;
       const paths=await recordPaths(env,originals.map(row=>row.id));
       for(const row of originals)current.set(row.id,{...row,path:paths.get(row.id)});
     }
@@ -195,34 +204,49 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
     if(semantic){
       const vector=(await embed(env,['task: search result | query: '+query]))[0]!;
       const idOnly=Boolean(input.granularity)||passageHybrid||Boolean(input.rerank);
-      const result=await env.VECTORIZE.query(vector,{
-        topK:Math.min(idOnly?100:50,Math.max(20,limit*5)),returnMetadata:idOnly?'none':'all'
-      });
-      const candidates=result.matches.filter(m=>
-        Number.isFinite(m.score) && m.score>=minScore && (idOnly || (m.metadata && typeof m.metadata.record_id==='string'))
-      );
-      if(candidates.length){
-        // One D1 read instead of a separate record and chunk query per vector hit.
-        const chunkIds=[...new Set(candidates.map(c=>c.id))];
-        const where=[idOnly?'s.chunk_id IN (SELECT value FROM json_each(?))':"s.chunk_id IN ("+chunkIds.map(()=>'?').join(',')+")",
-          's.revision=c.revision',...filterSql];
-        const rows=(await env.DB.prepare(
-          'SELECT s.chunk_id,s.content,r.id,r.name,r.kind,r.status,c.revision,s.chunk_index,s.source_start,s.source_end '+(input.includeFolderName?',f.name AS folderName ':'')+
-          'FROM search_chunks s JOIN records r ON r.id=s.record_id '+
-          'JOIN record_contents c ON c.record_id=r.id '+(input.includeFolderName?'LEFT JOIN folders f ON f.id=r.folder_id ':'')+'WHERE '+where.join(' AND ')
-        ).bind(...(idOnly?[JSON.stringify(chunkIds)]:chunkIds),...bind).all()).results as Array<{
-          chunk_id:string;chunk_index?:number;source_start?:number|null;source_end?:number|null;content:string;id:string;name:string;kind:string;status:string;revision:number;folderName?:string|null
-        }>;
-        const byChunk=new Map(rows.map(row=>[row.chunk_id,row]));
-        for(const hit of candidates){
-          const row=byChunk.get(hit.id);
-          if(!row||(!idOnly&&(row.id!==hit.metadata!.record_id||row.revision!==Number(hit.metadata!.revision))))continue;
-          const score=intentScore(row.name+'\n'+row.content,hit.score);
-          if(score<minScore)continue;
-          semanticCandidates.push({
-            id:row.id,name:row.name,kind:row.kind,status:row.status,revision:row.revision,
-            score,semanticScore:hit.score,source:'semantic',sourceText:row.content,chunkIndex:row.chunk_index,sourceSpan:row.source_start!=null&&row.source_end!=null?{start:row.source_start,end:row.source_end}:undefined,folderName:row.folderName
-          });
+      const topK=Math.min(idOnly?100:50,Math.max(20,limit*5));
+      const seen=new Set<string>();
+      const retrieve=async(size:number)=>{
+        const result=await env.VECTORIZE.query(vector,{topK:size,returnMetadata:idOnly?'none':'all'});
+        const candidates=result.matches.filter(m=>
+          !seen.has(m.id) && Number.isFinite(m.score) && m.score>=minScore && (idOnly || (m.metadata && typeof m.metadata.record_id==='string'))
+        );
+        if(candidates.length){
+          // One D1 read instead of a separate record and chunk query per vector hit.
+          const chunkIds=[...new Set(candidates.map(c=>c.id))];
+          const where=[idOnly?'s.chunk_id IN (SELECT value FROM json_each(?))':"s.chunk_id IN ("+chunkIds.map(()=>'?').join(',')+")",
+            's.revision=c.revision',...filterSql];
+          const rows=(await env.DB.prepare(
+            'SELECT s.chunk_id,s.content,r.id,r.name,r.kind,r.status,c.revision,s.chunk_index,s.source_start,s.source_end '+(input.includeFolderName?',f.name AS folderName ':'')+
+            'FROM search_chunks s JOIN records r ON r.id=s.record_id '+
+            'JOIN record_contents c ON c.record_id=r.id '+(input.includeFolderName?'LEFT JOIN folders f ON f.id=r.folder_id ':'')+'WHERE '+where.join(' AND ')
+          ).bind(...(idOnly?[JSON.stringify(chunkIds)]:chunkIds),...bind).all()).results as Array<{
+            chunk_id:string;chunk_index?:number;source_start?:number|null;source_end?:number|null;content:string;id:string;name:string;kind:string;status:string;revision:number;folderName?:string|null
+          }>;
+          const byChunk=new Map(rows.map(row=>[row.chunk_id,row]));
+          for(const hit of candidates){
+            if(seen.has(hit.id))continue;
+            seen.add(hit.id);
+            const row=byChunk.get(hit.id);
+            if(!row||(!idOnly&&(row.id!==hit.metadata!.record_id||row.revision!==Number(hit.metadata!.revision))))continue;
+            const score=intentScore(row.name+'\n'+row.content,hit.score);
+            if(score<minScore)continue;
+            semanticCandidates.push({
+              id:row.id,name:row.name,kind:row.kind,status:row.status,revision:row.revision,
+              score,semanticScore:hit.score,source:'semantic',sourceText:row.content,chunkIndex:row.chunk_index,sourceSpan:row.source_start!=null&&row.source_end!=null?{start:row.source_start,end:row.source_end}:undefined,folderName:row.folderName
+            });
+          }
+        }
+        return result.matches.length;
+      };
+      const received=await retrieve(topK);
+      if(idOnly && received===topK && topK<100 && bind.length && semanticCandidates.length<limit){
+        // Search a larger bounded window once when the global results filled
+        // topK but the authoritative D1 scope rejected most candidates.
+        try{await retrieve(Math.min(100,topK*2));}
+        catch(error){
+          if(!semanticCandidates.length)throw error;
+          semanticExpansionUnavailable=true;
         }
       }
     }
@@ -248,6 +272,7 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
     const response=await passages(inRankOrder,lexicalIndexMayLag||semanticIndexMayLag,true,true);
     if(response.rerankState==='unavailable')unavailableChannels.push('rerank');
     return {...response,lexicalIndexMayLag,semanticIndexMayLag,
+      ...(semanticExpansionUnavailable?{degraded:true,semanticExpansionUnavailable:true}:{}),
       ...(unavailableChannels.length?{degraded:true,unavailableChannels}:{})};
   }
   const unavailableChannels:Array<'literal'|'semantic'>=[];
@@ -261,7 +286,8 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
     semanticCandidates.sort((a,b)=>b.score-a.score);
     const response=await passages([...lexicalResults,...semanticCandidates],semantic,mixed,semantic);
     const channels=[...unavailableChannels,...(response.unavailableChannels??[])];
-    return {...response,...(channels.length?{degraded:true,unavailableChannels:channels}:{})};
+    return {...response,...(channels.length?{degraded:true,unavailableChannels:channels}:{}),
+      ...(semanticExpansionUnavailable?{degraded:true,semanticExpansionUnavailable:true}:{})};
   }
   if(mode==='metadata'||mode==='literal'){
     const results=await finish(lexicalResults.slice(0,limit));
