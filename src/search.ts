@@ -11,11 +11,12 @@ import {isFullUuid,isShortIdRef} from './short-id.js';
 import {resolvePath} from './storage/folders.js';
 import {recordPaths} from './record-paths.js';
 import {renderPassages,searchGranularities,type SearchCandidate,type SearchGranularity,type SearchHit} from './search-passage.js';
+import {searchLexical} from './search-lexical.js';
 
 export {EMBEDDING_MODEL,EMBEDDING_DIMENSIONS,splitText,processIndexJobs} from './indexing.js';
 import {embed} from './indexing.js';
 type SearchRow=SearchCandidate;
-export const searchModes=['metadata','literal','semantic','hybrid','auto'] as const;
+export const searchModes=['metadata','literal','semantic','hybrid','auto','lexical'] as const;
 export {searchGranularities};
 export type SearchMode=typeof searchModes[number];
 export type SearchInput={
@@ -26,6 +27,7 @@ type SearchResult={
   results:SearchHit[];count:number;mode:SearchMode;indexMayLag:boolean;
   granularity?:SearchGranularity;documentCount?:number;passageCount?:number;
   passagesPerDocument?:number;degraded?:true;unavailableChannels?:Array<'literal'|'semantic'>;
+  lexicalIndexMayLag?:boolean;
   navigation?:{match:'exact'|'ambiguous'|'missing';candidateCount?:number};
 };
 type Original=SearchDocument&{id:string;status:string;folderName?:string|null;path?:string};
@@ -94,6 +96,10 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
     return {...resultFor(rendered.results,indexMayLag),...rendered,granularity,
       ...(granularity==='grouped'?{passagesPerDocument:groupLimit}:{})};
   };
+  if(mode==='lexical'){
+    const lexical=await searchLexical(env,query,scope,bind,limit);
+    return {...await passages(lexical.candidates,lexical.indexMayLag),lexicalIndexMayLag:lexical.indexMayLag};
+  }
   if(mixed && (isFullUuid(query)||isShortIdRef(query)||query.startsWith('/'))){
     let clause:string,params:string[];
     if(query.startsWith('/')){

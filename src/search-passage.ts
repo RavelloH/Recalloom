@@ -7,11 +7,11 @@ import {searchSnippetRange} from './search-snippet.js';
 export const searchGranularities=['document','passage','grouped'] as const;
 export type SearchGranularity=typeof searchGranularities[number];
 export type SearchSpan={start:number;end:number};
-export type SearchChannel='exact'|'metadata'|'literal'|'semantic';
+export type SearchChannel='exact'|'metadata'|'literal'|'bm25'|'semantic';
 export type SearchCandidate={
   id:string;name:string;kind:string;status:string;revision:number;score:number;
-  source:'exact'|'metadata'|'literal'|'semantic'|'hybrid';sourceText:string;
-  chunkIndex?:number;sourceSpan?:SearchSpan;semanticScore?:number;folderName?:string|null;
+  source:SearchChannel|'hybrid';sourceText:string;
+  chunkIndex?:number;sourceSpan?:SearchSpan;semanticScore?:number;lexicalScore?:number;folderName?:string|null;
 };
 export type SearchEvidence=SearchSpan & {source:SearchChannel};
 export type SearchHit=Omit<SearchCandidate,'sourceText'|'sourceSpan'> & {
@@ -141,6 +141,11 @@ function gather(query:string,rows:SearchCandidate[],documents:Map<string,Passage
       const local=span?literalSpans(query,content.slice(span.start,span.end))[0]:undefined;
       const match=local&&span?{start:span.start+local.start,end:span.start+local.end}:undefined;
       candidates.push({row,span,match,ranks,evidence:span?[{...span,source}]:[],locationDegraded:span?undefined:true});
+      continue;
+    }
+    if(source==='bm25'){
+      const span=row.sourceSpan && row.sourceSpan.start>=0 && row.sourceSpan.end<=content.length?row.sourceSpan:undefined;
+      candidates.push({row,span,ranks,evidence:span?[{...span,source}]:[]});
       continue;
     }
     const matches=source==='literal'?literalSpans(query,content):[];

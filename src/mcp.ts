@@ -14,6 +14,7 @@ import * as agent from './agent-tools.js';
 import {queryTasks,readTasks} from './storage/tasks.js';
 import {mutateTasks} from './storage/task-mutations.js';
 import { processIndexJobs, search, searchGranularities, searchModes } from './search.js';
+import {enqueueLexicalBackfill,lexicalIndexDiagnostics,processLexicalIndex,retryLexicalIndex} from './search-lexical-index.js';
 import {processVectorDeleteJobs} from './lifecycle.js';
 import {indexOverview,indexHealth,retryIndex} from './index-observability.js';
 import {recordRelations,graphView} from './graph.js';
@@ -172,14 +173,18 @@ const toolSchemas={
   restore_record:z.object({id:uuid,targetRevision:z.number().int().positive().describe('Historical revision to restore as a new current revision.'),expectedRevision}),
   changes:z.object({cursor:z.number().int().nonnegative().describe('Last processed change seq (start at 0, then page.nextCursor).').optional(),limit}),
   search:z.object({
-    query:z.string().min(1).max(4000).describe('Query text, title terms, or a natural-language question.'),mode:z.enum(searchModes).describe('metadata: names/descriptions; literal: exact substring; semantic: vectors; hybrid/auto: combined.').optional(),
+    query:z.string().min(1).max(4000).describe('Query text, title terms, or a natural-language question.'),mode:z.enum(searchModes).describe('metadata: names/descriptions; literal: exact substring; lexical: BM25 passages; semantic: vectors; hybrid/auto: combined.').optional(),
     granularity:z.enum(searchGranularities).describe('Use passage for original evidence in semantic or hybrid search. Use read_record with id, revision, lineStart and maxLines to verify the source. Omitted granularity returns one result per document.').optional(),
     passagesPerDocument:z.number().int().min(1).max(8).describe('Passage cap for each grouped result (default 3).').optional(),
     folderId:uuid.optional(),tag:z.string().max(64).optional(),status:statuses.optional(),limit:z.number().int().min(1).max(30).describe('Counts passages in passage mode and documents in document/grouped mode.').optional(),
     minScore:z.number().min(0).max(1).describe('Raw semantic similarity threshold, default 0.68 for Gemma 512; candidate relevance only, not answer confidence.').optional()
   }),
   index_diagnostics:z.object({}),
-  index_pending:z.object({limit:z.number().int().min(1).max(10).optional(),recordId:uuid.describe('Retry this record only; resets backoff and attempts.').optional(),rebuild:z.boolean().describe('Required true to rebuild an already completed index.').optional()}).refine(x=>!x.rebuild||Boolean(x.recordId),{message:'rebuild requires recordId'}),
+  index_pending:z.object({
+    limit:z.number().int().min(1).max(10).optional(),recordId:uuid.describe('Record to retry.').optional(),
+    rebuild:z.boolean().describe('Rebuild the selected vector record or start a new lexical backfill after enrollment completes.').optional(),
+    channel:z.enum(['semantic','lexical']).describe('Lexical enrolls one backfill page and processes bounded work independently of the vector pause.').optional()
+  }).refine(x=>!x.rebuild||Boolean(x.recordId)||x.channel==='lexical',{message:'Vector rebuild requires recordId'}),
   read_many:z.object({items:z.array(z.object({id:uuid,revision:z.number().int().positive().optional(),offsetChars:z.number().int().nonnegative().describe('Zero-based UTF-16 character offset from previous item.nextOffsetChars.').optional()})).min(1).max(12),maxChars:z.number().int().min(1000).max(60000).describe('Shared JSON output character budget across records.').optional()}),
   diff_revisions:z.object({id:uuid,fromRevision:z.number().int().positive(),toRevision:z.number().int().positive()}),
   list_tags:z.object({limit:z.number().int().min(1).max(200).optional(),cursor:pageCursor,query:z.string().max(200).optional(),usage:z.enum(['all','active','archived','unused']).optional(),sort:z.enum(['name','count','updated']).optional()}),
@@ -309,14 +314,23 @@ const toolDefinitions:Record<RecalloomToolName,ToolDefinition>={
    return agentActivity(env,cursor,limit??30,{...filter,excludeArchivedMemory});
   }},
   search:{schema:toolSchemas.search,write:false,action:async (env,actor,x)=>{const {results,...rest}=await search(env,x);return {...rest,items:results,page:{hasMore:false,nextCursor:null}};}},
-  index_diagnostics:{schema:toolSchemas.index_diagnostics,write:false,action:async (env,actor)=>{const [counts,health,autoTagging,failures,vectorCleanup]=await Promise.all([
+  index_diagnostics:{schema:toolSchemas.index_diagnostics,write:false,action:async (env,actor)=>{const [counts,health,autoTagging,failures,vectorCleanup,lexical]=await Promise.all([
       indexOverview(env),
       indexHealth(env),
       autoTaggingEnabled(env),
       env.DB.prepare("SELECT id,record_id,revision,indexed_revision,state,stage,attempts,last_error,started_at,next_retry_at,lease_expires_at FROM index_jobs WHERE state IN ('retry','failed') ORDER BY COALESCE(updated_at,created_at) DESC LIMIT 20").all(),
-      env.DB.prepare('SELECT record_id AS recordId,state,attempts,last_error AS lastError FROM vector_delete_jobs ORDER BY created_at DESC LIMIT 20').all()
-    ]);return {...counts,health,autoTagging:{enabled:autoTagging},recentFailures:failures.results,vectorCleanup:vectorCleanup.results};}},
-  index_pending:{schema:toolSchemas.index_pending,write:true,action:async (env,actor,x)=>{if(await indexQueuePaused(env))return {paused:true,processed:0,results:[],vectorCleanup:await processVectorDeleteJobs(env,x.limit??3)};if(x.recordId)await retryIndex(env,x.recordId,x.rebuild);return {vectorCleanup:await processVectorDeleteJobs(env,x.limit??3),...await processIndexJobs(env,x.limit??3,x.recordId)};}},
+      env.DB.prepare('SELECT record_id AS recordId,state,attempts,last_error AS lastError FROM vector_delete_jobs ORDER BY created_at DESC LIMIT 20').all(),
+      lexicalIndexDiagnostics(env).catch(()=>({unavailable:true})),
+    ]);return {...counts,health,autoTagging:{enabled:autoTagging},recentFailures:failures.results,vectorCleanup:vectorCleanup.results,lexical};}},
+  index_pending:{schema:toolSchemas.index_pending,write:true,action:async (env,actor,x)=>{
+    if(x.channel==='lexical'){
+      const enrollment=x.recordId?await retryLexicalIndex(env,x.recordId):await enqueueLexicalBackfill(env,x.limit??10,x.rebuild);
+      return {enrollment,...await processLexicalIndex(env,x.limit??2)};
+    }
+    if(await indexQueuePaused(env))return {paused:true,processed:0,results:[],vectorCleanup:await processVectorDeleteJobs(env,x.limit??3)};
+    if(x.recordId)await retryIndex(env,x.recordId,x.rebuild);
+    return {vectorCleanup:await processVectorDeleteJobs(env,x.limit??3),...await processIndexJobs(env,x.limit??3,x.recordId)};
+  }},
   read_many:{schema:toolSchemas.read_many,write:false,action:(env,actor,x)=>agent.readMany(env,x.items,x.maxChars)},
   diff_revisions:{schema:toolSchemas.diff_revisions,write:false,action:(env,actor,x)=>agent.diffRevisions(env,x.id,x.fromRevision,x.toRevision)},
   list_tags:{schema:toolSchemas.list_tags,write:false,action:(env,actor,x)=>queryTags(env,x)},

@@ -34,7 +34,7 @@ function setup(){
   f.env.AI={run:async()=>{
     embeds++;
     return {data:[{embedding:new Array<number>(512).fill(.1)}]};
-  }} as typeof f.env.AI;
+  }} as unknown as typeof f.env.AI;
   const indices=spans.flatMap((span,i)=>span.text.includes('calibration probe')?[i]:[]);
   f.env.VECTORIZE={query:async(_vector:number[],options:VectorizeQueryOptions)=>{
     vectorCalls.push(options);

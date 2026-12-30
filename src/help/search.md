@@ -9,6 +9,7 @@ Recalloom 具有元数据、字面文本、语义向量和混合检索，以及�
 | 已知完整路径 | resolve_path |
 | 精确名称/描述 | search mode=metadata |
 | 刚写入的关键词或源码片段 | search mode=literal |
+| 按词项排序的全文检索 | search mode=lexical |
 | 按语义寻找相关资料 | search mode=semantic |
 | 综合检索 | search mode=hybrid 或 auto |
 | 浏览某目录及近期内容 | browse、get_overview |
@@ -19,6 +20,10 @@ semantic 使用 Vectorize，异步分块索引可能滞后；不可把“未检�
 `snippetFormat="markdown"` 的 `snippet` 返回有界的原始 Markdown 片段，保留 RMD 控制语法、代码、公式与链接。网页客户端复用正文嵌入渲染器显示文稿片段，任务列表通过任务接口显示结构化预览。MCP 保留返回的原文片段。异常超长单行保守截取时可返回 `snippetFormat="text"`。摘要可能位于块的中间，展示时会补充代码、公式或表头上下文。
 
 语义命中可返回零起始 `chunkIndex`；能够核实原文位置时还返回一起始、包含末行的 `lineStart`、`lineEnd`。使用结果的 `id`、`revision` 和行范围调用 `read_record`，其中 `maxLines` 取 `min(2000, lineEnd-lineStart+1)`。行范围超过 2,000 行时，按返回的 `returnedLines` 推进 `lineStart`，并保持同一个 `revision` 分段读取。历史块无法精确映射时会省略行范围。
+
+需要直接比较多处原文时，使用 `granularity="passage"`。此时 `limit` 和 `count` 按片段计算。若选择 `grouped`，两者按文档计算，每组返回至多 `passagesPerDocument` 条片段（默认 3，最大 8）。省略粒度或选择 `document` 时，每篇文档最多一条。片段的 `sourceStart` 和 `sourceEnd` 是 UTF-16 半开区间，`evidence` 标记各通道的证据范围，`snippetContext` 单独标记展示范围及补充表头。定位失败时使用 `locationDegraded`，只读原文时仍以指定修订为准。
+
+全文索引由 D1 独立维护。新正文尚未发布时，`lexicalIndexMayLag` 提示可能漏召回，可以用 `literal` 检查精确原文。管理员可用 `index_pending(channel="lexical")` 分页安排历史回填，查看 `index_diagnostics.lexical` 的覆盖率和失败计数。该操作不会生成向量。
 
 ## 关系的不同类型
 

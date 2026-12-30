@@ -104,6 +104,37 @@ async function main(){
   });
   status(mcp,200,'authorized MCP initialize');
   assert.match(mcp.body,/protocolVersion|serverInfo|result/);
+  const searchMcp=async(id,name,args)=>{
+    const response=await request('/mcp',{
+      method:'POST',
+      headers:{authorization:'Bearer '+token.data.access_token,'content-type':'application/json',accept:'application/json, text/event-stream','mcp-protocol-version':'2025-06-18'},
+      body:JSON.stringify({jsonrpc:'2.0',id,method:'tools/call',params:{name,arguments:args}}),
+    });
+    status(response,200,name);
+    const event=response.body.split('\n').find(line=>line.startsWith('data: '));
+    const result=(event?JSON.parse(event.slice(6)):JSON.parse(response.body)).result;
+    assert.ok(result && !result.isError,JSON.stringify(result));
+    return result.structuredContent?.result??JSON.parse(result.content[0].text);
+  };
+  const fixture='# Lantern research\n\n霜桥编号 A-37。\n\n'+
+    'Independent logistics filler for an unrelated record.\n\n'.repeat(58)+'另一处霜桥有编号 B-67。';
+  const note=await searchMcp(32,'create_record',{name:'lantern-'+crypto.randomUUID()+'.md',content:fixture});
+  assert.ok(note.id);
+  const lagging=await searchMcp(33,'search',{query:'霜桥',mode:'lexical',granularity:'passage'});
+  assert.equal(lagging.lexicalIndexMayLag,true);
+  assert.ok(!lagging.items.some(hit=>hit.id===note.id));
+  let matches=[];
+  for(let attempt=0;attempt<10 && !matches.length;attempt++){
+    await searchMcp(40+attempt*2,'index_pending',{channel:'lexical',limit:10});
+    const result=await searchMcp(41+attempt*2,'search',{query:'霜桥',mode:'lexical',granularity:'passage'});
+    matches=result.items.filter(hit=>hit.id===note.id);
+  }
+  assert.equal(matches.length,2,'two passages through the actual MCP Worker');
+  for(const [index,hit] of matches.entries()){
+    const pinned=await searchMcp(36+index,'read_record',{id:hit.id,revision:hit.revision,lineStart:hit.lineStart,maxLines:hit.lineEnd-hit.lineStart+1});
+    assert.match(pinned.content,/霜桥/);
+    assert.equal(pinned.revision,hit.revision);
+  }
   const refresh=await formPost('/oauth/token',{grant_type:'refresh_token',client_id:clientId,refresh_token:token.data.refresh_token,resource:base+'/mcp'});
   status(refresh,200,'refresh OAuth token');
   assert.ok(refresh.data.access_token);
