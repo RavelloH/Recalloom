@@ -9,6 +9,9 @@ import {scratchSql,scratchTables} from './native-worker.js';
 // resources through a temporary remote preview, and removes its own fixtures.
 const [configFile,base,output]=process.argv.slice(2);
 const longOnly=process.argv.includes('--long-only');
+const resume=process.argv.includes('--resume');
+const longPairs=longOnly||process.argv.includes('--long-pairs');
+assert.ok(!resume||!longOnly);
 assert.ok(configFile&&base&&output);
 assert.match(base,/^http:\/\/127\.0\.0\.1:\d+$/);
 const config=JSON.parse(readFileSync(configFile,'utf8'));
@@ -51,16 +54,18 @@ async function single(sql:string,params:unknown[]=[]){
 interface Stats{queries:number;rowsRead:number;rowsWritten:number;d1Ms:number;embeddingCalls:number;vectorCalls:number}
 interface Invocation{result:{count:number;results:Array<{id:string;sourceStart?:number;sourceEnd?:number;snippet?:string}>;sourceCodeUnits?:number;
   published?:number;advanced?:number;failures?:number;degraded?:boolean;unavailableChannels?:string[]};stats:Stats;wallMs:number;clientMs:number;
-  isolation:{instance:string;sequence:number}}
+  isolation:{instance:string;sequence:number};sentAt:number;rayId?:string}
 async function native(route:string,query:Record<string,unknown>):Promise<Invocation>{
  const start=performance.now();
+ const sentAt=Date.now();
  const response=await fetch(base+'/'+route,{
   method:'POST',headers:{authorization:'Bearer '+key,'content-type':'application/json'},
   body:JSON.stringify(query),signal:AbortSignal.timeout(20000),
  });
- const result=await response.json() as Invocation&{error?:string};
- if(!response.ok)throw Error(route+' HTTP '+response.status+' '+result.error);
- return {...result,clientMs:performance.now()-start};
+ if(!response.ok)throw Error(route+' HTTP '+response.status+' '+(await response.text()).slice(0,400));
+ const result=await response.json() as Invocation;
+ const rayId=response.headers.get('x-bench-ray')??response.headers.get('cf-ray')??undefined;
+ return {...result,clientMs:performance.now()-start,sentAt,rayId};
 }
 
 const idFor=(i:number)=>'a9010000-1234-4abc-8abc-'+i.toString(16).padStart(12,'0');
@@ -108,7 +113,7 @@ const concurrent:Array<{version:string;batchClientMs:number;samples:Invocation[]
 const explains:Array<Record<string,unknown>>=[];
 let longIndex:Record<string,unknown>|undefined;
 const checks:Record<string,unknown>={};
-const databaseSizeBefore=(await single('SELECT 1')).meta.size_after;
+let databaseSizeBefore=(await single('SELECT 1')).meta.size_after;
 let seed=0x5e2f2042;
 function shuffle<T>(items:readonly T[]){
  const list=[...items];
@@ -152,7 +157,6 @@ async function seedVectors(documents:typeof seeded){
  const source=documents.flatMap(({id,name,content})=>paragraphChunkSpans(name+'\n'+content).map(({text,start,end},ordinal)=>({
   id:namespace+'-'+id.slice(-12)+'-'+ordinal,recordId:id,ordinal,name,text,start:Math.max(0,start-name.length-1),end:end-name.length-1,
  })));
- let probe:number[]|undefined;
  for(let i=0;i<source.length;i+=48){
   await Promise.all(Array.from({length:3},async(_,slot)=>{
    const part=source.slice(i+slot*16,i+(slot+1)*16);
@@ -169,23 +173,39 @@ async function seedVectors(documents:typeof seeded){
    )));
    registered.push(...vectors.map(row=>row.id));
    await cloud(vectorRoute+'/upsert',vectors.map(row=>JSON.stringify(row)).join('\n'),true);
-   if(i+slot*16+part.length===source.length)probe=vectors.at(-1)!.values;
   }));
  }
- assert.ok(probe);
- const final=source.at(-1)!.id;
+ const samples=source.filter((_,n)=>n%48===0||n===source.length-1).map(row=>row.id);
+ assert.ok(samples.length>0&&samples.length<=20);
  for(let i=0;i<30;i++){
   vectorPolls++;
-  const result=await cloud<{matches:Array<{id:string}>}>(vectorRoute+'/query',{vector:probe,namespace,topK:20,returnMetadata:'none'});
-  if(result.matches.some(match=>match.id===final))return;
+  const result=await cloud<Array<{id:string;namespace:string}>>(vectorRoute+'/get_by_ids',{ids:samples});
+  if(result.length===samples.length&&result.every(item=>item.namespace===namespace&&samples.includes(item.id)))return;
   await new Promise(resolve=>setTimeout(resolve,2500));
  }
  throw Error('Isolated vector batch did not become visible');
 }
 
-assert.equal((await single("SELECT count(*) AS n FROM sqlite_schema WHERE substr(name,1,?)=?", [prefix.length,prefix])).results[0]?.n,0);
+const scratchCount=(await single("SELECT count(*) AS n FROM sqlite_schema WHERE substr(name,1,?)=?", [prefix.length,prefix])).results[0]?.n;
+assert.ok(resume||scratchCount===0);
+const checkpoint=resume?JSON.parse(readFileSync(output+'.partial','utf8')) as {
+ population:typeof population;measurements:typeof measurements;registeredIds:string[];explains?:typeof explains;databaseSizeBefore?:number;
+ seed?:number;seedEmbeddingCalls?:number;vectorPolls?:number;prefix?:string;
+}:undefined;
+if(checkpoint){
+ assert.ok(checkpoint.prefix===prefix||checkpoint.registeredIds.every(id=>id.startsWith(namespace+'-')));
+ assert.ok(checkpoint.measurements.length>0);
+ population.push(...checkpoint.population);
+ measurements.push(...checkpoint.measurements);
+ explains.push(...(checkpoint.explains??[]));
+ databaseSizeBefore=checkpoint.databaseSizeBefore??databaseSizeBefore;
+ seed=checkpoint.seed??seed;
+ seedEmbeddingCalls=checkpoint.seedEmbeddingCalls??0;
+ vectorPolls=checkpoint.vectorPolls??0;
+}
 try{
- await single(`
+ if(!scratchCount){
+  await single(`
   CREATE TABLE folders(id TEXT PRIMARY KEY,parent_id TEXT REFERENCES folders(id),name TEXT NOT NULL);
   CREATE TABLE records(id TEXT PRIMARY KEY,name TEXT NOT NULL,kind TEXT NOT NULL,status TEXT NOT NULL,
     description TEXT NOT NULL,updated_at TEXT NOT NULL,folder_id TEXT REFERENCES folders(id));
@@ -193,17 +213,39 @@ try{
   CREATE TABLE search_chunks(chunk_id TEXT PRIMARY KEY,record_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
     revision INTEGER NOT NULL,chunk_index INTEGER NOT NULL,content TEXT NOT NULL,source_start INTEGER,source_end INTEGER);
  `);
- for(const migration of ['0047_search_lexical.sql','0048_lexical_resume.sql']){
-  await single(readFileSync('migrations/'+migration,'utf8'));
+  for(const migration of ['0047_search_lexical.sql','0048_lexical_resume.sql']){
+   await single(readFileSync('migrations/'+migration,'utf8'));
+  }
+  await single('UPDATE search_lexical_backfill SET complete=1 WHERE id=1');
+ }else{
+  const ids=(await single('SELECT chunk_id FROM search_chunks ORDER BY chunk_id')).results.map(row=>String(row.chunk_id));
+  assert.ok(ids.every(id=>id.startsWith(namespace+'-')));
+  registered.push(...ids);
  }
- await single('UPDATE search_lexical_backfill SET complete=1 WHERE id=1');
- let populated=0;
+ let populated=Number((await single('SELECT count(*) AS n FROM records')).results[0]?.n);
  for(const size of longOnly?[12]:[12,120,480]){
-  const documents=seeded.slice(populated,size);
-  await insert(documents);
-  await seedVectors(documents);
-  population.push({size,vectors:registered.length,d1SizeBytes:(await single('SELECT 1')).meta.size_after});
-  populated=size;
+  const priorRounds=measurements.filter(item=>item.size===size&&item.version==='candidate').length/queries.length;
+  if(priorRounds===9)continue;
+  if(size>populated){
+   const documents=seeded.slice(populated,size);
+   await insert(documents);
+   await seedVectors(documents);
+   populated=size;
+  }else if(resume){
+   assert.equal(populated,size);
+   const expected=seeded.slice(0,size).reduce((count,row)=>count+paragraphChunkSpans(row.name+'\n'+row.content).length,0);
+   assert.equal(registered.length,expected);
+   for(let i=0;i<registered.length;i+=200){
+    await Promise.all(Array.from({length:10},async(_,slot)=>{
+     const ids=registered.slice(i+slot*20,i+(slot+1)*20);
+     if(!ids.length)return;
+     const found=await cloud<Array<{id:string;namespace:string}>>(vectorRoute+'/get_by_ids',{ids});
+     assert.equal(found.length,ids.length,'Resume requires a fully visible ANN fixture');
+     assert.ok(found.every(item=>item.namespace===namespace&&ids.includes(item.id)));
+    }));
+   }
+  }
+  if(!population.some(item=>item.size===size))population.push({size,vectors:registered.length,d1SizeBytes:(await single('SELECT 1')).meta.size_after});
   const legacy=await single(`EXPLAIN QUERY PLAN SELECT r.id FROM records r
    JOIN record_contents c ON c.record_id=r.id WHERE instr(lower(c.content),lower(?))>0 ORDER BY r.updated_at DESC LIMIT 30`,
    ['Galena relay reset switch']);
@@ -213,7 +255,7 @@ try{
    WHERE search_lexical_fts MATCH ? AND p.revision=c.revision ORDER BY bm25(search_lexical_fts,2,1) LIMIT 30`,
    [lexicalMatch('Galena relay reset switch')]);
   explains.push({size,legacy:legacy.results.map(row=>row.detail),fts:full.results.map(row=>row.detail)});
-  for(let round=0;round<(longOnly?0:9);round++){
+  for(let round=priorRounds;round<(longOnly?0:9);round++){
    const order=shuffle(queries);
    for(let start=0;start<order.length;start+=3){
     const jobs=order.slice(start,start+3).map((query,index)=>({query,slot:start+index,versions:shuffle(['baseline','candidate'])}));
@@ -227,7 +269,8 @@ try{
     }));
     measurements.push(...samples.flat());
    }
-   writeFileSync(output+'.partial',JSON.stringify({population,measurements,registeredIds:registered},null,2));
+   writeFileSync(output+'.partial',JSON.stringify({prefix,population,measurements,registeredIds:registered,explains,databaseSizeBefore,
+    seed,seedEmbeddingCalls,vectorPolls},null,2));
    console.log(JSON.stringify({size,round:round+1,pairs:measurements.length/2,vectors:registered.length}));
   }
  }
@@ -264,7 +307,7 @@ try{
  longIndex={longId,sourceCodeUnits,batches,workerCalls,rowsWritten,rowsRead,search:pending.stats,
   lexicalCandidate:{stats:indexed.stats,wallMs:indexed.wallMs,clientMs:indexed.clientMs},
   lexicalControl:{stats:control.stats,wallMs:control.wallMs,clientMs:control.clientMs}};
- if(longOnly){
+ if(longPairs){
   const tail='尾部的 needle 在这里。';
   const id=namespace+'-long-tail';
   const embedded=await cloud<{data:Array<{embedding:number[]}>}>(root+'/ai/run/@cf/google/embeddinggemma-2',
@@ -338,13 +381,21 @@ try{
  }));
  const storage=(await single('SELECT 1')).meta.size_after;
  writeFileSync(output,JSON.stringify({profiles,population,explains,longIndex,measurements,concurrent,checks,seedEmbeddingCalls,vectorPolls,
-  registeredIds:registered,d1SharedSizeBefore:databaseSizeBefore,d1SharedSizeAfter:storage},null,2));
+  registeredIds:registered,resumed:resume,d1SharedSizeBefore:databaseSizeBefore,d1SharedSizeAfter:storage},null,2));
  console.log(JSON.stringify({profiles,longIndex,concurrent:concurrent.map(({version,batchClientMs})=>({version,batchClientMs})),
   d1SharedGrowthBytes:storage-databaseSizeBefore},null,2));
 }finally{
- for(let i=0;i<registered.length;i+=200)await cloud(vectorRoute+'/delete_by_ids',{ids:registered.slice(i,i+200)});
+ const failures=[];
+ for(let i=0;i<registered.length;i+=100){
+  try{await cloud(vectorRoute+'/delete_by_ids',{ids:registered.slice(i,i+100)});}
+  catch(error){failures.push(error);}
+ }
  // Drop only this run's validated names. Remove record/content triggers
  // before deleting the lexical tables they reference.
  for(const table of ['search_chunks','record_contents','records','folders',...scratchTables.filter(name=>name.startsWith('search_lexical_'))])
-  await single('DROP TABLE IF EXISTS '+table);
+  try{await single('DROP TABLE IF EXISTS '+table);}catch(error){failures.push(error);}
+ if(failures.length){
+  console.error(new AggregateError(failures,'Scratch cleanup needs verification'));
+  process.exitCode=1;
+ }
 }

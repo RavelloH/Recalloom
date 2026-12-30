@@ -41,4 +41,6 @@ pnpm exec tsx scripts/search-eval/native-profile.ts .agents/search-v2/native.jso
 
 The default profile uses 108 requests per version at each of 12, 120 and 480 documents with growing ANN indexes. It interleaves versions with a fixed shuffle seed and runs three paired sequences concurrently. It records raw round, isolate and stage measurements, per-request D1 metadata, source bytes, model calls, ANN expansion, long indexing, injected search channel failures and rollback to the legacy reader. Run `native-profile.ts` with `--long-only` and a fresh prefix to measure 100 pairs each of lexical and semantic long-source reads against the previous candidate. Verify fixture cleanup after Vectorize's asynchronous deletions complete.
 
+Use `--long-pairs` to include both long-source workloads after the default workloads. For an interrupted run, use the same config, output and owned fixture prefix with `--resume`. The runner preserves completed rounds and verifies a retained ANN fixture before sampling it. Store provider telemetry separately, keyed by the response Ray ID where available.
+
 `firstRoundP95` describes the first group for that corpus size. The per-isolate sequence identifies observed first invocations. Worker wall time, D1 response metadata and client time cannot establish billed Worker CPU, measured Free usage or a controlled cold-start distribution.
