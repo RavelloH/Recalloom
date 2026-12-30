@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {lexicalProjection,lexicalMatch} from '../../src/search-lexical-tokens.js';
+import {paragraphChunkSpans} from '../../src/search-ranking.js';
 import {scratchSql,scratchTables} from './native-worker.js';
 
 // This harness never provisions resources. It runs only against named RC1
 // resources through a temporary remote preview, and removes its own fixtures.
 const [configFile,base,output]=process.argv.slice(2);
+const longOnly=process.argv.includes('--long-only');
 assert.ok(configFile&&base&&output);
 assert.match(base,/^http:\/\/127\.0\.0\.1:\d+$/);
 const config=JSON.parse(readFileSync(configFile,'utf8'));
@@ -48,7 +50,8 @@ async function single(sql:string,params:unknown[]=[]){
 }
 interface Stats{queries:number;rowsRead:number;rowsWritten:number;d1Ms:number;embeddingCalls:number;vectorCalls:number}
 interface Invocation{result:{count:number;results:Array<{id:string;sourceStart?:number;sourceEnd?:number;snippet?:string}>;sourceCodeUnits?:number;
-  published?:number;advanced?:number;failures?:number};stats:Stats;wallMs:number;clientMs:number}
+  published?:number;advanced?:number;failures?:number;degraded?:boolean;unavailableChannels?:string[]};stats:Stats;wallMs:number;clientMs:number;
+  isolation:{instance:string;sequence:number}}
 async function native(route:string,query:Record<string,unknown>):Promise<Invocation>{
  const start=performance.now();
  const response=await fetch(base+'/'+route,{
@@ -61,46 +64,123 @@ async function native(route:string,query:Record<string,unknown>):Promise<Invocat
 }
 
 const idFor=(i:number)=>'a9010000-1234-4abc-8abc-'+i.toString(16).padStart(12,'0');
-const seeded=[...Array.from({length:12},(_,i)=>({
- id:idFor(i),name:'Galena fixture '+i+'.md',
- content:i===0?'# Transfer verification\n\nDeployment commit deadbeef. Routes /submit and /api/collect. Session session_id.\n\nVerify the Galena calibration is within 12 millimetres after resetting the sensor.':
-  'Reference entry '+i+'. Archive inventories and warehouse records. The Galena relay uses a reset switch before calibration.',
-}))];
+const topics=[
+ ['Galena calibration','Measure 12 millimetres after resetting the relay.','Disconnect the sensor before calibrating the replacement unit.'],
+ ['warehouse archive','Record each crate on the blue inventory sheet.','Audit damaged labels separately from normal receiving.'],
+ ['task scheduling','Acknowledge a lease before adding work to the queue.','Reassign expired work after its grace period.'],
+ ['error recovery','Roll back the batch after the second checksum error.','Retain rejected items for inspection with the incident log.'],
+ ['garden irrigation','Open the northern valve to water the seed trays.','Skip irrigation during the next scheduled rain period.'],
+ ['conference access','Pick up the visitor badge at the east entrance.','Confirm the room capacity with the evening coordinator.'],
+ ['实验室温度记录','校准以后等待十秒，然后登记传感器偏差。','更换设备时保留旧仪器的校准凭证。'],
+ ['会议档案归档','使用蓝色清单记录会议纪要并复查签名。','把缺少签名的记录分开存放并通知负责人。'],
+ ['课程转录检查','先对照录音确认段落，再修订术语表。','讲师的批注应对应最近的时间戳。'],
+ ['闸门维护','切断电源后检查制动器，再记录扭矩。','维护结束后将备用钥匙交回控制室。'],
+ ['值班交接','先核对交接清单，再确认紧急联系人。','交班前复查上一个班次的异常报告。'],
+ ['食品温度','使用清洁探针测量容器中心温度。','在更换容器以后复测并记录批次。'],
+] as const;
+const queries=[
+ 'How do I verify the Galena calibration after resetting the sensor?',
+ 'Where do I record the warehouse crates and who audits damaged labels?',
+ 'What happens if a scheduling lease expires before the queue task finishes?',
+ 'When should a checksum problem cause a batch rollback?',
+ 'Which valve waters the garden seed trays before the rain period?',
+ 'Where can a visitor pick up a conference badge before the evening event?',
+ '实验室传感器校准完要等多久再登记偏差？','会议档案缺少签名应当如何归档？','课程转录如何核对术语和录音？',
+ '闸门维护完成后钥匙交给谁？','值班交接时应该核对哪些清单和联系人？','食品温度应当测量容器的哪个位置？',
+];
+const subjects=['operations','safety','materials','training','indoor station','outdoor station','backup','vendor handover','inspection','weather','repair','evening shift'];
+const seeded=Array.from({length:480},(_,i)=>{
+ const [topic,primary,followUp]=topics[i%topics.length]!;
+ const subject=subjects[Math.floor(i/topics.length)%subjects.length]!;
+ const lines=Array.from({length:22+(i%15)},(_,j)=>`${j+1}. ${subjects[(i+j*3)%subjects.length]} ${j%2===0?primary:followUp}`);
+ const structured=i===0?'\n\nDeployment commit deadbeef. Routes /submit and /api/collect. Identifier session_id. Ｓｅｓｓｉｏｎ_ｉｄ.':'';
+ return {id:idFor(i),name:`${topic} ${subject} ${i}.md`,content:`# ${topic}\r\n\r\n${primary}${structured}\n\n## ${subject}\n\n${lines.join('\n')}`};
+});
 const requestSet=[
- {query:'How do I verify the Galena calibration after resetting the sensor?',mode:'auto'},
- {query:'Galena relay reset switch',mode:'auto'},
- {query:'warehouse archive inventories',mode:'auto'},
+ ...queries.map(query=>({query,mode:'auto'})),
  {query:'deadbeef',mode:'auto'},
  {query:'/submit',mode:'auto'},
  {query:idFor(0),mode:'auto'},
 ];
 const registered:string[]=[];
-const measurements:Array<{size:number;query:string;version:string;cold:boolean}&Invocation>=[];
+const measurements:Array<{size:number;query:string;version:string;round:number;slot:number}&Omit<Invocation,'result'>&{count:number}>=[];
 const concurrent:Array<{version:string;batchClientMs:number;samples:Invocation[]}>=[];
 const explains:Array<Record<string,unknown>>=[];
 let longIndex:Record<string,unknown>|undefined;
+const checks:Record<string,unknown>={};
 const databaseSizeBefore=(await single('SELECT 1')).meta.size_after;
+let seed=0x5e2f2042;
+function shuffle<T>(items:readonly T[]){
+ const list=[...items];
+ for(let i=list.length-1;i>0;i--){
+  seed^=seed<<13;seed^=seed>>>17;seed^=seed<<5;
+  const j=(seed>>>0)%(i+1);
+  [list[i],list[j]]=[list[j]!,list[i]!];
+ }
+ return list;
+}
 
 async function insert(documents:typeof seeded){
- for(let i=0;i<documents.length;i+=40){
-  const part=documents.slice(i,i+40);
+ for(let i=0;i<documents.length;i+=16){
+  const part=documents.slice(i,i+16);
   const raw=JSON.stringify(part.map(({id,name,content})=>({
-   id,name,content,title:lexicalProjection(name),projected:lexicalProjection(content),end:content.length,
+   id,name,content,title:lexicalProjection(name),chunks:paragraphChunkSpans(name+'\n'+content).map(({text,start,end})=>({
+    body:lexicalProjection(text),start:Math.max(0,start-name.length-1),end:Math.max(0,end-name.length-1),
+   })),
   })));
   await batch([
    q(`INSERT INTO records(id,name,kind,status,description,updated_at)
      SELECT value->>'id',value->>'name','document','active','','2026-12-30' FROM json_each(?)`,[raw]),
    q(`INSERT INTO record_contents(record_id,content,revision) SELECT value->>'id',value->>'content',1 FROM json_each(?)`,[raw]),
    q(`INSERT INTO search_lexical_chunks(record_id,generation,ordinal,source_start,source_end)
-     SELECT value->>'id',j.generation,0,0,value->>'end' FROM json_each(?) JOIN search_lexical_jobs j ON j.record_id=value->>'id'`,[raw]),
+     SELECT d.value->>'id',j.generation,c.key,c.value->>'start',c.value->>'end' FROM json_each(?) d
+     JOIN search_lexical_jobs j ON j.record_id=d.value->>'id' JOIN json_each(d.value,'$.chunks') c`,[raw]),
    q(`INSERT INTO search_lexical_fts(rowid,title,body)
-     SELECT l.id,value->>'title',value->>'projected' FROM json_each(?) JOIN search_lexical_chunks l ON l.record_id=value->>'id'`,[raw]),
+     SELECT l.id,d.value->>'title',c.value->>'body' FROM json_each(?) d JOIN search_lexical_chunks l ON l.record_id=d.value->>'id'
+     JOIN json_each(d.value,'$.chunks') c ON c.key=l.ordinal`,[raw]),
    q(`INSERT INTO search_lexical_publications(record_id,revision,name,generation,projection)
      SELECT j.record_id,j.revision,j.name,j.generation,j.projection FROM search_lexical_jobs j
      JOIN json_each(?) ON j.record_id=value->>'id'`,[raw]),
    q(`DELETE FROM search_lexical_jobs WHERE record_id IN (SELECT value->>'id' FROM json_each(?))`,[raw]),
   ]);
  }
+}
+
+const population:Array<{size:number;vectors:number;d1SizeBytes:number}>=[];
+let seedEmbeddingCalls=0,vectorPolls=0;
+async function seedVectors(documents:typeof seeded){
+ const source=documents.flatMap(({id,name,content})=>paragraphChunkSpans(name+'\n'+content).map(({text,start,end},ordinal)=>({
+  id:namespace+'-'+id.slice(-12)+'-'+ordinal,recordId:id,ordinal,name,text,start:Math.max(0,start-name.length-1),end:end-name.length-1,
+ })));
+ let probe:number[]|undefined;
+ for(let i=0;i<source.length;i+=48){
+  await Promise.all(Array.from({length:3},async(_,slot)=>{
+   const part=source.slice(i+slot*16,i+(slot+1)*16);
+   if(!part.length)return;
+   seedEmbeddingCalls++;
+   const embedded=await cloud<{data:Array<{embedding:number[]}>}>(root+'/ai/run/@cf/google/embeddinggemma-2',
+    {input:part.map(({name,text})=>'title: '+name.replace(/\.md$/,'')+' | text: '+text),dimensions:512});
+   assert.equal(embedded.data.length,part.length);
+   const vectors=part.map(({id,recordId,ordinal},n)=>({id,namespace,values:embedded.data[n]!.embedding,
+    metadata:{record_id:recordId,revision:1,chunk_index:ordinal}}));
+   await batch(part.map(row=>q(
+    'INSERT INTO search_chunks(chunk_id,record_id,revision,chunk_index,content,source_start,source_end) VALUES(?,?,1,?,?,?,?)',
+    [row.id,row.recordId,row.ordinal,row.text,row.start,row.end]
+   )));
+   registered.push(...vectors.map(row=>row.id));
+   await cloud(vectorRoute+'/upsert',vectors.map(row=>JSON.stringify(row)).join('\n'),true);
+   if(i+slot*16+part.length===source.length)probe=vectors.at(-1)!.values;
+  }));
+ }
+ assert.ok(probe);
+ const final=source.at(-1)!.id;
+ for(let i=0;i<30;i++){
+  vectorPolls++;
+  const result=await cloud<{matches:Array<{id:string}>}>(vectorRoute+'/query',{vector:probe,namespace,topK:20,returnMetadata:'none'});
+  if(result.matches.some(match=>match.id===final))return;
+  await new Promise(resolve=>setTimeout(resolve,2500));
+ }
+ throw Error('Isolated vector batch did not become visible');
 }
 
 assert.equal((await single("SELECT count(*) AS n FROM sqlite_schema WHERE substr(name,1,?)=?", [prefix.length,prefix])).results[0]?.n,0);
@@ -116,34 +196,13 @@ try{
  for(const migration of ['0047_search_lexical.sql','0048_lexical_resume.sql']){
   await single(readFileSync('migrations/'+migration,'utf8'));
  }
- await insert(seeded);
  await single('UPDATE search_lexical_backfill SET complete=1 WHERE id=1');
- const embedded=await cloud<{data:Array<{embedding:number[]}>}>(root+'/ai/run/@cf/google/embeddinggemma-2',
-  {input:seeded.map(({name,content})=>'title: '+name.replace(/\.md$/,'')+' | text: '+name+'\n'+content),dimensions:512});
- const vectors=seeded.map(({id,name,content},i)=>({
-  id:namespace+'-'+i,namespace,values:embedded.data[i]!.embedding,
-  metadata:{record_id:id,revision:1,chunk_index:0},name,content,
- }));
- registered.push(...vectors.map(row=>row.id));
- await batch(vectors.map(row=>q(
-  'INSERT INTO search_chunks(chunk_id,record_id,revision,chunk_index,content,source_start,source_end) VALUES(?,?,1,0,?,0,?)',
-  [row.id,row.metadata.record_id,row.name+'\n'+row.content,row.content.length]
- )));
- await cloud(vectorRoute+'/upsert',vectors.map(({name,content,...row})=>JSON.stringify(row)).join('\n'),true);
- let ready=false;
- for(let i=0;i<60;i++){
-  const result=await cloud<{matches:Array<{id:string}>}>(vectorRoute+'/query',
-   {vector:vectors[0]!.values,namespace,topK:20,returnMetadata:'none'});
-  if(result.matches.length===vectors.length){ready=true;break;}
-  await new Promise(resolve=>setTimeout(resolve,2500));
- }
- assert.ok(ready,'Isolated namespace failed visibility');
- let populated=seeded.length;
- for(const size of [12,120,480]){
-  if(size>populated)await insert(Array.from({length:size-populated},(_,i)=>({
-   id:idFor(populated+i),name:'Inventory '+(populated+i)+'.md',
-   content:'An unrelated inventory: archived crates, wrapping material, and a shelf with empty boxes.',
-  })));
+ let populated=0;
+ for(const size of longOnly?[12]:[12,120,480]){
+  const documents=seeded.slice(populated,size);
+  await insert(documents);
+  await seedVectors(documents);
+  population.push({size,vectors:registered.length,d1SizeBytes:(await single('SELECT 1')).meta.size_after});
   populated=size;
   const legacy=await single(`EXPLAIN QUERY PLAN SELECT r.id FROM records r
    JOIN record_contents c ON c.record_id=r.id WHERE instr(lower(c.content),lower(?))>0 ORDER BY r.updated_at DESC LIMIT 30`,
@@ -154,17 +213,25 @@ try{
    WHERE search_lexical_fts MATCH ? AND p.revision=c.revision ORDER BY bm25(search_lexical_fts,2,1) LIMIT 30`,
    [lexicalMatch('Galena relay reset switch')]);
   explains.push({size,legacy:legacy.results.map(row=>row.detail),fts:full.results.map(row=>row.detail)});
-  for(let round=0;round<3;round++){
-   for(const request of requestSet){
-    const versions=round%2===0?['baseline','candidate']:['candidate','baseline'];
-    for(const version of versions){
-     const sample=await native(version,{...request,limit:5});
-     measurements.push({size,query:request.query,version,cold:round===0,...sample});
-    }
+  for(let round=0;round<(longOnly?0:9);round++){
+   const order=shuffle(queries);
+   for(let start=0;start<order.length;start+=3){
+    const jobs=order.slice(start,start+3).map((query,index)=>({query,slot:start+index,versions:shuffle(['baseline','candidate'])}));
+    const samples=await Promise.all(jobs.map(async({query,slot,versions})=>{
+     const samples=[];
+     for(const version of versions){
+      const {result,...sample}=await native(version,{query,mode:'auto',limit:5});
+      samples.push({size,query,version,round,slot,...sample,count:result.count});
+     }
+     return samples;
+    }));
+    measurements.push(...samples.flat());
    }
+   writeFileSync(output+'.partial',JSON.stringify({population,measurements,registeredIds:registered},null,2));
+   console.log(JSON.stringify({size,round:round+1,pairs:measurements.length/2,vectors:registered.length}));
   }
  }
- for(const version of ['baseline','candidate']){
+ for(const version of longOnly?[]:['baseline','candidate']){
   const started=performance.now();
   const samples=await Promise.all(requestSet.slice(0,3).map(request=>native(version,{...request,limit:5})));
   concurrent.push({version,batchClientMs:performance.now()-started,samples});
@@ -191,26 +258,91 @@ try{
  }
  const indexed=await native('candidate',{query:'尾部的 needle',mode:'lexical',granularity:'passage',limit:5});
  assert.equal(indexed.result.results[0]?.id,longId);
- longIndex={longId,sourceCodeUnits,batches,workerCalls,rowsWritten,rowsRead,search:pending.stats};
+ const control=await native('control',{query:'尾部的 needle',mode:'lexical',granularity:'passage',limit:5});
+ assert.equal(control.result.results[0]?.id,longId);
+ assert.equal(control.result.results[0]?.sourceStart,indexed.result.results[0]?.sourceStart);
+ longIndex={longId,sourceCodeUnits,batches,workerCalls,rowsWritten,rowsRead,search:pending.stats,
+  lexicalCandidate:{stats:indexed.stats,wallMs:indexed.wallMs,clientMs:indexed.clientMs},
+  lexicalControl:{stats:control.stats,wallMs:control.wallMs,clientMs:control.clientMs}};
+ if(longOnly){
+  const tail='尾部的 needle 在这里。';
+  const id=namespace+'-long-tail';
+  const embedded=await cloud<{data:Array<{embedding:number[]}>}>(root+'/ai/run/@cf/google/embeddinggemma-2',
+   {input:['title: Long native | text: '+tail],dimensions:512});
+  seedEmbeddingCalls++;
+  const vector=embedded.data[0]!.embedding;
+  await single('INSERT INTO search_chunks(chunk_id,record_id,revision,chunk_index,content,source_start,source_end) VALUES(?,?,1,418,?,?,?)',
+   [id,longId,tail,448004,448004+tail.length]);
+  registered.push(id);
+  await cloud(vectorRoute+'/upsert',JSON.stringify({id,namespace,values:vector,metadata:{record_id:longId,revision:1,chunk_index:418}}),true);
+  let visible=false;
+  for(let i=0;i<30;i++){
+   vectorPolls++;
+   const found=await cloud<{matches:Array<{id:string}>}>(vectorRoute+'/query',{vector,namespace,topK:5,returnMetadata:'none'});
+   if(found.matches.some(match=>match.id===id)){visible=true;break;}
+   await new Promise(resolve=>setTimeout(resolve,2500));
+  }
+  assert.ok(visible);
+  const sourcePairs=[];
+  const byMode={lexical:['尾部的 needle','尾部 needle','尾部的','needle 在这里'],
+   semantic:['尾部的 needle 在这里。','尾部的 needle','needle 在这里','Where is the needle at the end?']};
+  for(const [mode,terms] of Object.entries(byMode)){
+   for(let round=0;round<25;round++){
+    const jobs=shuffle(terms).map(query=>({query,versions:shuffle(['control','candidate'])}));
+    const samples=await Promise.all(jobs.map(async ({query,versions})=>{
+     const pair=[];
+     for(const version of versions){
+      const sample=await native(version,{query,mode,granularity:'passage',limit:5,minScore:.45});
+      const {result,...timings}=sample;
+      const hit=result.results.find(hit=>hit.id===longId && (hit.sourceStart??0)>440000);
+      assert.ok(hit,'Long original was not located by '+version+' / '+mode+' / '+query);
+      pair.push({version,mode,query,round,...timings,hit});
+     }
+     assert.deepEqual(pair.map(sample=>sample.hit.sourceStart),[pair[0]!.hit.sourceStart,pair[0]!.hit.sourceStart]);
+     assert.deepEqual(pair.map(sample=>sample.hit.sourceEnd),[pair[0]!.hit.sourceEnd,pair[0]!.hit.sourceEnd]);
+     return pair;
+    }));
+    sourcePairs.push(...samples.flat());
+    writeFileSync(output+'.partial',JSON.stringify({population,registeredIds:registered,sourcePairs},null,2));
+   }
+   console.log(JSON.stringify({longSource:mode,pairs:sourcePairs.length/2}));
+  }
+  longIndex.sourcePairs=sourcePairs;
+ }
+ checks.literal=await native('candidate?fault=literal',{query:'deadbeef',mode:'auto',granularity:'passage'});
+ checks.fts=await native('candidate?fault=fts',{query:'absent_hash',mode:'auto',granularity:'passage'});
+ checks.both=await native('candidate?fault=both',{query:'/missing',mode:'auto',granularity:'grouped'});
+ for(const [name,channels] of [['literal',['literal']],['fts',['bm25']],['both',['literal','bm25']]] as const){
+  const response=checks[name] as Invocation;
+  assert.equal(response.result.degraded,true);
+  assert.deepEqual(response.result.unavailableChannels,[...channels]);
+ }
+ assert.equal((checks.literal as Invocation).result.results[0]?.id,idFor(0));
+ checks.fallback=await native('fallback',{query:'deadbeef',mode:'auto',granularity:'passage'});
+ assert.equal((checks.fallback as Invocation).result.results[0]?.id,idFor(0));
+ checks.lag=await native('candidate',{query:'尾部的 needle',mode:'auto',limit:5,granularity:'passage'});
+ checks.structured=await Promise.all(requestSet.slice(-3).map(request=>native('candidate',request)));
  const percentile=(items:number[],p:number)=>[...items].sort((a,b)=>a-b)[Math.ceil(items.length*p)-1];
- const profiles=[12,120,480].flatMap(size=>['baseline','candidate'].map(version=>{
-  const group=measurements.filter(item=>item.size===size&&item.version===version);
-  const scoped=group.filter(item=>item.query.includes('Galena')||item.query.includes('warehouse'));
+ const profiles=(longOnly?[]:[12,120,480]).flatMap(size=>['baseline','candidate'].map(version=>{
+  const scoped=measurements.filter(item=>item.size===size&&item.version===version);
   return {size,version,n:scoped.length,p50:percentile(scoped.map(item=>item.clientMs),.5),
    p95:percentile(scoped.map(item=>item.clientMs),.95),p99:percentile(scoped.map(item=>item.clientMs),.99),
-   coldP95:percentile(scoped.filter(item=>item.cold).map(item=>item.clientMs),.95),
-   warmP95:percentile(scoped.filter(item=>!item.cold).map(item=>item.clientMs),.95),
+   firstRoundP95:percentile(scoped.filter(item=>item.round===0).map(item=>item.clientMs),.95),
+   reuseP95:percentile(scoped.filter(item=>item.round!==0).map(item=>item.clientMs),.95),
+   isolatedFirst:scoped.filter(item=>item.isolation.sequence===1).map(item=>item.clientMs),
+   repeatP95:[0,3,6].map(round=>percentile(scoped.filter(item=>item.round>=round&&item.round<round+3).map(item=>item.clientMs),.95)),
    workerWallP95:percentile(scoped.map(item=>item.wallMs),.95),
    rowsRead:scoped.reduce((total,item)=>total+item.stats.rowsRead,0)/scoped.length,
    embeddingCalls:scoped.reduce((total,item)=>total+item.stats.embeddingCalls,0),
    vectorCalls:scoped.reduce((total,item)=>total+item.stats.vectorCalls,0)};
  }));
  const storage=(await single('SELECT 1')).meta.size_after;
- writeFileSync(output,JSON.stringify({profiles,explains,longIndex,measurements,concurrent,d1SharedSizeBefore:databaseSizeBefore,d1SharedSizeAfter:storage},null,2));
+ writeFileSync(output,JSON.stringify({profiles,population,explains,longIndex,measurements,concurrent,checks,seedEmbeddingCalls,vectorPolls,
+  registeredIds:registered,d1SharedSizeBefore:databaseSizeBefore,d1SharedSizeAfter:storage},null,2));
  console.log(JSON.stringify({profiles,longIndex,concurrent:concurrent.map(({version,batchClientMs})=>({version,batchClientMs})),
   d1SharedGrowthBytes:storage-databaseSizeBefore},null,2));
 }finally{
- for(let i=0;i<registered.length;i+=20)await cloud(vectorRoute+'/delete_by_ids',{ids:registered.slice(i,i+20)});
+ for(let i=0;i<registered.length;i+=200)await cloud(vectorRoute+'/delete_by_ids',{ids:registered.slice(i,i+200)});
  // Drop only this run's validated names. Remove record/content triggers
  // before deleting the lexical tables they reference.
  for(const table of ['search_chunks','record_contents','records','folders',...scratchTables.filter(name=>name.startsWith('search_lexical_'))])

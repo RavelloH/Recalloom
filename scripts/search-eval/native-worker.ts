@@ -16,7 +16,17 @@ export function scratchSql(sql:string,prefix:string){
 type WorkerBinding=Pick<Env,'DB'|'AI'|'VECTORIZE'> & {BENCH_PREFIX:string;BENCH_KEY_HASH:string;BENCH_NAMESPACE:string};
 type BaselineSearch=(env:Env,input:SearchInput)=>Promise<unknown>;
 
-export function nativeSearchWorker(baseline:BaselineSearch){
+function sqlStage(sql:string){
+ if(sql.includes('AS matchPosition'))return 'literal';
+ if(sql.includes('search_lexical_fts MATCH'))return 'fts';
+ if(sql.includes('FROM search_chunks s'))return 'annHydration';
+ if(/AS embeddedNul|positions\(ordinal|options\(needle|r\.status,c\.revision,c\.content/.test(sql))return 'source';
+ if(/LIMIT 31|FROM folders WHERE/.test(sql))return 'navigation';
+ return 'other';
+}
+
+export function nativeSearchWorker(baseline:BaselineSearch,control?:BaselineSearch){
+ let instance:string|undefined,sequence=0;
  return {
   async fetch(request:Request,binding:WorkerBinding){
    const auth=request.headers.get('authorization');
@@ -25,56 +35,79 @@ export function nativeSearchWorker(baseline:BaselineSearch){
       !/^sv2r_[a-f\d]{12}_$/.test(binding.BENCH_PREFIX)||!/^sv2r-[a-f\d]{12}$/.test(binding.BENCH_NAMESPACE))
     return new Response(null,{status:404});
    const url=new URL(request.url);
-   const stats={queries:0,rowsRead:0,rowsWritten:0,d1Ms:0,embeddingCalls:0,vectorCalls:0};
-   function record(result:D1Result){
+   const isolation={instance:instance??=crypto.randomUUID(),sequence:++sequence};
+   const fault=url.searchParams.get('fault');
+   const stages:Record<string,number>={};
+   const add=(stage:string,value:number)=>{stages[stage]=(stages[stage]??0)+value;};
+   const stats={queries:0,rowsRead:0,rowsWritten:0,d1Ms:0,embeddingCalls:0,embeddingInputs:0,vectorCalls:0,
+    sourceBytes:0,vectorTopK:[] as number[],stages};
+   const encoder=new TextEncoder();
+   async function timed<T>(stage:string,operation:()=>Promise<T>){
+    const start=performance.now();
+    try{return await operation();}finally{add(stage,performance.now()-start);}
+   }
+   function record(result:D1Result,stage='other'){
     stats.queries++;
     stats.rowsRead+=result.meta.rows_read??0;
     stats.rowsWritten+=result.meta.rows_written??0;
     stats.d1Ms+=result.meta.duration??0;
+    add(stage+'D1Server',result.meta.duration??0);
+    if(stage==='source'||stage==='literal'||stage==='navigation'){
+     for(const row of result.results as Array<{content?:string}>){
+      if(typeof row.content==='string')stats.sourceBytes+=encoder.encode(row.content).byteLength;
+     }
+    }
     return result;
    }
    const db={
     prepare(sql:string){
+     const stage=sqlStage(sql);
+     if(fault==='both'&&(stage==='literal'||stage==='fts')||fault===stage&&(stage==='literal'||stage==='fts'))
+      throw new Error('Isolated search channel fault');
      let raw=binding.DB.prepare(scratchSql(sql,binding.BENCH_PREFIX));
      return {
       get raw(){return raw;},
       bind(...values:unknown[]){raw=raw.bind(...values);return this;},
-      async all(){return record(await raw.all());},
+      async all(){return record(await timed(stage+'D1Binding',()=>raw.all()),stage);},
       async first(column?:string){
-       const response=await raw.all<Record<string,unknown>>();
-       record(response);
+       const response=await timed(stage+'D1Binding',()=>raw.all<Record<string,unknown>>());
+       record(response,stage);
        const result=response.results[0];
        return (column?result?.[column]:result)??null;
       },
-      async run(){return record(await raw.run());},
+      async run(){return record(await timed(stage+'D1Binding',()=>raw.run()),stage);},
      };
     },
     async batch(statements:Array<{raw:D1PreparedStatement}>){
-     return (await binding.DB.batch(statements.map(statement=>statement.raw))).map(record);
+     return (await timed('batchD1Binding',()=>binding.DB.batch(statements.map(statement=>statement.raw)))).map(result=>record(result));
     },
    };
    const env={
-    DB:db,
+    DB:db,SEARCH_V2_HYBRID:url.pathname==='/fallback'?'false':undefined,
     AI:{run(model:string,input:unknown){
      stats.embeddingCalls++;
+     stats.embeddingInputs+=Array.isArray((input as {text?:unknown}).text)?(input as {text:unknown[]}).text.length:1;
      const ai=binding.AI as unknown as {run(model:string,input:unknown):Promise<unknown>};
-     return ai.run(model,input);
+     return timed('embedding',()=>ai.run(model,input));
     }},
     VECTORIZE:{query(vector:number[],options:VectorizeQueryOptions){
      stats.vectorCalls++;
-     return binding.VECTORIZE.query(vector,{...options,namespace:binding.BENCH_NAMESPACE});
+     stats.vectorTopK.push(options.topK??5);
+     return timed(stats.vectorCalls===1?'vectorize':'annExpansion',()=>binding.VECTORIZE.query(vector,{...options,namespace:binding.BENCH_NAMESPACE}));
     }},
    } as unknown as Env;
    const start=performance.now();
    try{
     const input=await request.json<SearchInput>();
-    if(url.pathname==='/index')return Response.json({result:await processLexicalIndex(env,3),stats,wallMs:performance.now()-start});
-    if(url.pathname!=='/baseline'&&url.pathname!=='/candidate')return new Response(null,{status:404});
-    const implementation=url.pathname==='/baseline'?baseline:search;
-    const result=await implementation(env,input);
-    return Response.json({result,stats,wallMs:performance.now()-start});
+    if(url.pathname==='/index')return Response.json({result:await processLexicalIndex(env,3),stats,isolation,wallMs:performance.now()-start});
+    let result:unknown;
+    if(url.pathname==='/baseline')result=await baseline(env,input);
+    else if(url.pathname==='/control'&&control)result=await control(env,input);
+    else if(url.pathname==='/candidate'||url.pathname==='/fallback')result=await search(env,input,add);
+    else return new Response(null,{status:404});
+    return Response.json({result,stats,isolation,wallMs:performance.now()-start});
    }catch(error){
-    return Response.json({error:error instanceof Error?error.message:'Native query failed',stats,wallMs:performance.now()-start},{status:500});
+    return Response.json({error:error instanceof Error?error.message:'Native query failed',stats,isolation,wallMs:performance.now()-start},{status:500});
    }
   }
  };
