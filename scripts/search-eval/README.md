@@ -43,4 +43,6 @@ The default profile uses 108 requests per version at each of 12, 120 and 480 doc
 
 Use `--long-pairs` to include both long-source workloads after the default workloads. For an interrupted run, use the same config, output and owned fixture prefix with `--resume`. The runner preserves completed rounds and verifies a retained ANN fixture before sampling it. Store provider telemetry separately, keyed by the response Ray ID where available.
 
+To quantify wrapper cost, run `--wrapping-control --sizes=480` on the same pinned implementation. Its baseline and candidate columns are the lightweight and detailed wrappers around that control. Use `--lean --closure` for the performance run. It adds a lightweight 480-document control and keeps source bytes and per-stage rows-read diagnostics in a separate cohort. `--capped-port=` points at a loopback proxy for a separate temporary Worker configured with an equivalent 10 ms CPU limit. Its terminated requests remain in the separate capped cohort. All deployments and fixture data must stay in the isolated test environment.
+
 `firstRoundP95` describes the first group for that corpus size. The per-isolate sequence identifies observed first invocations. Worker wall time, D1 response metadata and client time cannot establish billed Worker CPU, measured Free usage or a controlled cold-start distribution.

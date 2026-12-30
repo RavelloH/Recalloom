@@ -35,6 +35,7 @@ export function nativeSearchWorker(baseline:BaselineSearch,control?:BaselineSear
       !/^sv2r_[a-f\d]{12}_$/.test(binding.BENCH_PREFIX)||!/^sv2r-[a-f\d]{12}$/.test(binding.BENCH_NAMESPACE))
     return new Response(null,{status:404});
    const url=new URL(request.url);
+   const lean=url.searchParams.get('measure')==='lean';
    const isolation={instance:instance??=crypto.randomUUID(),sequence:++sequence};
    const fault=url.searchParams.get('fault');
    const stages:Record<string,number>={};
@@ -51,8 +52,10 @@ export function nativeSearchWorker(baseline:BaselineSearch,control?:BaselineSear
     stats.rowsRead+=result.meta.rows_read??0;
     stats.rowsWritten+=result.meta.rows_written??0;
     stats.d1Ms+=result.meta.duration??0;
+    if(lean)return result;
     add(stage+'D1Server',result.meta.duration??0);
-    if(stage==='source'||stage==='literal'||stage==='navigation'){
+    add(stage+'RowsRead',result.meta.rows_read??0);
+    if(stage==='source'||stage==='literal'||stage==='navigation'||stage==='other'){
      for(const row of result.results as Array<{content?:string}>){
       if(typeof row.content==='string')stats.sourceBytes+=encoder.encode(row.content).byteLength;
      }
@@ -61,16 +64,16 @@ export function nativeSearchWorker(baseline:BaselineSearch,control?:BaselineSear
    }
    const db={
     prepare(sql:string){
-     const stage=sqlStage(sql);
+     const stage=lean?'other':sqlStage(sql);
      if(fault==='both'&&(stage==='literal'||stage==='fts')||fault===stage&&(stage==='literal'||stage==='fts'))
       throw new Error('Isolated search channel fault');
      let raw=binding.DB.prepare(scratchSql(sql,binding.BENCH_PREFIX));
      return {
       get raw(){return raw;},
       bind(...values:unknown[]){raw=raw.bind(...values);return this;},
-      async all(){return record(await timed(stage+'D1Binding',()=>raw.all()),stage);},
+      async all(){return record(await (lean?raw.all():timed(stage+'D1Binding',()=>raw.all())),stage);},
       async first(column?:string){
-       const response=await timed(stage+'D1Binding',()=>raw.all<Record<string,unknown>>());
+       const response=await (lean?raw.all<Record<string,unknown>>():timed(stage+'D1Binding',()=>raw.all<Record<string,unknown>>()));
        record(response,stage);
        const result=response.results[0];
        return (column?result?.[column]:result)??null;
@@ -88,12 +91,13 @@ export function nativeSearchWorker(baseline:BaselineSearch,control?:BaselineSear
      stats.embeddingCalls++;
      stats.embeddingInputs+=Array.isArray((input as {text?:unknown}).text)?(input as {text:unknown[]}).text.length:1;
      const ai=binding.AI as unknown as {run(model:string,input:unknown):Promise<unknown>};
-     return timed('embedding',()=>ai.run(model,input));
+     return lean?ai.run(model,input):timed('embedding',()=>ai.run(model,input));
     }},
     VECTORIZE:{query(vector:number[],options:VectorizeQueryOptions){
      stats.vectorCalls++;
      stats.vectorTopK.push(options.topK??5);
-     return timed(stats.vectorCalls===1?'vectorize':'annExpansion',()=>binding.VECTORIZE.query(vector,{...options,namespace:binding.BENCH_NAMESPACE}));
+     const invoke=()=>binding.VECTORIZE.query(vector,{...options,namespace:binding.BENCH_NAMESPACE});
+     return lean?invoke():timed(stats.vectorCalls===1?'vectorize':'annExpansion',invoke);
     }},
    } as unknown as Env;
    const start=performance.now();
@@ -103,7 +107,7 @@ export function nativeSearchWorker(baseline:BaselineSearch,control?:BaselineSear
     let result:unknown;
     if(url.pathname==='/baseline')result=await baseline(env,input);
     else if(url.pathname==='/control'&&control)result=await control(env,input);
-    else if(url.pathname==='/candidate'||url.pathname==='/fallback')result=await search(env,input,add);
+    else if(url.pathname==='/candidate'||url.pathname==='/fallback')result=await search(env,input,lean?undefined:add);
     else return new Response(null,{status:404});
     return Response.json({result,stats,isolation,wallMs:performance.now()-start});
    }catch(error){

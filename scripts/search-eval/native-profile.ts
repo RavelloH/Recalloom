@@ -11,6 +11,16 @@ const [configFile,base,output]=process.argv.slice(2);
 const longOnly=process.argv.includes('--long-only');
 const resume=process.argv.includes('--resume');
 const longPairs=longOnly||process.argv.includes('--long-pairs');
+const wrapperControl=process.argv.includes('--wrapping-control');
+const lean=process.argv.includes('--lean');
+const naturalOnly=wrapperControl||process.argv.includes('--natural-only');
+const selectedSizes=process.argv.find(arg=>arg.startsWith('--sizes='))?.slice(8).split(',').map(Number)??[12,120,480];
+assert.ok(selectedSizes.length&&selectedSizes.every((size,index)=>[12,120,480].includes(size)&&(index===0||size>selectedSizes[index-1]!)));
+const requestLimit=Number(process.argv.find(arg=>arg.startsWith('--limit='))?.slice(8)??5);
+assert.ok([5,10,30].includes(requestLimit));
+const closure=process.argv.includes('--closure');
+const cappedPort=Number(process.argv.find(arg=>arg.startsWith('--capped-port='))?.slice(14)??0);
+assert.ok(!cappedPort||(Number.isInteger(cappedPort)&&cappedPort>=1024&&cappedPort<=65535));
 assert.ok(!resume||!longOnly);
 assert.ok(configFile&&base&&output);
 assert.match(base,/^http:\/\/127\.0\.0\.1:\d+$/);
@@ -55,10 +65,12 @@ interface Stats{queries:number;rowsRead:number;rowsWritten:number;d1Ms:number;em
 interface Invocation{result:{count:number;results:Array<{id:string;sourceStart?:number;sourceEnd?:number;snippet?:string}>;sourceCodeUnits?:number;
   published?:number;advanced?:number;failures?:number;degraded?:boolean;unavailableChannels?:string[]};stats:Stats;wallMs:number;clientMs:number;
   isolation:{instance:string;sequence:number};sentAt:number;rayId?:string}
-async function native(route:string,query:Record<string,unknown>):Promise<Invocation>{
+async function native(route:string,query:Record<string,unknown>,details=false,origin=base):Promise<Invocation>{
  const start=performance.now();
  const sentAt=Date.now();
- const response=await fetch(base+'/'+route,{
+ const endpoint=wrapperControl?(route==='baseline'?'control?measure=lean':'control'):
+  route==='controlDetailed'?'control':route+(lean&&!details&&!route.includes('?')?'?measure=lean':'');
+ const response=await fetch(origin+'/'+endpoint,{
   method:'POST',headers:{authorization:'Bearer '+key,'content-type':'application/json'},
   body:JSON.stringify(query),signal:AbortSignal.timeout(20000),
  });
@@ -109,6 +121,8 @@ const requestSet=[
 ];
 const registered:string[]=[];
 const measurements:Array<{size:number;query:string;version:string;round:number;slot:number}&Omit<Invocation,'result'>&{count:number}>=[];
+const diagnostics:Array<{size:number;query:string;version:string;limit:number}&Omit<Invocation,'result'>&{count:number}>=[];
+const capped:Array<{size:number;query:string;version:string;limit:number;sample?:Invocation;error?:string}>=[];
 const concurrent:Array<{version:string;batchClientMs:number;samples:Invocation[]}>=[];
 const explains:Array<Record<string,unknown>>=[];
 let longIndex:Record<string,unknown>|undefined;
@@ -177,10 +191,11 @@ async function seedVectors(documents:typeof seeded){
  }
  const samples=source.filter((_,n)=>n%48===0||n===source.length-1).map(row=>row.id);
  assert.ok(samples.length>0&&samples.length<=20);
- for(let i=0;i<30;i++){
+ for(let i=0;i<70;i++){
   vectorPolls++;
   const result=await cloud<Array<{id:string;namespace:string}>>(vectorRoute+'/get_by_ids',{ids:samples});
   if(result.length===samples.length&&result.every(item=>item.namespace===namespace&&samples.includes(item.id)))return;
+  if(i%10===9)console.log(JSON.stringify({vectorVisibility:{found:result.length,expected:samples.length,attempt:i+1}}));
   await new Promise(resolve=>setTimeout(resolve,2500));
  }
  throw Error('Isolated vector batch did not become visible');
@@ -223,7 +238,7 @@ try{
   registered.push(...ids);
  }
  let populated=Number((await single('SELECT count(*) AS n FROM records')).results[0]?.n);
- for(const size of longOnly?[12]:[12,120,480]){
+ for(const size of longOnly?[12]:selectedSizes){
   const priorRounds=measurements.filter(item=>item.size===size&&item.version==='candidate').length/queries.length;
   if(priorRounds===9)continue;
   if(size>populated){
@@ -258,11 +273,12 @@ try{
   for(let round=priorRounds;round<(longOnly?0:9);round++){
    const order=shuffle(queries);
    for(let start=0;start<order.length;start+=3){
-    const jobs=order.slice(start,start+3).map((query,index)=>({query,slot:start+index,versions:shuffle(['baseline','candidate'])}));
+    const versions=closure&&size===480?['baseline','control','controlDetailed','candidate']:['baseline','candidate'];
+    const jobs=order.slice(start,start+3).map((query,index)=>({query,slot:start+index,versions:shuffle(versions)}));
     const samples=await Promise.all(jobs.map(async({query,slot,versions})=>{
      const samples=[];
      for(const version of versions){
-      const {result,...sample}=await native(version,{query,mode:'auto',limit:5});
+      const {result,...sample}=await native(version,{query,mode:'auto',limit:requestLimit});
       samples.push({size,query,version,round,slot,...sample,count:result.count});
      }
      return samples;
@@ -273,7 +289,44 @@ try{
     seed,seedEmbeddingCalls,vectorPolls},null,2));
    console.log(JSON.stringify({size,round:round+1,pairs:measurements.length/2,vectors:registered.length}));
   }
+  if(closure){
+   for(const requestedLimit of size===480?[5,10,30]:[5]){
+    const order=shuffle(queries);
+    for(let i=0;i<order.length;i+=3){
+     await Promise.all(order.slice(i,i+3).map(async query=>{
+      for(const version of shuffle(['control','candidate'])){
+       const {result,...sample}=await native(version,{query,mode:'auto',limit:requestedLimit},true);
+       diagnostics.push({size,query,version,limit:requestedLimit,...sample,count:result.count});
+      }
+     }));
+    }
+   }
+   if(cappedPort){
+    for(const requestedLimit of size===480?[5,10,30]:[5]){
+     const rounds=requestedLimit===5?3:1;
+     for(let pass=0;pass<rounds;pass++){
+      const order=shuffle(queries);
+      for(let i=0;i<order.length;i+=3){
+       await Promise.all(order.slice(i,i+3).map(async query=>{
+        for(const version of shuffle(['baseline','candidate'])){
+         const request={size,query,version,limit:requestedLimit};
+         try{capped.push({...request,sample:await native(version,{query,mode:'auto',limit:requestedLimit},false,`http://127.0.0.1:${cappedPort}`)});}
+         catch(error){capped.push({...request,error:error instanceof Error?error.message:String(error)});}
+        }
+       }));
+      }
+     }
+    }
+   }
+   writeFileSync(output+'.diagnostics',JSON.stringify({diagnostics,capped},null,2));
+  }
  }
+ if(naturalOnly){
+  const storage=(await single('SELECT 1')).meta.size_after;
+  writeFileSync(output,JSON.stringify({population,explains,measurements,diagnostics,capped,registeredIds:registered,wrapperControl,lean,requestLimit,
+   d1SharedSizeBefore:databaseSizeBefore,d1SharedSizeAfter:storage},null,2));
+  process.exitCode=0;
+ }else{
  for(const version of longOnly?[]:['baseline','candidate']){
   const started=performance.now();
   const samples=await Promise.all(requestSet.slice(0,3).map(request=>native(version,{...request,limit:5})));
@@ -299,9 +352,9 @@ try{
   rowsRead+=progress.stats.rowsRead;
   if(progress.result.published)break;
  }
- const indexed=await native('candidate',{query:'尾部的 needle',mode:'lexical',granularity:'passage',limit:5});
+ const indexed=await native('candidate',{query:'尾部的 needle',mode:'lexical',granularity:'passage',limit:5},true);
  assert.equal(indexed.result.results[0]?.id,longId);
- const control=await native('control',{query:'尾部的 needle',mode:'lexical',granularity:'passage',limit:5});
+ const control=await native('control',{query:'尾部的 needle',mode:'lexical',granularity:'passage',limit:5},true);
  assert.equal(control.result.results[0]?.id,longId);
  assert.equal(control.result.results[0]?.sourceStart,indexed.result.results[0]?.sourceStart);
  longIndex={longId,sourceCodeUnits,batches,workerCalls,rowsWritten,rowsRead,search:pending.stats,
@@ -380,10 +433,11 @@ try{
    vectorCalls:scoped.reduce((total,item)=>total+item.stats.vectorCalls,0)};
  }));
  const storage=(await single('SELECT 1')).meta.size_after;
- writeFileSync(output,JSON.stringify({profiles,population,explains,longIndex,measurements,concurrent,checks,seedEmbeddingCalls,vectorPolls,
+ writeFileSync(output,JSON.stringify({profiles,population,explains,longIndex,measurements,diagnostics,capped,concurrent,checks,seedEmbeddingCalls,vectorPolls,
   registeredIds:registered,resumed:resume,d1SharedSizeBefore:databaseSizeBefore,d1SharedSizeAfter:storage},null,2));
  console.log(JSON.stringify({profiles,longIndex,concurrent:concurrent.map(({version,batchClientMs})=>({version,batchClientMs})),
   d1SharedGrowthBytes:storage-databaseSizeBefore},null,2));
+ }
 }finally{
  const failures=[];
  for(let i=0;i<registered.length;i+=100){
