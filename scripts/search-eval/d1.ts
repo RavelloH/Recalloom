@@ -91,6 +91,7 @@ try{
   }
   await insert(old!,'legacy.md','Backfill fixture preserves an older publication.',folders[0]!);
   await query(readFileSync('migrations/0047_search_lexical.sql','utf8'));
+  await query(readFileSync('migrations/0048_lexical_resume.sql','utf8'));
   const enrollment=await enqueueLexicalBackfill(env,10);
   assert.equal(enrollment.enqueued,1);
   assert.equal(enrollment.complete,true);
@@ -192,5 +193,6 @@ try{
   // Removing the now-empty run-specific tables also removes its associated triggers.
   for(const trigger of ['insert','edit','metadata'])await query('DROP TRIGGER IF EXISTS search_lexical_'+trigger);
   for(const table of ['fts','chunks','jobs','publications','retired','backfill'])await query('DROP TABLE IF EXISTS search_lexical_'+table);
+  await query('DROP INDEX IF EXISTS search_lexical_navigation_name');
   assert.equal((await query('SELECT count(*) AS n FROM records')).results[0]?.n,0);
 }

@@ -27,3 +27,16 @@ Use `--exact` to compare rankings against the same cached Gemma embeddings with 
 | Locked | 86 | 73.42% | 0.6933 | 0.6878 | 88.61% |
 
 The locked run returned one result for seven no-answer queries, with zero stale or out-of-scope results. The scorer verified original line location for 144 of 164 returned hits. The existing source renderer includes supplemental context in some excerpts, which can fail the strict contiguous-source check. The two Kestrel facts in the same record demonstrate the baseline's document-cardinality ceiling. The isolated ANN probe returned 50 matches with full metadata and 64 with IDs only, with the same set in the first 50. The corpus has 64 vectors, so this probe could not validate a full 100-result response. The locked auto mode measured 943 ms P50 and 1,742 ms P95 from the local client through the REST adapters.
+
+## Strict evidence and native preview
+
+Use the same current runner for the pinned baseline and candidate, with matching `labelsHash` and `corpusHashes`. Reproduction in document mode omits `--granularity`, preserving the old client entry point. Current scoring requires the annotated minimal line interval to be covered by verified source offsets or the actual snippet text. Malformed source locations earn no passage credit. Earlier metrics above were produced before this stricter evidence check. The first exploratory baseline hash differed from the frozen Git file by one extra trailing LF.
+
+Run `native-profile.ts` only with the existing isolated RC1 resources. The temporary preview entry imports `nativeSearchWorker` and the extracted baseline's `search`, then exports `nativeSearchWorker(baseline)`. Configure only the isolated `recalloom-memory-v2-rc1` D1 and `recalloom-memory-v2-rc1-knowledge` Vectorize index, and bind the existing Workers AI service. With a fresh 12-hex-character run ID, set `BENCH_PREFIX=sv2r_<id>_`, `BENCH_NAMESPACE=sv2r-<id>`, and `BENCH_KEY_HASH` to the SHA-256 hex digest of a temporary key stored in a local ignored file whose name is the config filename plus `.key`.
+
+```sh
+pnpm exec wrangler dev --remote --config .agents/search-v2/native.json --ip 127.0.0.1 --port 8818
+pnpm exec tsx scripts/search-eval/native-profile.ts .agents/search-v2/native.json http://127.0.0.1:8818 .agents/search-v2/native-results.json
+```
+
+The harness seeds only its prefixed D1 tables and Vectorize namespace, compares both readers through the same native preview, and cleans up its fixtures. Its cloud Worker wall clock, D1 response metadata and client elapsed time exclude any inference about billed Worker CPU. The profile varies lexical corpus size while holding the ANN fixture fixed.

@@ -12,6 +12,7 @@ import {memoryFixture} from '../../test/memory-fixture.js';
 import {baseline, cases, documentIds, documents, folders, type DocumentKey, type SearchCase} from './corpus.js';
 import {enqueueLexicalBackfill,processLexicalIndex} from '../../src/search-lexical-index.js';
 import {RERANK_MODEL} from '../../src/search-rerank.js';
+import {verifyLocation} from './evidence.js';
 
 const {values:options} = parseArgs({options:{
   cloud:{type:'boolean'}, validate:{type:'boolean'}, output:{type:'string'},
@@ -200,26 +201,12 @@ function score(test:SearchCase, hits:Hit[]) {
       Boolean(test.scope?.tag && (!('tag' in doc) || doc.tag!==test.scope.tag)) ||
       Boolean(test.scope?.status && doc.status!==test.scope.status);
     if(stale) leaked++;
-    if(doc && hit.lineStart!==undefined && hit.lineEnd!==undefined){
-      const lines=doc.body.split(/\r\n|\r|\n/);
-      const available=lines.slice(hit.lineStart-1,hit.lineEnd).join('\n');
-      const normalized=hit.snippet.replace(/\r\n|\r/g,'\n').trim();
-      const validSpan=hit.sourceStart===undefined || (Number.isInteger(hit.sourceStart) &&
-        hit.sourceStart>=0 && hit.sourceEnd!==undefined && hit.sourceEnd>hit.sourceStart && hit.sourceEnd<=doc.body.length &&
-        doc.body.slice(0,hit.sourceStart).split(/\r\n|\r|\n/).length===hit.lineStart &&
-        doc.body.slice(0,hit.sourceEnd-1).split(/\r\n|\r|\n/).length===hit.lineEnd);
-      const context=hit.snippetContext;
-      const validSnippet=context?context.start>=0 && context.end<=doc.body.length &&
-        hit.snippet===(context.prefix??'')+doc.body.slice(context.start,context.end) &&
-        (!context.prefix || doc.body.slice(0,context.start).replace(/\r\n|\r/g,'\n').includes(context.prefix))
-        :available.includes(normalized);
-      if(validSpan && hit.lineStart>=1 && hit.lineEnd<=lines.length && normalized && validSnippet) located++;
-      else invalid++;
-    }
+    const evidence=doc&&!stale?verifyLocation(doc.body,hit):undefined;
+    if(evidence)located++;
+    else if(hit.lineStart!==undefined||hit.sourceStart!==undefined||hit.snippetContext)invalid++;
     const matches = stale ? [] : test.evidence.flatMap((judg,index)=>{
       if(covered.has(index)||hit.id!==documentIds[judg.doc]) return [];
-      if(!judg.lines || (hit.lineStart!==undefined && hit.lineEnd!==undefined &&
-        hit.lineStart<=judg.lines[0] && hit.lineEnd>=judg.lines[1])) return [{index,grade:judg.grade}];
+      if(!judg.lines || evidence?.(judg.lines))return [{index,grade:judg.grade}];
       return [];
     });
     // A single large highlight cannot claim several independent answer slots.
