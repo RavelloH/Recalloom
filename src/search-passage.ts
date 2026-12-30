@@ -127,12 +127,45 @@ type EvidenceCandidate={
   evidence:SearchEvidence[]; ranks:Partial<Record<SearchChannel,number>>;
   locationDegraded?:true;window?:SourceWindow;
 };
-export type SourceWindow={start:number;lines:number;content:string};
+export type SourceWindow={start:number;lines:number;content:string;bytes:number};
 export type PassageDocument=SearchDocument & {path?:string;folderName?:string|null;status:string;
   partial?:true;windows?:SourceWindow[];spanWindows?:Map<number,SourceWindow>};
 
 function candidateChannel(row:SearchCandidate):SearchChannel{
   return row.source==='hybrid'?'semantic':row.source;
+}
+
+function channelRanks(rows:SearchCandidate[]){
+  const ranks=new Map<SearchCandidate,number>();
+  const last:Partial<Record<SearchChannel,number>>={};
+  for(const row of rows){
+    const channel=candidateChannel(row);
+    const rank=(last[channel]??0)+1;
+    ranks.set(row,rank);
+    last[channel]=rank;
+  }
+  return ranks;
+}
+
+export function planPassageSources(rows:SearchCandidate[],hybrid:boolean){
+  const ranks=channelRanks(rows);
+  const byId=new Map<string,{rows:SearchCandidate[];score:number;lexical?:number;semantic?:number}>();
+  for(const row of rows){
+    const document=byId.get(row.id)??{rows:[],score:0};
+    document.rows.push(row);
+    document.score=Math.max(document.score,row.score);
+    const channel=candidateChannel(row);
+    const rank=ranks.get(row)!;
+    if(channel==='semantic')document.semantic??=rank;
+    else document.lexical??=rank;
+    byId.set(row.id,document);
+  }
+  // Assume the best two channel ranks overlap. Verifying the actual spans
+  // can only reduce this ceiling, including when weak agreement is used.
+  return [...byId.values()].map(({rows,score,lexical,semantic})=>({rows,ceiling:hybrid?
+    Math.max(reciprocalRankFusion(lexical,semantic),lexical!==undefined&&lexical>8&&semantic!==undefined
+      ?Math.max(reciprocalRankFusion(lexical),reciprocalRankFusion(undefined,semantic))+.025:0):score}))
+    .sort((a,b)=>b.ceiling-a.ceiling);
 }
 
 function gather(query:string,rows:SearchCandidate[],documents:Map<string,PassageDocument>,ranked:Map<SearchCandidate,number>){
@@ -155,16 +188,23 @@ function gather(query:string,rows:SearchCandidate[],documents:Map<string,Passage
     if(document.partial){
       const span=row.sourceSpan;
       const window=span&&document.spanWindows?.get(span.start);
-      if(!span||!window)continue;
+      const unlocated=()=>candidates.push({row,ranks,evidence:[],locationDegraded:true});
+      if(!span||!window){
+        if(span)unlocated();
+        continue;
+      }
       const start=span.start-window.start,end=span.end-window.start;
       const splitsSurrogate=(index:number)=>{
         const unit=window.content.charCodeAt(index);
         return unit>=0xDC00 && unit<=0xDFFF;
       };
-      if(start<0||end<=start||end>window.content.length||splitsSurrogate(start)||splitsSurrogate(end))continue;
+      if(start<0||end<=start||end>window.content.length||splitsSurrogate(start)||splitsSurrogate(end)){
+        unlocated();
+        continue;
+      }
       const slice=window.content.slice(start,end);
       if(source==='semantic'&&!matchesIndexedSpan(row.sourceText,slice,span.start===0)){
-        candidates.push({row,ranks,evidence:[],locationDegraded:true});
+        unlocated();
         continue;
       }
       const local=source==='semantic'?literalSpans(query,slice)[0]:undefined;
@@ -182,7 +222,7 @@ function gather(query:string,rows:SearchCandidate[],documents:Map<string,Passage
     if(source==='bm25'){
       const span=row.sourceSpan && Number.isInteger(row.sourceSpan.start) && Number.isInteger(row.sourceSpan.end) &&
         row.sourceSpan.start>=0 && row.sourceSpan.end>row.sourceSpan.start && row.sourceSpan.end<=content.length?row.sourceSpan:undefined;
-      candidates.push({row,span,ranks,evidence:span?[{...span,source}]:[]});
+      candidates.push({row,span,ranks,evidence:span?[{...span,source}]:[],locationDegraded:row.sourceSpan&&!span?true:undefined});
       continue;
     }
     const matches=source==='literal'?literalSpans(query,content):[];
@@ -268,14 +308,7 @@ export async function renderPassages(
   granularity:SearchGranularity,limit:number,passagesPerDocument:number,hybrid:boolean,includeFolderName=false,rerank?:PassageReranker,
   snippets?:Map<string,Map<string,ReturnType<typeof describePassage>>>,
 ){
-  const ranks = new Map<SearchCandidate,number>();
-  const lastRanks:Partial<Record<SearchChannel,number>>={};
-  for(const row of rows){
-    const channel=candidateChannel(row);
-    const rank=(lastRanks[channel]??0)+1;
-    lastRanks[channel]=rank;
-    ranks.set(row,rank);
-  }
+  const ranks=channelRanks(rows);
   const byDocument=new Map<string,EvidenceCandidate[]>();
   for(const candidate of gather(query,rows,documents,ranks)){
     const siblings=byDocument.get(candidate.row.id)??[];

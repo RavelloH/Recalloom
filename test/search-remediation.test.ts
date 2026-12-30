@@ -269,6 +269,75 @@ test('known lexical and ANN spans use bounded UTF-16 source windows and reuse th
  }finally{f.sql.close();}
 });
 
+test('out-of-range indexed positions disclose degradation for both inline and windowed originals',async()=>{
+ const f=setup();
+ try{
+  const body='😀校准\r\n'.repeat(1400)+'Independent evidence.';
+  f.seed(main,'Long.md',body,folder);
+  f.seed(other,'Short.md','Short evidence.',folder);
+  f.chunk('bad-negative',main,0,'Old text',-4,4);
+  f.chunk('bad-past-end',main,1,'Old text',body.length+1,body.length+9);
+  f.chunk('bad-inline',other,0,'Old text',30,41);
+  f.vectors([{id:'bad-negative',score:.99},{id:'bad-past-end',score:.98},{id:'bad-inline',score:.97}]);
+  const degraded=await search(f.env,{query:'evidence',mode:'semantic',granularity:'passage',limit:5});
+  assert.equal(degraded.degraded,true);
+  assert.equal(degraded.count,3);
+  assert.ok(degraded.results.every(hit=>hit.locationDegraded && hit.sourceStart===undefined && hit.evidence?.length===0));
+  f.chunk('valid-tail',main,2,'Independent evidence.',body.length-'Independent evidence.'.length,body.length);
+  f.vectors([{id:'bad-negative',score:.99},{id:'bad-past-end',score:.98},{id:'bad-inline',score:.97},{id:'valid-tail',score:.92}]);
+  const result=await search(f.env,{query:'evidence',mode:'semantic',granularity:'passage',limit:1});
+  assert.equal(result.results[0]?.snippet,'Independent evidence.');
+  assert.equal(result.results[0]?.sourceEnd,body.length);
+ }finally{f.sql.close();}
+});
+
+test('healthy indexed retrieval reads originals for the leading candidates before loading more',async()=>{
+ const f=setup();
+ try{
+  const matches=[];
+  const content='Calibrate the Galena sensor before starting measurements.';
+  for(let i=0;i<24;i++){
+   const id='rank-'+String(i).padStart(2,'0');
+   f.seed(id,'Calibration '+i+'.md',content,folder);
+   f.chunk(id,id,0,content,0,content.length);
+   matches.push({id,score:.98-i*.001});
+  }
+  await enqueueLexicalBackfill(f.env,30);
+  await processLexicalIndex(f.env,30);
+  f.vectors(matches);
+  const batches:number[]=[];
+  const prepare=f.env.DB.prepare.bind(f.env.DB);
+  f.env.DB.prepare=(sql:string)=>{
+   const statement=prepare(sql);
+   if(!sql.includes('AS embeddedNul'))return statement;
+   const bind=statement.bind.bind(statement);
+   statement.bind=(...values:unknown[])=>{
+    batches.push(JSON.parse(String(values[1])).length);
+    return bind(...values);
+   };
+   return statement;
+  };
+  const result=await search(f.env,{query:'Galena sensor measurements',limit:5});
+  assert.equal(result.count,5);
+  assert.ok(result.results.every(hit=>hit.sourceStart===0&&hit.sourceEnd===content.length));
+  assert.deepEqual(batches,[8]);
+ }finally{f.sql.close();}
+});
+
+test('the FTS shortlist cannot hide the strongest eligible passage behind archived or out-of-scope postings',async()=>{
+ const f=setup();
+ try{
+  for(let i=0;i<55;i++)f.seed('bulk-'+i,'Release beacon '+i+'.md','The release beacon verifies release beacon visibility.');
+  f.seed(main,'Local note.md','A release beacon is available here.',folder);
+  await enqueueLexicalBackfill(f.env,90);
+  await processLexicalIndex(f.env,80);
+  const query={query:'release beacon',mode:'lexical' as const,granularity:'passage' as const,limit:1};
+  assert.equal((await search(f.env,{...query,folderId:folder})).results[0]?.id,main);
+  f.sql.prepare("UPDATE records SET status='archived' WHERE id LIKE 'bulk-%'").run();
+  assert.equal((await search(f.env,query)).results[0]?.id,main);
+ }finally{f.sql.close();}
+});
+
 test('a healthy mixed query starts ANN and BM25 without a whole-body literal probe',{timeout:3000},async()=>{
  const f=setup();
  try{

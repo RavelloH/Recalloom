@@ -14,6 +14,7 @@ const MAX_INDEXED_SPAN=4096;
 type Original=Omit<PassageDocument,'content'> & {id:string;bytes:number;embeddedNul:number;content:string|null};
 type WindowRow=Omit<SourceWindow,'content'> & {id:string;revision:number;ordinal:number;content:string|null};
 type SpanRequest={id:string;revision:number;start:number;end:number};
+export type PassageReadBudget={full:number;windows:number};
 
 function utf16Length(value:string){
  let withoutLeadingBytes=value;
@@ -30,7 +31,7 @@ const newlineCount=(value:string)=>{
 };
 
 export async function loadPassageSources(env:Env,query:string,rows:SearchCandidate[],scope:string,bind:(string|number)[],
- previous?:Map<string,PassageDocument>){
+ previous?:Map<string,PassageDocument>,budget:PassageReadBudget={full:0,windows:0}){
  const byRecord=new Map<string,SearchCandidate[]>();
  for(const row of rows){
   const prior=byRecord.get(row.id);
@@ -76,6 +77,7 @@ export async function loadPassageSources(env:Env,query:string,rows:SearchCandida
    continue;
   }
   if(cached)current.set(record.id,{...record,content:'',partial:true,windows:cached.windows,spanWindows:cached.spanWindows});
+  else if(candidates.some(row=>row.sourceSpan))current.set(record.id,{...record,content:'',partial:true});
   if(needsFull)full.push(record);
   if(record.embeddedNul)continue; // SQLite character positions stop at NUL.
   if(literal && !cached?.windows)windows.push({id:record.id,revision:record.revision,position:literal.matchPosition!});
@@ -92,7 +94,7 @@ export async function loadPassageSources(env:Env,query:string,rows:SearchCandida
  // Limit bytes pulled from SQLite even for compatibility hits that require
  // their complete original (for example, a legacy vector with no offsets).
  // A large declined candidate never consumes the budget of a later record.
- let fullBytes=0;
+ let fullBytes=budget.full;
  let batch:Original[]=[];
  let batchBytes=0;
  const loadFull=async()=>{
@@ -120,11 +122,10 @@ export async function loadPassageSources(env:Env,query:string,rows:SearchCandida
   batch.push(record);
  }
  await loadFull();
- const encoder=new TextEncoder();
- let windowBytes=0;
+ let windowBytes=budget.windows;
  for(const document of current.values()){
-  for(const window of document.windows??[])windowBytes+=encoder.encode(window.content).byteLength;
-  for(const window of document.spanWindows?.values()??[])windowBytes+=encoder.encode(window.content).byteLength;
+  for(const window of document.windows??[])windowBytes+=window.bytes;
+  for(const window of document.spanWindows?.values()??[])windowBytes+=window.bytes;
  }
  const indexed=spans.filter(({id})=>current.get(id)?.partial??true);
  for(let i=0;i<indexed.length;i+=16){
@@ -155,17 +156,17 @@ export async function loadPassageSources(env:Env,query:string,rows:SearchCandida
      SELECT id,revision,ordinal,substr(body,point+1,${MAX_INDEXED_SPAN+SPAN_CONTEXT*2+2}) AS content,
        substr(body,1,point) AS prefix FROM aligned
     )
-    SELECT id,revision,ordinal,content,${utf16Length('prefix')} AS start,${newlineCount('prefix')} AS lines
+    SELECT id,revision,ordinal,content,length(CAST(content AS BLOB)) AS bytes,${utf16Length('prefix')} AS start,${newlineCount('prefix')} AS lines
     FROM sliced ORDER BY ordinal`).bind(JSON.stringify(indexed.slice(i,i+16)),...bind).all<WindowRow>()).results;
   for(const row of list){
    if(row.content===null)continue;
-   const bytes=encoder.encode(row.content).byteLength;
+   const bytes=row.bytes;
    if(windowBytes+bytes>MAX_WINDOW_BYTES){truncated=true;continue;}
    windowBytes+=bytes;
    const record=metadata.get(row.id)!;
    const document=current.get(row.id)??{...record,content:'',partial:true};
    document.spanWindows??=new Map();
-   document.spanWindows.set(indexed[i+row.ordinal]!.start,{start:row.start,lines:row.lines,content:row.content});
+   document.spanWindows.set(indexed[i+row.ordinal]!.start,{start:row.start,lines:row.lines,content:row.content,bytes});
    current.set(row.id,document);
   }
  }
@@ -207,19 +208,21 @@ export async function loadPassageSources(env:Env,query:string,rows:SearchCandida
        CASE WHEN A.ordinal<=o.max_hits THEN substr(A.body,1,A.point) END AS prefix
      FROM aligned A CROSS JOIN options o
     )
-    SELECT id,revision,ordinal,content,${utf16Length('prefix')} AS start,${newlineCount('prefix')} AS lines
+    SELECT id,revision,ordinal,content,length(CAST(content AS BLOB)) AS bytes,${utf16Length('prefix')} AS start,${newlineCount('prefix')} AS lines
     FROM sliced ORDER BY priority,ordinal`).bind(query.toLowerCase(),MAX_WINDOWS,width,
     JSON.stringify(pending.slice(i,i+4)),...bind).all<WindowRow>()).results;
   for(const row of list){
    if(row.content===null){truncated=true;continue;}
-   const bytes=encoder.encode(row.content).byteLength;
+   const bytes=row.bytes;
    if(windowBytes+bytes>MAX_WINDOW_BYTES){truncated=true;continue;}
    windowBytes+=bytes;
    const record=metadata.get(row.id)!;
    const document=current.get(row.id)??{...record,content:'',partial:true};
-   (document.windows??=[]).push({start:row.start,lines:row.lines,content:row.content});
+   (document.windows??=[]).push({start:row.start,lines:row.lines,content:row.content,bytes});
    current.set(row.id,document);
   }
  }
+ budget.full=fullBytes;
+ budget.windows=windowBytes;
  return {current,truncated};
 }

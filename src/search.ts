@@ -9,8 +9,8 @@ import {documentCollectionScope} from './collection-filters.js';
 import type {DocumentCollectionRule} from './collection-model.js';
 import {isFullUuid,isShortIdRef} from './short-id.js';
 import {resolvePath} from './storage/folders.js';
-import {loadPassageSources} from './search-source.js';
-import {renderPassages,searchGranularities,type SearchCandidate,type SearchGranularity,type SearchHit} from './search-passage.js';
+import {loadPassageSources,type PassageReadBudget} from './search-source.js';
+import {planPassageSources,renderPassages,searchGranularities,type SearchCandidate,type SearchGranularity,type SearchHit} from './search-passage.js';
 import {searchLexical} from './search-lexical.js';
 import {workersAiReranker} from './search-rerank.js';
 
@@ -90,17 +90,46 @@ export async function search(env:Env,input:SearchInput,observe?:ObserveSearch):P
   const scope=filterSql.join(' AND ');
   const resultFor=(results:SearchHit[],indexMayLag:boolean):SearchResult=>({results,count:results.length,mode,indexMayLag});
   const passages=async(rows:SearchRow[],indexMayLag:boolean,hybrid=false,rerankRequested=false,preview?:PassagePreview):Promise<SearchResult>=>{
-    const started=observe?performance.now():0;
-    const source=await loadPassageSources(env,query,rows,scope,bind,preview?.sources?.current);
+    const fetchSources=async(selected:SearchRow[],budget?:PassageReadBudget)=>{
+      const started=observe?performance.now():0;
+      const result=await loadPassageSources(env,query,selected,scope,bind,preview?.sources?.current,budget);
+      observe?.('sourceFetch',performance.now()-started);
+      return result;
+    };
+    const plan=!input.rerank&&rows.length>limit+2&&rows.every(row=>row.sourceSpan&&(row.source==='bm25'||row.source==='semantic'))?
+      planPassageSources(rows,hybrid):[];
+    const batchSize=Math.max(8,limit+(granularity==='passage'?3:1));
+    const staged=plan.length>batchSize&&plan.length<=90;
+    const snippets=preview?.snippets??(staged?new Map():undefined);
+    const render=async(source:Awaited<ReturnType<typeof loadPassageSources>>)=>{
+      const started=observe?performance.now():0;
+      const result=await renderPassages(query,rows,source.current,granularity,limit,groupLimit,hybrid,input.includeFolderName,
+        rerankRequested&&input.rerank?workersAiReranker(env):undefined,snippets);
+      observe?.('sourceRender',performance.now()-started);
+      return result;
+    };
+    const selected=(from:number,to:number)=>plan.slice(from,to).flatMap(document=>document.rows);
+    const budget={full:0,windows:0};
+    const source=await fetchSources(staged?selected(0,batchSize):rows,budget);
+    let result=await render(source);
+    if(staged){
+      for(let cursor=batchSize;cursor<plan.length;cursor+=batchSize){
+        const located=result.results.every(hit=>(hit.passages??[hit]).some(passage=>!passage.locationDegraded));
+        const floor=Math.min(...result.results.map(hit=>hit.score))-(granularity==='passage'?.012:0);
+        // A skipped document cannot outrank these verified results, even if
+        // all its best channels agree. Read ties and possible diversifiers.
+        if(result.results.length>=limit && located && plan[cursor]!.ceiling<floor)break;
+        const next=await fetchSources(selected(cursor,cursor+batchSize),budget);
+        source.truncated ||= next.truncated;
+        for(const [id,document] of next.current)source.current.set(id,document);
+        result=await render(source);
+      }
+    }
     if(preview){
       source.truncated ||= preview.sources?.truncated??false;
       preview.sources=source;
     }
-    observe?.('sourceFetch',performance.now()-started);
-    const rendering=observe?performance.now():0;
-    const {truncated:snippetBudget,...rendered}=await renderPassages(query,rows,source.current,granularity,limit,groupLimit,hybrid,input.includeFolderName,
-      rerankRequested&&input.rerank?workersAiReranker(env):undefined,preview?.snippets);
-    observe?.('sourceRender',performance.now()-rendering);
+    const {truncated:snippetBudget,...rendered}=result;
     if(rendered.rerankState){
       const ids=[...new Set(rendered.results.map(hit=>hit.id))];
       const eligible=(await env.DB.prepare(`SELECT r.id,c.revision FROM records r
@@ -112,6 +141,7 @@ export async function search(env:Env,input:SearchInput,observe?:ObserveSearch):P
       rendered.passageCount=rendered.results.reduce((sum,hit)=>sum+(hit.passages?.length??1),0);
     }
     return {...resultFor(rendered.results,indexMayLag),...rendered,granularity,
+      ...(rendered.results.some(hit=>(hit.passages??[hit]).some(passage=>passage.locationDegraded))?{degraded:true}:{}),
       ...(source.truncated||snippetBudget?{degraded:true,partialResults:{
         ...(source.truncated?{sourceBudget:true}:{}),...(snippetBudget?{snippetBudget:true}:{})
       }}:{}),
