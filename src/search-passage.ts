@@ -208,6 +208,23 @@ function mergeCandidate(prior:EvidenceCandidate,next:EvidenceCandidate){
   }
 }
 
+function diversifyPassages(ranked:EvidenceCandidate[],score:(candidate:EvidenceCandidate)=>number,limit:number){
+  const remaining=[...ranked];
+  const selected:EvidenceCandidate[]=[];
+  const counts=new Map<string,number>();
+  while(remaining.length && selected.length<limit){
+    const first=remaining[0]!;
+    const repeats=counts.get(first.row.id)??0;
+    const alternate=repeats?remaining.findIndex(candidate=>
+      score(first)-score(candidate)<=.012 && (counts.get(candidate.row.id)??0)<repeats
+    ):-1;
+    const [candidate]=remaining.splice(Math.max(0,alternate),1);
+    selected.push(candidate!);
+    counts.set(candidate!.row.id,(counts.get(candidate!.row.id)??0)+1);
+  }
+  return [...selected,...remaining];
+}
+
 export async function renderPassages(
   query:string, rows:SearchCandidate[], documents:Map<string,PassageDocument>,
   granularity:SearchGranularity,limit:number,passagesPerDocument:number,hybrid:boolean,includeFolderName=false,rerank?:PassageReranker,
@@ -282,7 +299,8 @@ export async function renderPassages(
   let chars=0,passageCount=0;
   const hits:SearchHit[]=[];
   const groups=new Map<string,SearchHit[]>();
-  for(const candidate of ranked){
+  const ordered=granularity==='passage'&&rerankState!=='applied'?diversifyPassages(ranked,score,limit):ranked;
+  for(const candidate of ordered){
     const {row,span,ranks,evidence}=candidate;
     let group=groups.get(row.id);
     if(granularity==='passage' && hits.length>=limit)break;

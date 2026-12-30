@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {search} from '../src/search.js';
 import {paragraphChunkSpans} from '../src/search-ranking.js';
 import {memoryFixture} from './memory-fixture.js';
+import {renderPassages,type SearchCandidate} from '../src/search-passage.js';
 
 const id='4fed99e1-2588-43d4-84ba-06cf32c5a849';
 const alternative='4fed99e1-48c4-4774-980c-5b10f85fd449';
@@ -90,9 +91,28 @@ test('exact path, UUID, title and scoped prefix avoid models and expose ambiguit
     const ambiguous=await search(f.env,{query:id.slice(0,8),granularity:'passage'});
     assert.equal(ambiguous.navigation?.match,'ambiguous');
     assert.deepEqual(new Set(ambiguous.results.map(hit=>hit.id)),new Set([id,alternative]));
+    assert.equal((await search(f.env,{query:name,granularity:'passage'})).navigation?.match,'ambiguous');
     assert.equal((await search(f.env,{query:id,status:'superseded'})).count,0);
     assert.equal(f.embeds(),0);
   }finally{f.sql.close();}
+});
+
+test('a near tie can diversify adjacent results without dropping a second independent passage',async()=>{
+  const source='First observation.\n\nSecond observation.';
+  const docs=new Map([
+    ['a',{name:'a.md',revision:1,status:'active',content:source}],
+    ['b',{name:'b.md',revision:1,status:'active',content:'Other observation.'}],
+  ]);
+  const row=(id:string,score:number,start:number,end:number):SearchCandidate=>({
+    id,name:id+'.md',revision:1,status:'active',kind:'document',score,semanticScore:score,source:'semantic',
+    sourceText:docs.get(id)!.content.slice(start,end),sourceSpan:{start,end},
+  });
+  const rows=[row('a',.95,0,18),row('a',.94,20,source.length),row('b',.932,0,18)];
+  const result=await renderPassages('observation',rows,docs,'passage',3,3,false);
+  assert.deepEqual(result.results.map(hit=>hit.id),['a','b','a']);
+  assert.equal(result.passageCount,3);
+  const precise=await renderPassages('observation',[...rows.slice(0,2),row('b',.91,0,18)],docs,'passage',3,3,false);
+  assert.deepEqual(precise.results.map(hit=>hit.id),['a','a','b']);
 });
 
 test('ID-only D1 authority excludes stale generations and flags unverifiable legacy positions',async()=>{

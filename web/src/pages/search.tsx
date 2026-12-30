@@ -66,7 +66,7 @@ export function SearchPage(){
   <Swap state={state+':'+submitted+':'+mode+':'+granularity}>
    {state==='loading'?<SearchLoading/>:state==='error'?<div className="search-error"><ErrorText error={q.error}/><Button label="重试搜索" variant="secondary" size="sm" onClick={()=>void q.refetch()}/></div>:state==='ready'?<>
     <div className="search-note"><AutoTransition as="span" transitionKey={items.length}><strong>{granularity==='passage'?items.length+' 个片段':items.length+' 篇文档'}{granularity==='grouped'&&q.data?.passageCount!==undefined?' · '+q.data.passageCount+' 个片段':''}</strong></AutoTransition></div>
-    {q.data?.navigation?.match==='ambiguous'&&<p className="search-status-note muted small" role="status">此 ID 前缀匹配多篇文档。请选择一篇或输入更长的前缀。</p>}
+    {q.data?.navigation?.match==='ambiguous'&&<p className="search-status-note muted small" role="status">此查询匹配多篇文档。可使用完整路径或更长的 ID 前缀定位。</p>}
     {q.isError&&<div className="search-error"><ErrorText error={q.error}/><Button label="重试搜索" variant="ghost" size="sm" onClick={()=>void q.refetch()}/></div>}
     <div className="search-results">{items.map((result,index)=>result.passages?
       <section className="search-result-group" aria-label={result.name} key={result.id}>

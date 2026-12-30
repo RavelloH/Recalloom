@@ -191,9 +191,10 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
     // Complete the exact-title probe before requesting an embedding. Literal
     // and semantic failures still have independent outcomes below.
     const literalAvailable=await lexicalTask.then(()=>true,()=>false);
-    if(exactTitles.length===1){
+    if(exactTitles.length){
       const exact=await passages(exactTitles,false);
-      if(exact.count)return {...exact,navigation:{match:'exact'}};
+      if(exact.count)return {...exact,navigation:exactTitles.length===1
+        ?{match:'exact'}:{match:'ambiguous',candidateCount:exactTitles.length}};
     }
     if(literalAvailable && (input.granularity||passageHybrid) && /^(?:[a-f\d]{10,64}|[#@][\p{L}\p{N}_][\w./-]*|[a-z\d]+(?:[_-][a-z\d]+)+)$/iu.test(query)){
       const matches=lexicalResults.filter(row=>row.score===1);
