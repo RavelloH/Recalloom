@@ -15,7 +15,7 @@ import * as store from './storage.js';
 import {getTaskLists,getTaskView,getTaskItem} from './storage/tasks.js';
 import * as lifecycle from './lifecycle.js';
 import * as agent from './agent-tools.js';
-import { search } from './search.js';
+import { search, searchGranularities, searchModes } from './search.js';
 import {processIndexJobs} from './indexing.js';
 import {indexOverview,indexTasks,retryIndex,storageOverview,previewIndexRebuild,rebuildAllIndexes} from './index-observability.js';
 import {recordRelations,graphView} from './graph.js';
@@ -333,7 +333,7 @@ webApi.get('/graph',async(c)=>{
  return asJson(await graphView(c.env,{focusId:q.focusId,limit:q.limit,semantic:q.semantic!=='false'}));
 });
 webApi.get('/search',async(c)=>{
-  const q=parseQuery(c.req.url,z.object({query:z.string().trim().min(1).max(4000),mode:z.enum(['metadata','literal','semantic','hybrid','auto']).optional(),folderId:uuid.optional(),status:status.optional(),tag:z.string().max(64).optional(),limit:z.coerce.number().int().min(1).max(30).optional(),minScore:z.coerce.number().min(0).max(1).optional()}));
+  const q=parseQuery(c.req.url,z.object({query:z.string().trim().min(1).max(4000),mode:z.enum(searchModes).optional(),granularity:z.enum(searchGranularities).optional(),passagesPerDocument:z.coerce.number().int().min(1).max(8).optional(),folderId:uuid.optional(),status:status.optional(),tag:z.string().max(64).optional(),limit:z.coerce.number().int().min(1).max(30).optional(),minScore:z.coerce.number().min(0).max(1).optional()}));
   const {results,...rest}=await search(c.env,{...q,includeFolderName:true});
   return asJson({...rest,items:results,page:{hasMore:false,nextCursor:null}});
 });

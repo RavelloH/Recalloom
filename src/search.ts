@@ -7,25 +7,47 @@ import {firstMarkdownHeading} from './outline.js';
 import {searchExcerpt,type SearchDocument} from './search-excerpt.js';
 import {documentCollectionScope} from './collection-filters.js';
 import type {DocumentCollectionRule} from './collection-model.js';
+import {isFullUuid,isShortIdRef} from './short-id.js';
+import {resolvePath} from './storage/folders.js';
+import {recordPaths} from './record-paths.js';
+import {renderPassages,searchGranularities,type SearchCandidate,type SearchGranularity,type SearchHit} from './search-passage.js';
 
 export {EMBEDDING_MODEL,EMBEDDING_DIMENSIONS,splitText,processIndexJobs} from './indexing.js';
 import {embed} from './indexing.js';
-type SearchRow={id:string;name:string;kind:string;status:string;revision:number;score:number;source:string;sourceText:string;chunkIndex?:number;sourceSpan?:{start:number;end:number};semanticScore?:number;folderName?:string|null};
+type SearchRow=SearchCandidate;
+export const searchModes=['metadata','literal','semantic','hybrid','auto'] as const;
+export {searchGranularities};
+export type SearchMode=typeof searchModes[number];
+export type SearchInput={
+  query:string;mode?:SearchMode;granularity?:SearchGranularity;passagesPerDocument?:number;
+  folderId?:string;status?:string;tag?:string;limit?:number;minScore?:number;includeFolderName?:boolean;collectionRule?:DocumentCollectionRule;
+};
+type SearchResult={
+  results:SearchHit[];count:number;mode:SearchMode;indexMayLag:boolean;
+  granularity?:SearchGranularity;documentCount?:number;passageCount?:number;
+  passagesPerDocument?:number;degraded?:true;unavailableChannels?:Array<'literal'|'semantic'>;
+  navigation?:{match:'exact'|'ambiguous'|'missing';candidateCount?:number};
+};
+type Original=SearchDocument&{id:string;status:string;folderName?:string|null;path?:string};
 
-export async function search(env:Env,input:{
-  query:string;mode?:'metadata'|'literal'|'semantic'|'hybrid'|'auto';
-  folderId?:string;status?:string;tag?:string;limit?:number;minScore?:number;includeFolderName?:boolean;collectionRule?:DocumentCollectionRule
-}) {
-  const query=input.query.trim(),mode=input.mode??'auto',limit=Math.min(30,Math.max(1,input.limit??10));
+export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
+  const query=input.query.trim(),mode=input.mode??'auto',limit=input.limit??10;
+  const granularity=input.granularity??'document',groupLimit=input.passagesPerDocument??3;
   const intentScore=prepareSemanticIntent(query);
   const titleMatch=prepareTitleMatch(query);
   const minScore=input.minScore??DEFAULT_MIN_SEMANTIC_SCORE;
   if(!query)throw new StorageError('EMPTY_QUERY');
+  if(query.length>4000)throw new StorageError('INVALID_QUERY');
+  if(!Number.isInteger(limit)||limit<1||limit>30)throw new StorageError('INVALID_LIMIT');
+  if(!searchGranularities.includes(granularity))throw new StorageError('INVALID_GRANULARITY');
+  if(!Number.isInteger(groupLimit)||groupLimit<1||groupLimit>8)throw new StorageError('INVALID_PASSAGE_LIMIT');
   if(!Number.isFinite(minScore)||minScore<0||minScore>1)throw new StorageError('INVALID_MIN_SCORE');
   const metadata=mode!=='semantic';
-  const semantic=mode==='semantic'||mode==='hybrid'||mode==='auto';
+  const mixed=mode==='hybrid'||mode==='auto';
+  const semantic=mode==='semantic'||mixed;
   const lexicalResults:SearchRow[]=[];
   const titleMatches=new Map<string,number>();
+  const exactTitles:SearchRow[]=[];
   const documents=new Map<string,SearchDocument>();
   const finish=async(rows:SearchRow[])=>{
     const missing=rows.filter(row=>(row.source!=='semantic'||row.chunkIndex!==undefined)&&!documents.has(row.id));
@@ -39,7 +61,7 @@ export async function search(env:Env,input:{
       return [{...row,...(input.includeFolderName?{folderName:folderName??null}:{}),...searchExcerpt(query,sourceText,document,row.chunkIndex,sourceSpan)}];
     });
   };
-  const semanticById=new Map<string,SearchRow>();
+  const semanticCandidates:SearchRow[]=[];
   const filterSql=["r.status != 'archived'"];
   const bind:(string|number)[]=[];
   if(input.collectionRule){
@@ -54,6 +76,50 @@ export async function search(env:Env,input:{
     filterSql.push('EXISTS(SELECT 1 FROM record_tags rt JOIN tag_names n ON n.tag_id=rt.tag_id WHERE rt.record_id=r.id AND n.normalized_name=?)');
     bind.push(normalizeTagKey(input.tag));
   }
+  const scope=filterSql.join(' AND ');
+  const resultFor=(results:SearchHit[],indexMayLag:boolean):SearchResult=>({results,count:results.length,mode,indexMayLag});
+  const passages=async(rows:SearchRow[],indexMayLag:boolean,hybrid=false):Promise<SearchResult>=>{
+    const budget=Math.min(60,Math.max(12,limit*2));
+    const ids=[...new Set(rows.map(row=>row.id))].slice(0,budget);
+    const current=new Map<string,Original>();
+    if(ids.length){
+      const originals=(await env.DB.prepare(
+        'SELECT r.id,r.name,r.status,c.revision,c.content,f.name AS folderName FROM records r JOIN record_contents c ON c.record_id=r.id '+
+        'LEFT JOIN folders f ON f.id=r.folder_id WHERE r.id IN (SELECT value FROM json_each(?)) AND '+scope
+      ).bind(JSON.stringify(ids),...bind).all<Original>()).results;
+      const paths=await recordPaths(env,originals.map(row=>row.id));
+      for(const row of originals)current.set(row.id,{...row,path:paths.get(row.id)});
+    }
+    const rendered=renderPassages(query,rows,current,granularity,limit,groupLimit,hybrid,input.includeFolderName);
+    return {...resultFor(rendered.results,indexMayLag),...rendered,granularity,
+      ...(granularity==='grouped'?{passagesPerDocument:groupLimit}:{})};
+  };
+  if(mixed && (isFullUuid(query)||isShortIdRef(query)||query.startsWith('/'))){
+    let clause:string,params:string[];
+    if(query.startsWith('/')){
+      let resolved;
+      try { resolved=await resolvePath(env,query); }
+      catch(error){
+        if(!(error instanceof StorageError)||error.code!=='PATH_NOT_FOUND')throw error;
+      }
+      clause='r.id=?';
+      params=[resolved?.kind==='record'?resolved.id!:''];
+    }else if(isFullUuid(query)){
+      clause='r.id IN (?,?)';params=[query.toLowerCase(),query.toUpperCase()];
+    }else{
+      const lower=query.toLowerCase(),upper=query.toUpperCase();
+      clause='((r.id>=? AND r.id<?) OR (r.id>=? AND r.id<?))';
+      params=[lower,lower+'g',upper,upper+'g'];
+    }
+    const matches=(await env.DB.prepare(
+      'SELECT r.id,r.name,r.kind,r.status,c.revision FROM records r JOIN record_contents c ON c.record_id=r.id WHERE '+
+      clause+' AND '+scope+' ORDER BY r.id LIMIT 31'
+    ).bind(...params,...bind).all<Omit<SearchRow,'score'|'source'|'sourceText'>>()).results;
+    const rows=matches.map(row=>({...row,score:1,source:'exact' as const,sourceText:''}));
+    const exact=await passages(rows,false);
+    return {...exact,navigation:{match:matches.length>1?'ambiguous':matches.length?'exact':'missing',
+      ...(matches.length>1?{candidateCount:matches.length}:{})}};
+  }
   const lexicalTask=(async()=>{
     if(metadata){
       const nonAsciiQuery=query.replace(/[\x00-\x7f]/g,'');
@@ -67,7 +133,7 @@ export async function search(env:Env,input:{
         :'(instr(lower(r.name),lower(?))>0 OR instr(lower(c.content),lower(?))>0'+(mode==='literal'?'':' OR '+folderMatch)+')';
       const records=(await env.DB.prepare(
         'SELECT r.id,r.name,r.kind,r.status,c.revision,'+candidateContent+' AS content,instr(lower(c.content),lower(?)) AS matchPosition,'+bodyComplete+' AS bodyComplete,f.name AS folderName FROM records r JOIN record_contents c ON c.record_id=r.id LEFT JOIN folders f ON f.id=r.folder_id WHERE '
-        +filterSql.join(' AND ')+' AND '+clause+" ORDER BY CASE WHEN lower(r.name)=lower(?) OR lower(r.name)=lower(?)||'.md' OR (lower(r.name) IN ('readme','readme.md') AND lower(f.name)=lower(?)) THEN 0 ELSE 1 END,r.updated_at DESC LIMIT ?"
+        +scope+' AND '+clause+" ORDER BY CASE WHEN lower(r.name)=lower(?) OR lower(r.name)=lower(?)||'.md' OR (lower(r.name) IN ('readme','readme.md') AND lower(f.name)=lower(?)) THEN 0 ELSE 1 END,r.updated_at DESC LIMIT ?"
       ).bind(query,...bind,query,query,...(mode==='literal'?[]:[query]),query,query,query,Math.min(90,Math.max(30,limit*3))).all()).results as Array<{
         id:string;name:string;kind:string;status:string;revision:number;content:string;bodyComplete?:number;matchPosition?:number;folderName?:string|null
       }>;
@@ -78,45 +144,60 @@ export async function search(env:Env,input:{
         if(/^readme(?:\.md)?$/i.test(row.name)&&row.folderName)titles.push(row.folderName);
         titleMatches.set(row.id,titleMatch(titles));
         const pos=unicodeCaseFold||row.matchPosition===undefined?row.content.toLowerCase().indexOf(query.toLowerCase()):row.matchPosition-1;
-        lexicalResults.push({id:row.id,name:row.name,kind:row.kind,status:row.status,revision:row.revision,
+        const candidate:SearchRow={id:row.id,name:row.name,kind:row.kind,status:row.status,revision:row.revision,
           score:mode==='metadata'?0.8:pos<0?0.8:1,
           source:mode==='metadata'?'metadata':'literal',
-          sourceText:row.content,folderName:row.folderName});
+          sourceText:row.content,folderName:row.folderName};
+        lexicalResults.push(candidate);
+        const title=query.toLowerCase().replace(/\.md$/,'');
+        if(titles.some(name=>name.toLowerCase().replace(/\.md$/,'')===title))exactTitles.push({...candidate,score:1,source:'exact'});
       }
       // Own titles rank above body mentions, with recency preserved for ties.
       lexicalResults.sort((a,b)=>(titleMatches.get(b.id)!-titleMatches.get(a.id)!)||b.score-a.score);
     }
   })();
+  if(mixed){
+    // Complete the exact-title probe before requesting an embedding. Literal
+    // and semantic failures still have independent outcomes below.
+    const literalAvailable=await lexicalTask.then(()=>true,()=>false);
+    if(exactTitles.length===1){
+      const exact=await passages(exactTitles,false);
+      if(exact.count)return {...exact,navigation:{match:'exact'}};
+    }
+    if(literalAvailable && input.granularity && /^(?:[a-f\d]{10,64}|[#@][\p{L}\p{N}_][\w./-]*|[a-z\d]+(?:_[a-z\d]+)+)$/iu.test(query)){
+      const matches=lexicalResults.filter(row=>row.score===1);
+      return passages(matches,false);
+    }
+  }
   const semanticTask=(async()=>{
     if(semantic){
       const vector=(await embed(env,['task: search result | query: '+query]))[0]!;
+      const idOnly=Boolean(input.granularity);
       const result=await env.VECTORIZE.query(vector,{
-        topK:Math.min(50,Math.max(20,limit*5)),returnMetadata:'all'
+        topK:Math.min(idOnly?100:50,Math.max(20,limit*5)),returnMetadata:idOnly?'none':'all'
       });
       const candidates=result.matches.filter(m=>
-        m.score>=minScore && m.metadata && typeof m.metadata.record_id==='string'
+        Number.isFinite(m.score) && m.score>=minScore && (idOnly || (m.metadata && typeof m.metadata.record_id==='string'))
       );
       if(candidates.length){
         // One D1 read instead of a separate record and chunk query per vector hit.
         const chunkIds=[...new Set(candidates.map(c=>c.id))];
-        const where=["s.chunk_id IN ("+chunkIds.map(()=>'?').join(',')+")",
+        const where=[idOnly?'s.chunk_id IN (SELECT value FROM json_each(?))':"s.chunk_id IN ("+chunkIds.map(()=>'?').join(',')+")",
           's.revision=c.revision',...filterSql];
         const rows=(await env.DB.prepare(
           'SELECT s.chunk_id,s.content,r.id,r.name,r.kind,r.status,c.revision,s.chunk_index,s.source_start,s.source_end '+(input.includeFolderName?',f.name AS folderName ':'')+
           'FROM search_chunks s JOIN records r ON r.id=s.record_id '+
           'JOIN record_contents c ON c.record_id=r.id '+(input.includeFolderName?'LEFT JOIN folders f ON f.id=r.folder_id ':'')+'WHERE '+where.join(' AND ')
-        ).bind(...chunkIds,...bind).all()).results as Array<{
+        ).bind(...(idOnly?[JSON.stringify(chunkIds)]:chunkIds),...bind).all()).results as Array<{
           chunk_id:string;chunk_index?:number;source_start?:number|null;source_end?:number|null;content:string;id:string;name:string;kind:string;status:string;revision:number;folderName?:string|null
         }>;
         const byChunk=new Map(rows.map(row=>[row.chunk_id,row]));
         for(const hit of candidates){
           const row=byChunk.get(hit.id);
-          if(!row||row.id!==hit.metadata!.record_id||row.revision!==Number(hit.metadata!.revision))continue;
+          if(!row||(!idOnly&&(row.id!==hit.metadata!.record_id||row.revision!==Number(hit.metadata!.revision))))continue;
           const score=intentScore(row.name+'\n'+row.content,hit.score);
           if(score<minScore)continue;
-          const prior=semanticById.get(row.id);
-          if(prior&&prior.score>=score)continue;
-          semanticById.set(row.id,{
+          semanticCandidates.push({
             id:row.id,name:row.name,kind:row.kind,status:row.status,revision:row.revision,
             score,semanticScore:hit.score,source:'semantic',sourceText:row.content,chunkIndex:row.chunk_index,sourceSpan:row.source_start!=null&&row.source_end!=null?{start:row.source_start,end:row.source_end}:undefined,folderName:row.folderName
           });
@@ -129,11 +210,20 @@ export async function search(env:Env,input:{
     const [lexical,vector]=await Promise.allSettled([lexicalTask,semanticTask]);
     if(lexical.status==='rejected'&&vector.status==='rejected')throw lexical.reason;
     if(lexical.status==='rejected'){lexicalResults.length=0;titleMatches.clear();unavailableChannels.push('literal');}
-    if(vector.status==='rejected'){semanticById.clear();unavailableChannels.push('semantic');}
+    if(vector.status==='rejected'){semanticCandidates.length=0;unavailableChannels.push('semantic');}
   }else await Promise.all([lexicalTask,semanticTask]);
+  if(input.granularity){
+    semanticCandidates.sort((a,b)=>b.score-a.score);
+    const response=await passages([...lexicalResults,...semanticCandidates],semantic,mixed);
+    return {...response,...(unavailableChannels.length?{degraded:true,unavailableChannels}:{})};
+  }
   if(mode==='metadata'||mode==='literal'){
     const results=await finish(lexicalResults.slice(0,limit));
     return {results,count:results.length,mode,indexMayLag:false};
+  }
+  const semanticById=new Map<string,SearchRow>();
+  for(const row of semanticCandidates){
+    if(row.score>(semanticById.get(row.id)?.score??-Infinity))semanticById.set(row.id,row);
   }
   const vectorResults=[...semanticById.values()].sort((a,b)=>b.score-a.score);
   if(mode==='semantic'){

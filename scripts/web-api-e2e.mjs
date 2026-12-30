@@ -140,6 +140,27 @@ async function main(){
   const outline=await api('/api/records/'+id+'/outline');
   assertStatus(outline,200,'Markdown outline');
   assert.deepEqual(outline.data.headings.map(h=>h.title),['Web checkpoint']);
+  const evidenceText=['# Experiment','', 'The beacon calibration kept a 21 metre range.', '',
+    ...Array.from({length:55},(_,index)=>'Unrelated shipping record '+index+' listed a tray for the package.\n'),
+    'The second beacon calibration used a fixed ground mark.'].join('\n');
+  const evidenceRecord=await post('/api/records',{name:'beacon.md',kind:'document',folderId,content:evidenceText});
+  assertStatus(evidenceRecord,201,'create search evidence record');
+  const searchRoute='/api/search?mode=literal&query=beacon+calibration&folderId='+folderId;
+  const passageResult=await api(searchRoute+'&granularity=passage');
+  assertStatus(passageResult,200,'passage search');
+  assert.equal(passageResult.data.count,2);
+  assert.equal(passageResult.data.documentCount,1);
+  assert.ok(passageResult.data.items.every(hit=>hit.id===evidenceRecord.data.id &&
+    hit.revision===1 && evidenceText.slice(hit.sourceStart,hit.sourceEnd).includes('beacon calibration')));
+  const groupedResult=await api(searchRoute+'&granularity=grouped');
+  assertStatus(groupedResult,200,'grouped search');
+  assert.equal(groupedResult.data.count,1);
+  assert.equal(groupedResult.data.items[0].passages.length,2);
+  assert.equal((await api(searchRoute)).data.count,1,'implicit document compatibility');
+  const exactResult=await api('/api/search?granularity=passage&query='+evidenceRecord.data.id);
+  assertStatus(exactResult,200,'exact search');
+  assert.equal(exactResult.data.navigation.match,'exact');
+  assert.equal(exactResult.data.items[0].path,'/'+folderInfo.data.name+'/beacon.md');
   const overview=await api('/api/overview?folderId='+folderId);
   assertStatus(overview,200,'general knowledge overview');
   assert.equal(overview.data.folder.name,folder.data.name);

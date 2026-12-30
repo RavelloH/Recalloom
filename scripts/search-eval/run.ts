@@ -15,6 +15,7 @@ const {values:options} = parseArgs({options:{
   cloud:{type:'boolean'}, validate:{type:'boolean'}, output:{type:'string'},
   implementation:{type:'string',default:'src/search.ts'},
   split:{type:'string'},
+  cases:{type:'string'},
   granularity:{type:'string'},
 }});
 assert.ok(!options.split || ['tune','locked'].includes(options.split));
@@ -131,7 +132,10 @@ type Search = (env:Env, input:Omit<SearchCase,'id'|'intent'|'evidence'|'split'|'
   limit:number; granularity?:string;
 })=>Promise<{results:Hit[];degraded?:boolean;unavailableChannels?:string[]}>;
 const implementation = (await import(pathToFileURL(resolve(options.implementation!)).href)).search as Search;
-const suite=cases.filter(test=>(!options.split || test.split===options.split) && (options.cloud || test.mode==='literal'||test.mode==='metadata'||test.intent==='empty'));
+const chosen=new Set(options.cases?.split(',')??[]);
+const suite=cases.filter(test=>(!chosen.size || chosen.has(test.id)) && (!options.split || test.split===options.split) &&
+  (options.cloud || test.mode==='literal'||test.mode==='metadata'||test.intent==='empty'));
+assert.ok(suite.length,'No queries selected');
 const kValues=[5,10,20] as const;
 function score(test:SearchCase, hits:Hit[]) {
   const relevantIds = new Set(test.evidence.map(judg=>documentIds[judg.doc]));

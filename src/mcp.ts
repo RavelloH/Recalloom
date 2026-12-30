@@ -13,7 +13,7 @@ import * as lifecycle from './lifecycle.js';
 import * as agent from './agent-tools.js';
 import {queryTasks,readTasks} from './storage/tasks.js';
 import {mutateTasks} from './storage/task-mutations.js';
-import { processIndexJobs, search } from './search.js';
+import { processIndexJobs, search, searchGranularities, searchModes } from './search.js';
 import {processVectorDeleteJobs} from './lifecycle.js';
 import {indexOverview,indexHealth,retryIndex} from './index-observability.js';
 import {recordRelations,graphView} from './graph.js';
@@ -172,8 +172,10 @@ const toolSchemas={
   restore_record:z.object({id:uuid,targetRevision:z.number().int().positive().describe('Historical revision to restore as a new current revision.'),expectedRevision}),
   changes:z.object({cursor:z.number().int().nonnegative().describe('Last processed change seq (start at 0, then page.nextCursor).').optional(),limit}),
   search:z.object({
-    query:z.string().min(1).max(4000).describe('Query text, title terms, or a natural-language question.'),mode:z.enum(['metadata','literal','semantic','hybrid','auto']).describe('metadata: names/descriptions; literal: exact substring; semantic: vectors; hybrid/auto: combined.').optional(),
-    folderId:uuid.optional(),tag:z.string().max(64).optional(),status:statuses.optional(),limit:z.number().int().min(1).max(30).optional(),
+    query:z.string().min(1).max(4000).describe('Query text, title terms, or a natural-language question.'),mode:z.enum(searchModes).describe('metadata: names/descriptions; literal: exact substring; semantic: vectors; hybrid/auto: combined.').optional(),
+    granularity:z.enum(searchGranularities).describe('Use passage for original evidence in semantic or hybrid search. Use read_record with id, revision, lineStart and maxLines to verify the source. Omitted granularity returns one result per document.').optional(),
+    passagesPerDocument:z.number().int().min(1).max(8).describe('Passage cap for each grouped result (default 3).').optional(),
+    folderId:uuid.optional(),tag:z.string().max(64).optional(),status:statuses.optional(),limit:z.number().int().min(1).max(30).describe('Counts passages in passage mode and documents in document/grouped mode.').optional(),
     minScore:z.number().min(0).max(1).describe('Raw semantic similarity threshold, default 0.68 for Gemma 512; candidate relevance only, not answer confidence.').optional()
   }),
   index_diagnostics:z.object({}),
