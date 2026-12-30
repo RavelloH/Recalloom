@@ -25,6 +25,8 @@ semantic 使用 Vectorize，异步分块索引可能滞后；不可把“未检�
 
 全文索引由 D1 独立维护。新正文尚未发布时，`lexicalIndexMayLag` 提示可能漏召回，可以用 `literal` 检查精确原文。管理员可用 `index_pending(channel="lexical")` 分页安排历史回填，查看 `index_diagnostics.lexical` 的覆盖率和失败计数。该操作不会生成向量。
 
+`rerank=true` 可为全文、语义或混合检索请求 Workers AI 精排。默认关闭。原文范围及版本不由模型生成。精排超时或响应异常时，返回首轮排序并标记 `rerankState="unavailable"`。
+
 ## 关系的不同类型
 
 - 手动显式关系：由 manage_link 创建、移除，list_links 可读取。

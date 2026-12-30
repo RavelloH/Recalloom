@@ -3,6 +3,7 @@ import {searchExcerpt, verifiedSourceSpan} from './search-excerpt.js';
 import {scanMarkdownHeadings} from './outline.js';
 import {paragraphChunkSpans,reciprocalRankFusion} from './search-ranking.js';
 import {searchSnippetRange} from './search-snippet.js';
+import {RERANK_CANDIDATES,RERANK_CONTEXT_CHARS,RERANK_TOTAL_CHARS,type PassageReranker} from './search-rerank.js';
 
 export const searchGranularities=['document','passage','grouped'] as const;
 export type SearchGranularity=typeof searchGranularities[number];
@@ -20,6 +21,7 @@ export type SearchHit=Omit<SearchCandidate,'sourceText'|'sourceSpan'> & {
   passageId?:string;evidence?:SearchEvidence[];locationDegraded?:true;
   snippetContext?:{start:number;end:number;prefix?:string};
   matchSources?:SearchChannel[];channelRanks?:Partial<Record<SearchChannel,number>>;
+  rerankScore?:number;firstStageRank?:number;
   passages?:SearchHit[];
 };
 
@@ -206,9 +208,9 @@ function mergeCandidate(prior:EvidenceCandidate,next:EvidenceCandidate){
   }
 }
 
-export function renderPassages(
+export async function renderPassages(
   query:string, rows:SearchCandidate[], documents:Map<string,PassageDocument>,
-  granularity:SearchGranularity,limit:number,passagesPerDocument:number,hybrid:boolean,includeFolderName=false,
+  granularity:SearchGranularity,limit:number,passagesPerDocument:number,hybrid:boolean,includeFolderName=false,rerank?:PassageReranker,
 ){
   const ranks = new Map<SearchCandidate,number>();
   const lastRanks:Partial<Record<SearchChannel,number>>={};
@@ -240,6 +242,43 @@ export function renderPassages(
   const ranked=[...byDocument.values()].flat().sort((a,b)=>score(b)-score(a)||
     (b.row.semanticScore??0)-(a.row.semanticScore??0)||
     (a.span?.start??0)-(b.span?.start??0)||a.row.id.localeCompare(b.row.id));
+  let rerankState:'applied'|'unavailable'|undefined;
+  const rerankScores=new Map<EvidenceCandidate,number>();
+  const firstStageRanks=new Map<EvidenceCandidate,number>();
+  if(rerank){
+    const considered:Array<{candidate:EvidenceCandidate;index:number;text:string}>=[];
+    let chars=0;
+    for(const [index,candidate] of ranked.entries()){
+      if(considered.length===RERANK_CANDIDATES||chars>=RERANK_TOTAL_CHARS)break;
+      if(index>=RERANK_CANDIDATES||!candidate.span)continue;
+      const {span,row}=candidate;
+      const document=documents.get(row.id)!;
+      const heading=headingPath(document.content,lineAt(document.content,span.start)).at(-1);
+      const text=(row.name+'\n'+(heading?heading+'\n':'')+document.content.slice(span.start,span.end))
+        .slice(0,Math.min(RERANK_CONTEXT_CHARS,RERANK_TOTAL_CHARS-chars)).replace(/[\uD800-\uDBFF]$/,'');
+      if(!text.trim())continue;
+      chars+=text.length;
+      considered.push({candidate,index,text});
+    }
+    if(considered.length>1){
+      try{
+        const scores=await rerank(query,considered.map(item=>item.text));
+        const model=considered.map((item,index)=>({...item,score:scores[index]!}))
+          .sort((a,b)=>b.score-a.score||a.index-b.index);
+        const modelRanks=new Map(model.map((item,index)=>[item.candidate,index]));
+        for(const item of model){
+          rerankScores.set(item.candidate,item.score);
+          firstStageRanks.set(item.candidate,item.index+1);
+        }
+        const merged=[...considered].sort((a,b)=>
+          (.55*a.index+.45*modelRanks.get(a.candidate)!)-(.55*b.index+.45*modelRanks.get(b.candidate)!)||a.index-b.index);
+        considered.forEach(({index},rank)=>{ranked[index]=merged[rank]!.candidate;});
+        rerankState='applied';
+      }catch{
+        rerankState='unavailable';
+      }
+    }
+  }
   let chars=0,passageCount=0;
   const hits:SearchHit[]=[];
   const groups=new Map<string,SearchHit[]>();
@@ -266,6 +305,7 @@ export function renderPassages(
       ...(location?{sourceStart:location.start,sourceEnd:location.end,
         passageId:`${row.id}:${row.revision}:1:${location.start}-${location.end}`}:{}),
       ...(candidate.locationDegraded?{locationDegraded:true}:{}),
+      ...(rerankScores.has(candidate)?{rerankScore:rerankScores.get(candidate),firstStageRank:firstStageRanks.get(candidate)}:{}),
       ...(includeFolderName?{folderName:document.folderName??null}:{}),
     };
     if(!group){group=[];groups.set(row.id,group);}
@@ -274,5 +314,5 @@ export function renderPassages(
     if(granularity!=='grouped')hits.push(hit);
   }
   if(granularity==='grouped')for(const passages of groups.values())hits.push({...passages[0]!,passages});
-  return {results:hits,passageCount,documentCount:groups.size};
+  return {results:hits,passageCount,documentCount:groups.size,rerankState};
 }

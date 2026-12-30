@@ -12,6 +12,7 @@ import {resolvePath} from './storage/folders.js';
 import {recordPaths} from './record-paths.js';
 import {renderPassages,searchGranularities,type SearchCandidate,type SearchGranularity,type SearchHit} from './search-passage.js';
 import {searchLexical} from './search-lexical.js';
+import {workersAiReranker} from './search-rerank.js';
 
 export {EMBEDDING_MODEL,EMBEDDING_DIMENSIONS,splitText,processIndexJobs} from './indexing.js';
 import {embed} from './indexing.js';
@@ -20,13 +21,14 @@ export const searchModes=['metadata','literal','semantic','hybrid','auto','lexic
 export {searchGranularities};
 export type SearchMode=typeof searchModes[number];
 export type SearchInput={
-  query:string;mode?:SearchMode;granularity?:SearchGranularity;passagesPerDocument?:number;
+  query:string;mode?:SearchMode;granularity?:SearchGranularity;passagesPerDocument?:number;rerank?:boolean;
   folderId?:string;status?:string;tag?:string;limit?:number;minScore?:number;includeFolderName?:boolean;collectionRule?:DocumentCollectionRule;
 };
 type SearchResult={
   results:SearchHit[];count:number;mode:SearchMode;indexMayLag:boolean;
   granularity?:SearchGranularity;documentCount?:number;passageCount?:number;
-  passagesPerDocument?:number;degraded?:true;unavailableChannels?:Array<'bm25'|'literal'|'semantic'>;
+  passagesPerDocument?:number;degraded?:true;unavailableChannels?:Array<'bm25'|'literal'|'semantic'|'rerank'>;
+  rerankState?:'applied'|'unavailable';
   lexicalIndexMayLag?:boolean;semanticIndexMayLag?:boolean;
   navigation?:{match:'exact'|'ambiguous'|'missing';candidateCount?:number};
 };
@@ -81,7 +83,7 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
   }
   const scope=filterSql.join(' AND ');
   const resultFor=(results:SearchHit[],indexMayLag:boolean):SearchResult=>({results,count:results.length,mode,indexMayLag});
-  const passages=async(rows:SearchRow[],indexMayLag:boolean,hybrid=false):Promise<SearchResult>=>{
+  const passages=async(rows:SearchRow[],indexMayLag:boolean,hybrid=false,rerankRequested=false):Promise<SearchResult>=>{
     const budget=Math.min(60,Math.max(12,limit*2));
     const ids=[...new Set(rows.map(row=>row.id))].slice(0,budget);
     const current=new Map<string,Original>();
@@ -93,13 +95,25 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
       const paths=await recordPaths(env,originals.map(row=>row.id));
       for(const row of originals)current.set(row.id,{...row,path:paths.get(row.id)});
     }
-    const rendered=renderPassages(query,rows,current,granularity,limit,groupLimit,hybrid,input.includeFolderName);
+    const rendered=await renderPassages(query,rows,current,granularity,limit,groupLimit,hybrid,input.includeFolderName,
+      rerankRequested&&input.rerank?workersAiReranker(env):undefined);
+    if(rendered.rerankState){
+      const ids=[...new Set(rendered.results.map(hit=>hit.id))];
+      const eligible=(await env.DB.prepare(`SELECT r.id,c.revision FROM records r
+        JOIN record_contents c ON c.record_id=r.id WHERE r.id IN (SELECT value FROM json_each(?)) AND ${scope}`)
+        .bind(JSON.stringify(ids),...bind).all<{id:string;revision:number}>()).results;
+      const revisions=new Map(eligible.map(row=>[row.id,row.revision]));
+      rendered.results=rendered.results.filter(hit=>revisions.get(hit.id)===hit.revision);
+      rendered.documentCount=new Set(rendered.results.map(hit=>hit.id)).size;
+      rendered.passageCount=rendered.results.reduce((sum,hit)=>sum+(hit.passages?.length??1),0);
+    }
     return {...resultFor(rendered.results,indexMayLag),...rendered,granularity,
+      ...(rendered.rerankState==='unavailable'?{degraded:true,unavailableChannels:['rerank']}:{}),
       ...(granularity==='grouped'?{passagesPerDocument:groupLimit}:{})};
   };
   if(mode==='lexical'){
     const lexical=await searchLexical(env,query,scope,bind,limit);
-    return {...await passages(lexical.candidates,lexical.indexMayLag),lexicalIndexMayLag:lexical.indexMayLag};
+    return {...await passages(lexical.candidates,lexical.indexMayLag,false,true),lexicalIndexMayLag:lexical.indexMayLag};
   }
   if(mixed&&!/[\p{L}\p{N}\p{S}]/u.test(query))return resultFor([],false);
   if(mixed && (isFullUuid(query)||isShortIdRef(query)||query.startsWith('/'))){
@@ -180,7 +194,7 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
   const semanticTask=(async()=>{
     if(semantic){
       const vector=(await embed(env,['task: search result | query: '+query]))[0]!;
-      const idOnly=Boolean(input.granularity)||passageHybrid;
+      const idOnly=Boolean(input.granularity)||passageHybrid||Boolean(input.rerank);
       const result=await env.VECTORIZE.query(vector,{
         topK:Math.min(idOnly?100:50,Math.max(20,limit*5)),returnMetadata:idOnly?'none':'all'
       });
@@ -225,13 +239,14 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
         if(channel[index])inRankOrder.push(channel[index]!);
       }
     }
-    const unavailableChannels:Array<'bm25'|'literal'|'semantic'>=[];
+    const unavailableChannels:Array<'bm25'|'literal'|'semantic'|'rerank'>=[];
     if(lexical.status==='rejected')unavailableChannels.push('bm25');
     if(vector.status==='rejected')unavailableChannels.push('semantic');
     if(literal.status==='rejected')unavailableChannels.push('literal');
     const lexicalIndexMayLag=lexical.status==='fulfilled'&&lexical.value.indexMayLag;
     const semanticIndexMayLag=vector.status==='fulfilled';
-    const response=await passages(inRankOrder,lexicalIndexMayLag||semanticIndexMayLag,true);
+    const response=await passages(inRankOrder,lexicalIndexMayLag||semanticIndexMayLag,true,true);
+    if(response.rerankState==='unavailable')unavailableChannels.push('rerank');
     return {...response,lexicalIndexMayLag,semanticIndexMayLag,
       ...(unavailableChannels.length?{degraded:true,unavailableChannels}:{})};
   }
@@ -242,10 +257,11 @@ export async function search(env:Env,input:SearchInput):Promise<SearchResult> {
     if(lexical.status==='rejected'){lexicalResults.length=0;titleMatches.clear();unavailableChannels.push('literal');}
     if(vector.status==='rejected'){semanticCandidates.length=0;unavailableChannels.push('semantic');}
   }else await Promise.all([lexicalTask,semanticTask]);
-  if(input.granularity){
+  if(input.granularity||(semantic&&input.rerank)){
     semanticCandidates.sort((a,b)=>b.score-a.score);
-    const response=await passages([...lexicalResults,...semanticCandidates],semantic,mixed);
-    return {...response,...(unavailableChannels.length?{degraded:true,unavailableChannels}:{})};
+    const response=await passages([...lexicalResults,...semanticCandidates],semantic,mixed,semantic);
+    const channels=[...unavailableChannels,...(response.unavailableChannels??[])];
+    return {...response,...(channels.length?{degraded:true,unavailableChannels:channels}:{})};
   }
   if(mode==='metadata'||mode==='literal'){
     const results=await finish(lexicalResults.slice(0,limit));

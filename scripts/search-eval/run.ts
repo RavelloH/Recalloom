@@ -11,6 +11,7 @@ import {paragraphChunkSpans} from '../../src/search-ranking.js';
 import {memoryFixture} from '../../test/memory-fixture.js';
 import {baseline, cases, documentIds, documents, folders, type DocumentKey, type SearchCase} from './corpus.js';
 import {enqueueLexicalBackfill,processLexicalIndex} from '../../src/search-lexical-index.js';
+import {RERANK_MODEL} from '../../src/search-rerank.js';
 
 const {values:options} = parseArgs({options:{
   cloud:{type:'boolean'}, validate:{type:'boolean'}, output:{type:'string'},
@@ -21,6 +22,7 @@ const {values:options} = parseArgs({options:{
   'with-lexical-index':{type:'boolean'},
   exact:{type:'boolean'},
   cache:{type:'string'},
+  rerank:{type:'boolean'},
 }});
 assert.ok(!options.split || ['tune','locked'].includes(options.split));
 assert.ok(!options.granularity || ['document','passage','grouped'].includes(options.granularity));
@@ -49,9 +51,10 @@ if(options.validate){
 
 type Hit={id:string; revision:number; source:string; score:number; snippet:string; lineStart?:number; lineEnd?:number;
   sourceStart?:number; sourceEnd?:number; passageId?:string; passages?:Hit[];
-  snippetContext?:{start:number;end:number;prefix?:string}};
-type Trace={embeddingCalls:number;embeddingInputs:number;vectorCalls:number;d1Queries:number;vectorRanks:Array<{id:string;score:number}>};
-const trace=():Trace=>({embeddingCalls:0,embeddingInputs:0,vectorCalls:0,d1Queries:0,vectorRanks:[]});
+  snippetContext?:{start:number;end:number;prefix?:string};rerankScore?:number;firstStageRank?:number};
+type Trace={embeddingCalls:number;embeddingInputs:number;vectorCalls:number;d1Queries:number;vectorRanks:Array<{id:string;score:number}>;
+  rerankCalls:number;rerankMs?:number;rerankTokens?:number;rerankNeurons?:number};
+const trace=():Trace=>({embeddingCalls:0,embeddingInputs:0,vectorCalls:0,d1Queries:0,vectorRanks:[],rerankCalls:0});
 const sqlFixture=memoryFixture();
 let calls=trace();
 const db={
@@ -111,6 +114,15 @@ function cosine(a:number[],b:number[]){
 }
 const env = {DB:db,
   AI:{async run(model:string, input:{input:string[];dimensions:number}){
+    if(model===RERANK_MODEL){
+      calls.rerankCalls++;
+      const own=calls,start=performance.now();
+      const result=await cf<{meta?:{cost_metric_value_1?:number;neurons?:number}}>('/accounts/'+account+'/ai/run/'+model,input);
+      own.rerankMs=performance.now()-start;
+      own.rerankTokens=result.meta?.cost_metric_value_1;
+      own.rerankNeurons=result.meta?.neurons;
+      return result;
+    }
     calls.embeddingCalls++;
     calls.embeddingInputs+=input.input.length;
     assert.equal(model,EMBEDDING_MODEL);
@@ -167,7 +179,7 @@ if(options['with-lexical-index']){
 }
 
 type Search = (env:Env, input:Omit<SearchCase,'id'|'intent'|'evidence'|'split'|'scope'> & SearchCase['scope'] & {
-  limit:number; granularity?:string;
+  limit:number; granularity?:string;rerank?:boolean;
 })=>Promise<{results:Hit[];degraded?:boolean;unavailableChannels?:string[]}>;
 const implementation = (await import(pathToFileURL(resolve(options.implementation!)).href)).search as Search;
 const chosen=new Set(options.cases?.split(',')??[]);
@@ -278,7 +290,8 @@ try {
     let error:string|undefined;
     let degraded:string[]|undefined;
     try{
-      const response=await implementation(env,{query:test.query,mode:test.mode,limit:20,...test.scope,...(options.granularity?{granularity:options.granularity}:{})});
+      const response=await implementation(env,{query:test.query,mode:test.mode,limit:20,...test.scope,rerank:options.rerank,
+        ...(options.granularity?{granularity:options.granularity}:{})});
       degraded=response.unavailableChannels;
       hits=response.results.flatMap(hit=>hit.passages??[hit]);
     }catch(failure){
@@ -286,8 +299,21 @@ try {
     }
     const elapsed=performance.now()-start;
     const {user,system}=process.cpuUsage(cpu);
+    const scored=hits.filter(hit=>hit.firstStageRank!==undefined);
+    const pure=[...scored].sort((a,b)=>b.rerankScore!-a.rerankScore!||a.firstStageRank!-b.firstStageRank!);
+    const initial=[...scored].sort((a,b)=>a.firstStageRank!-b.firstStageRank!);
+    const ordered=(subset:Hit[])=>{
+      let next=0;
+      return hits.map(hit=>hit.firstStageRank===undefined?hit:subset[next++]!);
+    };
+    const uncertain=initial.length>1 && initial[0]!.score-initial[1]!.score<.04;
+    const comparison=options.rerank?{
+      pure:score(test,ordered(pure)).at,
+      gated:score(test,uncertain?hits:ordered(initial)).at,
+    }:undefined;
     entries.push({id:test.id,split:test.split,mode:test.mode,intent:test.intent,wallMs:elapsed,nodeCpuMs:(user+system)/1000,
-      ...calls,...score(test,hits),error,degraded,ranked:hits.map(({id, revision, lineStart, lineEnd, source, score})=>({id,revision,lineStart,lineEnd,source,score}))});
+      ...calls,...score(test,hits),error,degraded,comparison,
+      ranked:hits.map(({id, revision, lineStart, lineEnd, source, score,rerankScore,firstStageRank})=>({id,revision,lineStart,lineEnd,source,score,rerankScore,firstStageRank}))});
   }
   const mean=(values:Array<number|null>)=>{
     const present=values.filter(value=>value!==null);
@@ -306,13 +332,19 @@ try {
       passage:kValues.map((k,i)=>({k,recall:mean(splitEntries.map(entry=>entry.at[i]!.recall)),
         ndcg:mean(splitEntries.map(entry=>entry.at[i]!.ndcg)),distinct:mean(splitEntries.map(entry=>entry.at[i]!.distinct))})),
       mrr:mean(splitEntries.map(entry=>entry.mrr)),docRecall10:mean(splitEntries.map(entry=>entry.docRecall)),
+      rerankComparison:options.rerank?Object.fromEntries((['pure','gated'] as const).map(policy=>[
+        policy,kValues.map((k,i)=>({k,recall:mean(splitEntries.map(entry=>entry.comparison?.[policy][i]?.recall??null)),
+          ndcg:mean(splitEntries.map(entry=>entry.comparison?.[policy][i]?.ndcg??null))})),
+      ])):undefined,
       falsePositiveRate:mean(splitEntries.map(entry=>entry.noAnswerReturned===null?null:Number(entry.noAnswerReturned))),
       timings:Object.fromEntries([...new Set(splitEntries.map(entry=>entry.mode))].map(mode=>{
         const modeEntries=splitEntries.filter(entry=>entry.mode===mode);
         return [mode,{p50:percentile(modeEntries.map(entry=>entry.wallMs),.5),p95:percentile(modeEntries.map(entry=>entry.wallMs),.95),
           nodeCpuP95:percentile(modeEntries.map(entry=>entry.nodeCpuMs),.95),
           d1Queries:mean(modeEntries.map(entry=>entry.d1Queries)),embeddingCalls:mean(modeEntries.map(entry=>entry.embeddingCalls)),
-          vectorCalls:mean(modeEntries.map(entry=>entry.vectorCalls))}];
+          vectorCalls:mean(modeEntries.map(entry=>entry.vectorCalls)),rerankCalls:modeEntries.reduce((sum,entry)=>sum+entry.rerankCalls,0),
+          rerankP95:percentile(modeEntries.flatMap(entry=>entry.rerankMs===undefined?[]:[entry.rerankMs]),.95),
+          rerankTokens:modeEntries.reduce((sum,entry)=>sum+(entry.rerankTokens??0),0)}];
       })),
     }];
   }));
