@@ -10,7 +10,7 @@ import type {DocumentCollectionRule} from './collection-model.js';
 import {isFullUuid,isShortIdRef} from './short-id.js';
 import {resolvePath} from './storage/folders.js';
 import {loadPassageSources,type PassageReadBudget} from './search-source.js';
-import {planPassageSources,renderPassages,searchGranularities,type SearchCandidate,type SearchGranularity,type SearchHit} from './search-passage.js';
+import {planPassageSources,renderPassages,searchGranularities,type PassageEvidenceCache,type SearchCandidate,type SearchGranularity,type SearchHit} from './search-passage.js';
 import {searchLexical} from './search-lexical.js';
 import {workersAiReranker} from './search-rerank.js';
 
@@ -96,32 +96,43 @@ export async function search(env:Env,input:SearchInput,observe?:ObserveSearch):P
       observe?.('sourceFetch',performance.now()-started);
       return result;
     };
-    const plan=!input.rerank&&rows.length>limit+2&&rows.every(row=>row.sourceSpan&&(row.source==='bm25'||row.source==='semantic'))?
+    const plan=!input.rerank&&rows.length>limit+2&&rows.every(row=>row.source==='bm25'||row.source==='semantic')?
       planPassageSources(rows,hybrid):[];
-    const batchSize=Math.max(8,limit+(granularity==='passage'?3:1));
+    const batchSize=Math.max(8,limit+(granularity==='passage'?3:1),mode==='semantic'?limit*3:0);
     const staged=plan.length>batchSize&&plan.length<=90;
     const snippets=preview?.snippets??(staged?new Map():undefined);
+    const evidence:PassageEvidenceCache|undefined=staged?new Map():undefined;
     const render=async(source:Awaited<ReturnType<typeof loadPassageSources>>)=>{
       const started=observe?performance.now():0;
       const result=await renderPassages(query,rows,source.current,granularity,limit,groupLimit,hybrid,input.includeFolderName,
-        rerankRequested&&input.rerank?workersAiReranker(env):undefined,snippets);
+        rerankRequested&&input.rerank?workersAiReranker(env):undefined,snippets,evidence);
       observe?.('sourceRender',performance.now()-started);
       return result;
     };
     const selected=(from:number,to:number)=>plan.slice(from,to).flatMap(document=>document.rows);
     const budget={full:0,windows:0};
-    const source=await fetchSources(staged?selected(0,batchSize):rows,budget);
+    let source=await fetchSources(staged?selected(0,batchSize):rows,budget);
     let result=await render(source);
     if(staged){
-      for(let cursor=batchSize;cursor<plan.length;cursor+=batchSize){
+      let cursor=batchSize;
+      let step=batchSize;
+      while(cursor<plan.length&&!source.truncated){
         const located=result.results.every(hit=>(hit.passages??[hit]).some(passage=>!passage.locationDegraded));
         const floor=Math.min(...result.results.map(hit=>hit.score))-(granularity==='passage'?.012:0);
         // A skipped document cannot outrank these verified results, even if
         // all its best channels agree. Read ties and possible diversifiers.
         if(result.results.length>=limit && located && plan[cursor]!.ceiling<floor)break;
-        const next=await fetchSources(selected(cursor,cursor+batchSize),budget);
+        step=Math.min(step*2,30);
+        const next=await fetchSources(selected(cursor,cursor+step),budget);
+        cursor+=step;
         source.truncated ||= next.truncated;
         for(const [id,document] of next.current)source.current.set(id,document);
+        result=await render(source);
+      }
+      // Budget exhaustion with legacy candidates keeps the original read
+      // order and partial-result semantics instead of making order depend on staging.
+      if(source.truncated){
+        source=await fetchSources(rows);
         result=await render(source);
       }
     }

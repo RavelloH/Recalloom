@@ -299,7 +299,9 @@ test('healthy indexed retrieval reads originals for the leading candidates befor
   for(let i=0;i<24;i++){
    const id='rank-'+String(i).padStart(2,'0');
    f.seed(id,'Calibration '+i+'.md',content,folder);
-   f.chunk(id,id,0,content,0,content.length);
+   // A lower-ranked legacy vector still uses the bounded compatibility lane
+   // if needed, without forcing the healthy candidates into a full read.
+   f.chunk(id,id,0,i===19?'Calibration '+i+'.md\n'+content:content,i===19?null:0,i===19?null:content.length);
    matches.push({id,score:.98-i*.001});
   }
   await enqueueLexicalBackfill(f.env,30);

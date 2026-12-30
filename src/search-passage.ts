@@ -127,6 +127,7 @@ type EvidenceCandidate={
   evidence:SearchEvidence[]; ranks:Partial<Record<SearchChannel,number>>;
   locationDegraded?:true;window?:SourceWindow;
 };
+export type PassageEvidenceCache=Map<PassageDocument,EvidenceCandidate[]>;
 export type SourceWindow={start:number;lines:number;content:string;bytes:number};
 export type PassageDocument=SearchDocument & {path?:string;folderName?:string|null;status:string;
   partial?:true;windows?:SourceWindow[];spanWindows?:Map<number,SourceWindow>};
@@ -306,19 +307,30 @@ function diversifyPassages(ranked:EvidenceCandidate[],score:(candidate:EvidenceC
 export async function renderPassages(
   query:string, rows:SearchCandidate[], documents:Map<string,PassageDocument>,
   granularity:SearchGranularity,limit:number,passagesPerDocument:number,hybrid:boolean,includeFolderName=false,rerank?:PassageReranker,
-  snippets?:Map<string,Map<string,ReturnType<typeof describePassage>>>,
+  snippets?:Map<string,Map<string,ReturnType<typeof describePassage>>>,cache?:PassageEvidenceCache,
 ){
   const ranks=channelRanks(rows);
   const byDocument=new Map<string,EvidenceCandidate[]>();
-  for(const candidate of gather(query,rows,documents,ranks)){
+  const pending=cache?rows.filter(row=>{
+    const doc=documents.get(row.id);
+    return doc&&!cache.has(doc);
+  }):rows;
+  for(const candidate of gather(query,pending,documents,ranks)){
     const siblings=byDocument.get(candidate.row.id)??[];
     const existing=siblings.find(sibling=>sameEvidence(sibling,candidate));
     if(existing)mergeCandidate(existing,candidate);
     else siblings.push(candidate);
     byDocument.set(candidate.row.id,siblings);
   }
+  if(cache){
+    for(const [id,document] of documents){
+      const siblings=cache.get(document)??byDocument.get(id)??[];
+      cache.set(document,siblings);
+      byDocument.set(id,siblings);
+    }
+  }
   const promotesCurrent=/(?:当前|现在|目前|最新|\b(?:current|latest|now)\b)/iu.test(query);
-  const score=(candidate:EvidenceCandidate)=>{
+  const computeScore=(candidate:EvidenceCandidate)=>{
     if(!hybrid)return candidate.row.score;
     const {literal,bm25,semantic}=candidate.ranks;
     const lexical=Math.min(literal??Infinity,bm25??Infinity);
@@ -328,7 +340,10 @@ export async function renderPassages(
     const ranked=weakAgreement?Math.max(reciprocalRankFusion(lexicalRank),reciprocalRankFusion(undefined,semantic))+.025:combined;
     return promotesCurrent && candidate.row.status==='superseded'?ranked*.87:ranked;
   };
-  const ranked=[...byDocument.values()].flat().sort((a,b)=>
+  const ranked=[...byDocument.values()].flat();
+  const scores=new Map(ranked.map(candidate=>[candidate,computeScore(candidate)]));
+  const score=(candidate:EvidenceCandidate)=>scores.get(candidate)!;
+  ranked.sort((a,b)=>
     Number(Boolean(a.locationDegraded))-Number(Boolean(b.locationDegraded))||score(b)-score(a)||
     (b.row.semanticScore??0)-(a.row.semanticScore??0)||
     (a.span?.start??0)-(b.span?.start??0)||a.row.id.localeCompare(b.row.id));
