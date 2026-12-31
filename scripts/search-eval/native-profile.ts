@@ -13,7 +13,8 @@ const longOnly=process.argv.includes('--long-only');
 const resume=process.argv.includes('--resume');
 const longPairs=longOnly||process.argv.includes('--long-pairs');
 const wrapperControl=process.argv.includes('--wrapping-control');
-const release=process.argv.includes('--release');
+const releaseSettings=process.argv.includes('--release-settings');
+const release=releaseSettings||process.argv.includes('--release');
 const lean=process.argv.includes('--lean');
 const naturalOnly=wrapperControl||process.argv.includes('--natural-only');
 const selectedSizes=process.argv.find(arg=>arg.startsWith('--sizes='))?.slice(8).split(',').map(Number)??[12,120,480];
@@ -32,6 +33,7 @@ const {BENCH_PREFIX:prefix,BENCH_NAMESPACE:namespace,BENCH_KEY_HASH:keyHash}=con
 const key=readFileSync(configFile+'.key','utf8').trim();
 assert.match(prefix,/^sv2r_[a-f\d]{12}_$/);
 assert.match(namespace,/^sv2r-[a-f\d]{12}$/);
+if(release)assert.match(key,/^[A-Za-z0-9_-]{40,60}$/,'Native web sessions require a valid cookie token');
 assert.equal(createHash('sha256').update(key).digest('hex'),keyHash);
 const token=process.env.CLOUDFLARE_API_TOKEN;
 assert.ok(token);
@@ -63,9 +65,9 @@ async function batch(queries:Query[]){
 async function single(sql:string,params:unknown[]=[]){
  return (await cloud<StatementResult[]>(queryRoute,q(sql,params)))[0]!;
 }
-interface Stats{queries:number;rowsRead:number;rowsWritten:number;d1Ms:number;embeddingCalls:number;vectorCalls:number}
+interface Stats{queries:number;rowsRead:number;rowsWritten:number;d1Ms:number;embeddingCalls:number;vectorCalls:number;sourceBytes:number;stages:Record<string,number>}
 interface Invocation{result:{count:number;results:Array<{id:string;sourceStart?:number;sourceEnd?:number;snippet?:string}>;sourceCodeUnits?:number;
-  published?:number;advanced?:number;failures?:number;degraded?:boolean;unavailableChannels?:string[]};stats:Stats;wallMs:number;clientMs:number;
+  appliedLimit?:number;limitClamped?:boolean;searchSettingsUnavailable?:boolean;published?:number;advanced?:number;failures?:number;degraded?:boolean;unavailableChannels?:string[]};stats:Stats;wallMs:number;clientMs:number;
   isolation:{instance:string;sequence:number};sentAt:number;rayId?:string}
 type Protocol='api'|'mcp';
 async function native(route:string,query:Record<string,unknown>,details=false,origin=base,protocol?:Protocol):Promise<Invocation>{
@@ -233,7 +235,8 @@ const checkpoint=resume?JSON.parse(readFileSync(output+'.partial','utf8')) as {
 }:undefined;
 if(checkpoint){
  assert.ok(checkpoint.prefix===prefix||checkpoint.registeredIds.every(id=>id.startsWith(namespace+'-')));
- assert.ok(checkpoint.measurements.length>0||checkpoint.releaseSamples?.length);
+ assert.ok(checkpoint.measurements.length>0||checkpoint.releaseSamples?.length||
+  (releaseSettings&&checkpoint.population.length>0));
  population.push(...checkpoint.population);
  measurements.push(...checkpoint.measurements);
  explains.push(...(checkpoint.explains??[]));
@@ -261,14 +264,62 @@ async function releaseProfile(size:number){
  };
  const save=()=>writeFileSync(output+'.partial',JSON.stringify({prefix,population,measurements,releaseSamples,
   registeredIds:registered,explains,databaseSizeBefore,seed,seedEmbeddingCalls,vectorPolls},null,2));
+ const routes=releaseSettings?['baseline','candidate']:['baseline','candidate','control'];
  const successfulPreflight=releaseSamples.filter(sample=>sample.cohort==='preflight'&&sample.count);
- if(successfulPreflight.length<6){
-  for(const route of ['baseline','candidate','control']){
+ if(successfulPreflight.length<routes.length*2){
+  for(const route of routes){
    for(const protocol of ['api','mcp'] as const)await run('preflight',route,protocol,0,'default','deadbeef');
   }
   save();
-  const latest=releaseSamples.slice(-6);
+  const latest=releaseSamples.slice(-routes.length*2);
   assert.ok(latest.every(sample=>sample.count),JSON.stringify(latest.map(({route,protocol,count,error})=>({route,protocol,count,error}))));
+ }
+ if(releaseSettings){
+  const variants=[
+   {name:'api-default',protocol:'api',limit:'default',options:{}},
+   {name:'mcp-default',protocol:'mcp',limit:'default',options:{}},
+   {name:'web-grouped',protocol:'api',limit:'default',options:{granularity:'grouped'}},
+   {name:'api-clamped',protocol:'api',limit:30,options:{}},
+   {name:'api-raised',protocol:'api',limit:30,options:{}},
+  ] as const;
+  const plan=await single('EXPLAIN QUERY PLAN SELECT default_result_limit,max_result_limit FROM search_settings WHERE id=1');
+  assert.match(String(plan.results[0]?.detail),/SEARCH .* USING INTEGER PRIMARY KEY/);
+  for(const variant of variants){
+   const raised=variant.name==='api-raised';
+   const clamped=variant.name==='api-clamped';
+   const effective=raised?30:10;
+   await single('UPDATE search_settings SET max_result_limit=? WHERE id=1',[effective]);
+   const pair=async(query:string,i:number,detailed:boolean,cap:boolean)=>{
+    for(const route of shuffle(['baseline','candidate'])){
+     const input={query,...(variant.limit===30?{limit:clamped&&route==='baseline'?10:30}:{}),...variant.options};
+     const started:ReleaseSample={size,cohort:variant.name+(detailed?'-diagnostic':cap?'-capped':''),route,
+     protocol:variant.protocol,round:i,limit:variant.limit,query,sentAt:Date.now()};
+     try{
+      const {result,...sample}=await native(route,input,detailed,cap?`http://127.0.0.1:${cappedPort}`:base,variant.protocol);
+      assert.ok(result.count<=effective);
+      if(route==='candidate'){
+       assert.equal(result.appliedLimit,effective);
+       assert.equal(Boolean(result.limitClamped),clamped);
+       assert.equal(result.searchSettingsUnavailable,undefined);
+       if(detailed)assert.equal(sample.stats.stages.settingsRowsRead,1);
+      }
+      releaseSamples.push({...started,sentAt:sample.sentAt,sample,count:result.count});
+     }catch(error){releaseSamples.push({...started,error:String(error)});}
+    }
+   };
+   const order=shuffle(queries);
+   for(let i=0;i<order.length*3;i+=3){
+    await Promise.all(Array.from({length:3},(_,j)=>pair(order[(i+j)%order.length]!,i+j,false,false)));
+   }
+   for(const [i,query] of order.slice(0,6).entries())await pair(query,i,true,false);
+   if(cappedPort&&size===1000){
+    for(const [i,query] of order.entries())await pair(query,i,false,true);
+   }
+   save();
+   console.log(JSON.stringify({releaseSize:size,variant:variant.name,requests:releaseSamples.length}));
+  }
+  await single('UPDATE search_settings SET max_result_limit=10 WHERE id=1');
+  return;
  }
  for(let round=0;round<9;round++){
   for(const limit of shuffle(['default',30] as const)){
@@ -333,12 +384,8 @@ try{
   CREATE TABLE web_sessions(id TEXT PRIMARY KEY,token_hash TEXT NOT NULL UNIQUE,created_at INTEGER NOT NULL,last_seen_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,user_agent_hint TEXT NOT NULL,revoked_at INTEGER);
  `);
-  if(release){
-   const now=Date.now();
-   await single('INSERT INTO web_sessions VALUES(?,?,?,?,?,?,NULL)',['isolated-native',await webHmacHex(keyHash,'session',key),now,now,now+30*86400_000,'benchmark']);
-   await single("INSERT INTO folders(id,name) VALUES(?,'Synthetic scope')",[folderId]);
-  }
-  for(const migration of ['0047_search_lexical.sql','0048_lexical_resume.sql']){
+  if(release)await single("INSERT INTO folders(id,name) VALUES(?,'Synthetic scope')",[folderId]);
+  for(const migration of ['0047_search_lexical.sql','0048_lexical_resume.sql','0049_search_settings.sql']){
    await single(readFileSync('migrations/'+migration,'utf8'));
   }
   await single('UPDATE search_lexical_backfill SET complete=1 WHERE id=1');
@@ -346,6 +393,11 @@ try{
   const ids=(await single('SELECT chunk_id FROM search_chunks ORDER BY chunk_id')).results.map(row=>String(row.chunk_id));
   assert.ok(ids.every(id=>id.startsWith(namespace+'-')));
   registered.push(...ids);
+ }
+ if(release){
+  const now=Date.now();
+  await single('INSERT OR REPLACE INTO web_sessions VALUES(?,?,?,?,?,?,NULL)',
+   ['isolated-native',await webHmacHex(keyHash,'session',key),now,now,now+30*86400_000,'benchmark']);
  }
  let populated=Number((await single('SELECT count(*) AS n FROM records')).results[0]?.n);
  for(const size of longOnly?[12]:selectedSizes){
@@ -372,7 +424,7 @@ try{
   }
   if(!population.some(item=>item.size===size))population.push({size,vectors:registered.length,d1SizeBytes:(await single('SELECT 1')).meta.size_after});
   if(release){
-   if(!releaseSamples.some(sample=>sample.size===size&&sample.cohort==='primary'&&sample.round===8))await releaseProfile(size);
+   if(!releaseSamples.some(sample=>sample.size===size&&(releaseSettings?sample.cohort==='api-raised-diagnostic'&&sample.round===5:sample.cohort==='primary'&&sample.round===8)))await releaseProfile(size);
    continue;
   }
   const legacy=await single(`EXPLAIN QUERY PLAN SELECT r.id FROM records r

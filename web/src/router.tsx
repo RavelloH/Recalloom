@@ -38,7 +38,7 @@ const TasksPage=lazyRouteComponent(importTasks,'TasksPage');
 const SearchPage=lazyRouteComponent(importSearch,'SearchPage');
 const ActivityPage=lazyRouteComponent(importActivity,'ActivityPage');
 const SettingsPage=lazyRouteComponent(importSettings,'SettingsPage');
-import {queryClient,recordQuery,loadRecord,folderQuery,folderPagesQuery,archivedRecordsQuery,tasksQuery,activityQuery,graphQuery,isSearchMode,type SearchMode,type SearchGranularity} from './queries';
+import {queryClient,recordQuery,loadRecord,folderQuery,folderPagesQuery,archivedRecordsQuery,tasksQuery,activityQuery,graphQuery,searchQuery,isSearchMode,type SearchMode,type SearchGranularity} from './queries';
 import {preloadEditor} from './editor-chunks';
 import {taskListPages,taskPages,taskItemQuery,readTaskPreferences} from './tasks/data';
 const prepareTasks=(recordId?:string)=>{
@@ -189,7 +189,8 @@ const resolveSharedLabel:ResolveSharedLabel=(kind,id,direction,source,location,k
   const query=location.search?.q,mode=location.search?.mode;
   if(typeof query!=='string'||!query)return undefined;
   const searchMode=typeof mode==='string'?mode as SearchMode:'auto';
-  const hits=queryClient.getQueryData<SearchResult>(['search',query,searchMode,30])?.items??[];
+  const granularity=(location.search?.granularity??'grouped') as SearchGranularity;
+  const hits=queryClient.getQueryData<SearchResult>(searchQuery(query,searchMode,undefined,granularity).queryKey)?.items??[];
   const item=hits.find((hit,index)=>hit.id===id&&key==='search:'+hit.id+':'+index);
   return item?labelForRecord(item.name,item.kind):undefined;
  }

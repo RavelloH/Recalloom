@@ -8,11 +8,11 @@ import {handleMcpRequest,MCP_MAX_REQUEST_BODY_SIZE} from '../../src/mcp-http.js'
 export const scratchTables=[
  'record_contents','records','folders','search_chunks','search_lexical_jobs',
  'search_lexical_publications','search_lexical_chunks','search_lexical_fts',
- 'search_lexical_retired','search_lexical_backfill','web_sessions',
+ 'search_lexical_retired','search_lexical_backfill','web_sessions','search_settings',
 ] as const;
 
 export function scratchSql(sql:string,prefix:string){
- return sql.replace(/\b(?:search_lexical_[a-z_]+|record_contents|records|folders|search_chunks|web_sessions)\b/g,table=>prefix+table);
+ return sql.replace(/\b(?:search_lexical_[a-z_]+|record_contents|records|folders|search_chunks|web_sessions|search_settings)\b/g,table=>prefix+table);
 }
 
 type WorkerBinding=Pick<Env,'DB'|'AI'|'VECTORIZE'> & {BENCH_PREFIX:string;BENCH_KEY_HASH:string;BENCH_NAMESPACE:string};
@@ -21,6 +21,7 @@ type NativeRoutes={api:(request:Request,env:Env)=>Response|Promise<Response>;
  mcp:(env:Env,scopes:string[],actor:string,onWrite?:()=>void,requestedTool?:string)=>ReturnType<typeof import('../../src/mcp.js').createRecalloomServer>};
 
 function sqlStage(sql:string){
+ if(sql.includes('FROM search_settings'))return 'settings';
  if(sql.includes('AS matchPosition'))return 'literal';
  if(sql.includes('search_lexical_fts MATCH'))return 'fts';
  if(sql.includes('FROM search_chunks s'))return 'annHydration';

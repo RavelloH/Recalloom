@@ -10,7 +10,7 @@ export type FolderDetail={id:string;name:string;parentId:string|null;description
 export type SearchMode='auto'|'literal'|'metadata'|'semantic'|'hybrid'|'lexical';
 export type SearchGranularity='document'|'passage'|'grouped';
 export type SearchHit={id:string;name:string;kind?:string;description?:string;snippet?:string;snippetFormat?:'text'|'markdown';revision?:number;chunkIndex?:number;lineStart?:number;lineEnd?:number;path?:string;folderName?:string|null;score?:number;semanticScore?:number;source?:'exact'|'literal'|'metadata'|'bm25'|'semantic'|'hybrid';passageId?:string;headingPath?:string[];passages?:SearchHit[]};
-export type SearchResult={items:SearchHit[];indexMayLag?:boolean;lexicalIndexMayLag?:boolean;semanticIndexMayLag?:boolean;semanticExpansionUnavailable?:boolean;partialResults?:{sourceBudget?:boolean;snippetBudget?:boolean};passageCount?:number;documentCount?:number;degraded?:boolean;unavailableChannels?:Array<'bm25'|'literal'|'semantic'|'rerank'>;navigation?:{match:'exact'|'ambiguous'|'missing'}};
+export type SearchResult={items:SearchHit[];appliedLimit:number;limitClamped?:boolean;searchSettingsUnavailable?:boolean;indexMayLag?:boolean;lexicalIndexMayLag?:boolean;semanticIndexMayLag?:boolean;semanticExpansionUnavailable?:boolean;partialResults?:{sourceBudget?:boolean;snippetBudget?:boolean};passageCount?:number;documentCount?:number;degraded?:boolean;unavailableChannels?:Array<'bm25'|'literal'|'semantic'|'rerank'>;navigation?:{match:'exact'|'ambiguous'|'missing'}};
 
 export const recordQuery=(id:string)=>queryOptions({queryKey:['record',id],queryFn:()=>record(id)});
 /** The editor pins its base on mount, so a cached record must be refreshed first. */
@@ -55,7 +55,7 @@ export const activityPagesQuery=()=>infiniteQueryOptions({
 });
 
 /** The quick switcher and the search page share this query, so both show the same ranking. */
-export const searchQuery=(query:string,mode:SearchMode='auto',limit=30,granularity?:SearchGranularity)=>queryOptions({
+export const searchQuery=(query:string,mode:SearchMode='auto',limit?:number,granularity?:SearchGranularity)=>queryOptions({
  queryKey:['search',query,mode,limit,granularity],
  queryFn:async({signal})=>{
   const run=(m:SearchMode)=>api<SearchResult>('/search?'+queryString({query,mode:m,limit,granularity}),{signal});

@@ -177,7 +177,7 @@ const toolSchemas={
     granularity:z.enum(searchGranularities).describe('Use passage for original evidence in semantic or hybrid search. Use read_record with id, revision, lineStart and maxLines to verify the source. Omitted granularity returns one result per document.').optional(),
     passagesPerDocument:z.number().int().min(1).max(8).describe('Passage cap for each grouped result (default 3).').optional(),
     rerank:z.boolean().describe('Opt in to bounded Workers AI reranking. Default false. On failure the initial ranking is returned with a degradation notice.').optional(),
-    folderId:uuid.optional(),tag:z.string().max(64).optional(),status:statuses.optional(),limit:z.number().int().min(1).max(30).describe('Counts passages in passage mode and documents in document/grouped mode.').optional(),
+    folderId:uuid.optional(),tag:z.string().max(64).optional(),status:statuses.optional(),limit:z.number().int().min(1).max(30).describe('Defaults to the instance search setting (initially 10). Explicit values are capped by the instance maximum. Counts passages in passage mode and documents in document/grouped mode.').optional(),
     minScore:z.number().min(0).max(1).describe('Raw semantic similarity threshold, default 0.68 for Gemma 512; candidate relevance only, not answer confidence.').optional()
   }),
   index_diagnostics:z.object({}),

@@ -122,6 +122,22 @@ async function main(){
   assert.ok(note.id);
   const lagging=await searchMcp(33,'search',{query:'霜桥',mode:'lexical',granularity:'passage'});
   assert.equal(lagging.lexicalIndexMayLag,true);
+  assert.equal(lagging.appliedLimit,10);
+  const bounded=await searchMcp(34,'search',{query:'霜桥',mode:'literal',limit:30});
+  assert.equal(bounded.appliedLimit,10);
+  assert.equal(bounded.limitClamped,true);
+  const bearerHeaders={authorization:'Bearer '+token.data.access_token,'content-type':'application/json',origin:base};
+  status(await request('/api/search/settings',{method:'PUT',headers:bearerHeaders,
+    body:JSON.stringify({defaultResultLimit:10,maxResultLimit:30})}),401,'OAuth notes:write cannot change search settings');
+  const compact=await request('/mcp/provider/v1/knowledge/search',{method:'POST',headers:bearerHeaders,
+    body:JSON.stringify({query:'霜桥',mode:'literal'})});
+  status(compact,200,'compact Provider search');
+  assert.equal(compact.data.appliedLimit,5);
+  const proxy=await request('/mcp/provider/v1/knowledge/call',{method:'POST',headers:bearerHeaders,
+    body:JSON.stringify({operation:'search',args:{query:'霜桥',mode:'literal',limit:30}})});
+  status(proxy,200,'generic Provider search');
+  assert.equal(proxy.data.result.appliedLimit,10);
+  assert.equal(proxy.data.result.limitClamped,true);
   assert.ok(!lagging.items.some(hit=>hit.id===note.id));
   let matches=[];
   for(let attempt=0;attempt<10 && !matches.length;attempt++){

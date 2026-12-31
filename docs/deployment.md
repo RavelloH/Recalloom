@@ -62,11 +62,19 @@ Worker 创建后，在其 **Settings → Variables and Secrets** 中添加运行
 
 已有实例升级 Memory V2 前，请先阅读 [升级与验收](memory-v2-upgrade.md)，准备备份并核对自动部署和回滚边界。
 
-### 全文索引迁移
+### 搜索升级与回退
 
-迁移 0047 新增独立的全文索引、待处理任务和发布代际。迁移 0048 增加同代际的可恢复原文偏移，保留现有全文发布及向量格式。迁移后产生的正文修订会加入全文任务。旧正文通过 `index_pending(channel="lexical")` 分页入队，进度由 `index_diagnostics.lexical` 返回。词法回填和重建不会调用向量模型。
+在生产上线前保留 D1 恢复点，确认正式绑定和 Workers Builds 生产分支。项目的 `pnpm deploy` 先执行 `wrangler d1 migrations apply DB --remote --config wrangler.deploy.jsonc`，再发布 Worker。若 `main` 已连接自动部署，合并会启动该流程。
 
-分批上线时，可以先将 `SEARCH_V2_HYBRID=false` 设为旧混合检索路径，验证全文读写和回填后再切到新融合。需要停止全文后台处理时，可设置 `SEARCH_V2_LEXICAL_BACKGROUND=false`。独立的管理命令仍能明确排队或执行一批全文任务；原有向量索引继续运行。新旧 Worker 在迁移后共用数据库写入路径前，先验证触发器、回填和版本回滚。优先通过上述开关回退并保留索引及原文，数据库级回退使用升级前的备份或恢复点。
+迁移 0047 新增独立的全文索引、待处理任务和发布代际。0048 增加同代际的可恢复原文偏移。0049 新增搜索数量单例，空库和升级后的设置均为默认 10、最大 10。原文、历史修订、已有向量和全文发布代际继续保留。升级后先以 10/10 检查 Web 分组搜索、MCP 文档搜索和修订原文定位，再按需从「设置 → 索引 → 搜索」提高上限。较大的上限会增加候选读取及 Worker CPU 开销。Paid 账户可按需开放到 30，真实 Free 账户的稳定性尚未验证。
+
+有授权的维护者可按以下步骤回填历史正文。
+
+1. 调用 `maintenance({operation:"index_diagnostics",args:{}})`，记录 `lexical` 覆盖率、积压和失败计数。
+2. 重复调用 `maintenance({operation:"index_pending",args:{channel:"lexical",limit:10}})`，每次处理有界批次，服务器保存回填游标。等到 `enrollment.complete=true` 后继续观察积压及失败。也可交给后台处理积压。检查失败后以同一操作传入 `recordId` 重试该文档。
+3. 覆盖率稳定后抽查全文命中、修订号和行范围。新修订会自动排队，待发布内容可用字面检索核对。词法回填和重建不会重新生成向量。
+
+缺省启用 V2 混合读取和词法后台。分批上线时可先设置 `SEARCH_V2_HYBRID=false`，将 `auto` 和 `hybrid` 的混合读取切回旧路径，同时验证全文写入和回填。设置 `SEARCH_V2_LEXICAL_BACKGROUND=false` 可暂停自动词法处理，已有全文索引、向量和 Memory 后台继续保留。显式词法搜索、片段视图、精排及有授权的手动词法任务仍各自可用。需要回滚 Worker 时可回到已知版本并保留增量表。只有需要恢复数据库时才使用上线前的恢复点，并核对上线后的数据变更。
 
 ## 3. 连接 MCP 客户端
 

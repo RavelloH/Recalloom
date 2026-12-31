@@ -97,5 +97,7 @@ export async function knowledgeSearch(env:Env,scopes:readonly string[],raw:unkno
    ...(hit.lineStart?{lineStart:hit.lineStart,lineEnd:hit.lineEnd}:{}),
    ...(hit.snippet?{excerpt:trim(hit.snippet,240)}:{})};
  });
- return {items,...(result.indexMayLag?{indexMayLag:true}:{}),...('degraded' in result&&result.degraded?{degraded:true}:{})};
+ return {items,appliedLimit:result.appliedLimit,...(result.limitClamped?{limitClamped:true}:{}),
+  ...(result.searchSettingsUnavailable?{searchSettingsUnavailable:true}:{}),
+  ...(result.indexMayLag?{indexMayLag:true}:{}),...(result.degraded?{degraded:true}:{})};
 }

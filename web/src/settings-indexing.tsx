@@ -14,6 +14,7 @@ import {AutoResizer,AutoTransition} from './motion-primitives';
 import {ErrorText,Empty,Loading,fmt} from './pages/shared';
 import {IndexChart} from './index-status-chart';
 import {IndexTaskPanel} from './index-task-panel';
+import {SearchSettingsCard} from './settings-search';
 import {SettingsPropertyTable} from './settings-property-table';
 import {stateLabels,stageLabels,type IndexTask,type IndexState,type IndexSummary} from './index-status-data';
 
@@ -40,6 +41,7 @@ export function SettingsIndexing(){
   ].map(metric=><Card padding={4} className="index-metric-card" key={metric.label}><span className="muted small">{metric.label}</span><AutoTransition transitionKey={String(metric.value)}><strong className="storage-value">{metric.value}</strong></AutoTransition><p className="muted small">{metric.hint}</p><Button className="index-metric-action" variant="ghost" label={'筛选：'+metric.label} children={<span aria-hidden="true"/>} onClick={()=>setState(metric.filter)}/></Card>)}</div>}</AutoTransition></AutoResizer>
   <Card padding={4}><Switch label="暂停索引队列" description={'暂停后改动只排队，同一文稿的多次修改合并处理；修改过的文稿暂时不出现在语义搜索中，关键词搜索不受影响。'+(data?.paused?'当前积压 '+(count('pending')+count('retry'))+' 项。':'')}
    value={data?.paused??false} isDisabled={!data} changeAction={pause}/></Card>
+  <SearchSettingsCard/>
   <Card padding={4} className="index-config-card">
    <div className="index-model-title"><h3>索引配置</h3><AutoTransition transitionKey={data?.model??'loading'}><Badge label={data?.model.split('/').at(-1)?.toUpperCase()??'读取中…'}/></AutoTransition></div>
    <SettingsPropertyTable label="索引配置参数" rows={[

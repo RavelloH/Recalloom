@@ -55,7 +55,7 @@ pnpm exec wrangler vectorize create-metadata-index recalloom-memory --property-n
 | `POST mutations/commit` | `memory:write` | `{candidateSetId, reply}`：提交模型原始回复。同一候选集幂等；`409 STALE_CANDIDATES` 时重新获取候选；`422 CURATOR_OUTPUT_INVALID` 表示回复不可解析 |
 | `GET mutations/:id` | `memory:read` | 提交回执 |
 | `GET scenes/:id` | `memory:read` | 场景、Checkpoint 与成员 |
-| `POST knowledge/search` | `notes:read` | 紧凑知识搜索：`query`、`limit?`（默认 5，最多 10）、`folderId?`、`mode?`。每条返回短 ID、完整路径、revision、行范围与不超过 240 字的摘录 |
+| `POST knowledge/search` | `notes:read` | 紧凑知识搜索：`query`、`limit?`（默认 5，最多 10，同时受实例搜索上限约束）、`folderId?`、`mode?`。每条返回短 ID、完整路径、revision、行范围与不超过 240 字的摘录 |
 | `POST knowledge/call` | 依操作 | `{operation, args}`：执行同名 MCP 知识工具（全部非 Memory 工具），沿用 MCP 的授权、校验、错误码与 `retryable`。工具层错误以 HTTP 200 `{error}` 返回，成功为 `{result}`。`read_record` 未指定 `maxLines` 时默认 400 行；结果超过 60,000 字符返回 `RESULT_TOO_LARGE` |
 | `POST knowledge/help` | `notes:read` | 无参数时列出可用操作及是否写入、当前授权是否可用；带 `operation` 时返回其参数 JSON Schema 与说明 |
 

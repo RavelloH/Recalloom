@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {search} from '../src/search.js';
+import {readSearchSettings,saveSearchSettings} from '../src/search-settings.js';
+import {readFileSync} from 'node:fs';
 import {enqueueLexicalBackfill,processLexicalIndex} from '../src/search-lexical-index.js';
 import type {Env} from '../src/types.js';
 import {memoryFixture} from './memory-fixture.js';
@@ -367,5 +369,63 @@ test('a healthy mixed query starts ANN and BM25 without a whole-body literal pro
   assert.ok(startedEmbedding&&sawFts);
   assert.equal(scans,0);
   assert.equal(result.results[0]?.id,main);
+ }finally{f.sql.close();}
+});
+
+test('search limit settings migrate old rows and atomically persist a valid pair',async()=>{
+ const f=memoryFixture('0048_lexical_resume.sql');
+ try{
+  f.sql.prepare("INSERT INTO records(id,name,kind,created_at,updated_at) VALUES(?,'Before upgrade.md','document',?,?)").run(main,date,date);
+  f.sql.prepare("INSERT INTO record_contents(record_id,content,revision,content_sha256) VALUES(?,'source before upgrade',7,'fixture')").run(main);
+  f.sql.exec(readFileSync('migrations/0049_search_settings.sql','utf8'));
+  assert.deepEqual({...await readSearchSettings(f.env)},{defaultResultLimit:10,maxResultLimit:10});
+  assert.equal(f.sql.prepare('SELECT content FROM record_contents WHERE record_id=?').get(main)?.content,'source before upgrade');
+  const a={defaultResultLimit:5,maxResultLimit:30},b={defaultResultLimit:12,maxResultLimit:18};
+  const writes=await Promise.all([saveSearchSettings(f.env,a),saveSearchSettings(f.env,b)]);
+  assert.deepEqual(writes.map(row=>({...row})),[a,b]);
+  assert.deepEqual({...await readSearchSettings(f.env)},b);
+  for(const [defaults,maximum] of [[0,10],[4,10],[7.5,10],[20,10],[10,31],[10,29.5]]){
+   await assert.rejects(saveSearchSettings(f.env,{defaultResultLimit:defaults!,maxResultLimit:maximum!}),{code:'INVALID_ARGUMENT'});
+   assert.throws(()=>f.sql.prepare('UPDATE search_settings SET default_result_limit=?,max_result_limit=?').run(defaults!,maximum!));
+  }
+  assert.deepEqual({...await readSearchSettings(f.env)},b);
+ }finally{f.sql.close();}
+});
+
+test('effective limit governs search and grouped evidence, including on settings read failure',async(t)=>{
+ const f=setup();
+ try{
+  for(let i=0;i<36;i++)f.seed('limit-'+i,'Fixture '+i+'.md','Relay marker fixture beside an orange lever.');
+  const run=(limit?:number,granularity?:'grouped'|'passage')=>search(f.env,{query:'Relay marker',mode:'literal',limit,granularity});
+  assert.deepEqual({...await readSearchSettings(f.env)},{defaultResultLimit:10,maxResultLimit:10});
+  assert.equal((await run()).count,10);
+  for(const limit of [1,5,10]){
+   const result=await run(limit);
+   assert.equal(result.count,limit);
+   assert.equal(result.appliedLimit,limit);
+   assert.equal(result.limitClamped,undefined);
+  }
+  const clamped=await run(30,'grouped'),matched=await run(10,'grouped');
+  assert.deepEqual(clamped.results,matched.results);
+  assert.equal(clamped.count,10);
+  assert.equal(clamped.appliedLimit,10);
+  assert.equal(clamped.limitClamped,true);
+  assert.ok(clamped.results.every(hit=>(hit.passages?.length??0)<=3));
+  await saveSearchSettings(f.env,{defaultResultLimit:15,maxResultLimit:30});
+  assert.equal((await run()).count,15);
+  assert.equal((await run(30)).count,30);
+  assert.equal((await run(30,'passage')).passageCount,30);
+  await saveSearchSettings(f.env,{defaultResultLimit:5,maxResultLimit:5});
+  assert.equal((await run(30)).count,5);
+  f.sql.exec('DROP TABLE search_settings');
+  const warning=t.mock.method(console,'warn',()=>{});
+  for(const invalid of [0,-1,4.5,31])await assert.rejects(run(invalid),{code:'INVALID_LIMIT'});
+  assert.equal(warning.mock.callCount(),0);
+  const fallback=await run(30,'grouped');
+  assert.equal(warning.mock.callCount(),1);
+  assert.equal(fallback.searchSettingsUnavailable,true);
+  assert.equal(fallback.limitClamped,true);
+  assert.equal(fallback.appliedLimit,10);
+  assert.deepEqual(fallback.results,matched.results);
  }finally{f.sql.close();}
 });

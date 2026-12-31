@@ -118,6 +118,7 @@ test('a near tie can diversify adjacent results without dropping a second indepe
 test('ID-only D1 authority excludes stale generations and flags unverifiable legacy positions',async()=>{
   const f=setup();
   try{
+    f.sql.exec('UPDATE search_settings SET max_result_limit=30 WHERE id=1');
     const input={query:'calibration probe',mode:'semantic' as const,granularity:'passage' as const,limit:30};
     f.sql.prepare("UPDATE search_chunks SET source_start=NULL,source_end=NULL,chunk_index=99,content='original location lost' WHERE chunk_id='probe-0'").run();
     const found=await search(f.env,input);

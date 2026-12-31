@@ -23,6 +23,7 @@ const {values:options} = parseArgs({options:{
   'with-lexical-index':{type:'boolean'},
   exact:{type:'boolean'},
   cache:{type:'string'},
+  limit:{type:'string',default:'20'},
   rerank:{type:'boolean'},
 }});
 assert.ok(!options.split || ['tune','locked'].includes(options.split));
@@ -57,6 +58,9 @@ type Trace={embeddingCalls:number;embeddingInputs:number;vectorCalls:number;d1Qu
   rerankCalls:number;rerankMs?:number;rerankTokens?:number;rerankNeurons?:number};
 const trace=():Trace=>({embeddingCalls:0,embeddingInputs:0,vectorCalls:0,d1Queries:0,vectorRanks:[],rerankCalls:0});
 const sqlFixture=memoryFixture();
+const limit=Number(options.limit);
+assert.ok(Number.isInteger(limit)&&limit>=1&&limit<=30);
+sqlFixture.sql.prepare('UPDATE search_settings SET max_result_limit=? WHERE id=1').run(Math.max(10,limit));
 let calls=trace();
 const db={
   prepare(query:string) {
@@ -277,7 +281,7 @@ try {
     let error:string|undefined;
     let degraded:string[]|undefined;
     try{
-      const response=await implementation(env,{query:test.query,mode:test.mode,limit:20,...test.scope,rerank:options.rerank,
+      const response=await implementation(env,{query:test.query,mode:test.mode,limit,...test.scope,rerank:options.rerank,
         ...(options.granularity?{granularity:options.granularity}:{})});
       degraded=response.unavailableChannels;
       hits=response.results.flatMap(hit=>hit.passages??[hit]);
@@ -336,7 +340,7 @@ try {
     }];
   }));
   const report={
-    base:baseline,implementation:options.implementation,granularity:options.granularity??'implicit document',
+    base:baseline,implementation:options.implementation,granularity:options.granularity??'implicit document',limit,
     model:options.cloud?EMBEDDING_MODEL:null,
     environment:options.exact?'Node + local SQLite + fixed Gemma embeddings and exact cosine':
       options.cloud?'Node + local SQLite + isolated Vectorize and Workers AI REST':'Node + local SQLite (lexical subset)',

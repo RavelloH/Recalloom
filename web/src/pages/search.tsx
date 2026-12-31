@@ -21,7 +21,7 @@ export function SearchPage(){
  const [navigating,setNavigating]=useState(false);
  useEffect(()=>setTerm(submitted),[submitted]);
  useEffect(()=>setSelectedMode(displayMode),[displayMode]);
- const q=useQuery(searchQuery(submitted,mode,30,granularity));
+ const q=useQuery(searchQuery(submitted,mode,undefined,granularity));
  const go=(next:{q?:string;mode?:SearchMode;granularity?:SearchGranularity})=>{
   const nq=(next.q??submitted).trim(),nm=next.mode??mode;
   const ng=next.granularity??granularity;
@@ -63,6 +63,7 @@ export function SearchPage(){
     <SegmentedControlItem value="document" label="文档"/>
    </SegmentedControl>
   </div>
+  {submitted&&q.data?.searchSettingsUnavailable&&<p className="search-status-note muted small" role="status">暂时无法读取搜索设置，本次最多返回 10 条结果。</p>}
   {submitted&&warning&&<p className="search-status-note muted small" role="status">{warning}</p>}
   <Swap state={state+':'+submitted+':'+mode+':'+granularity}>
    {state==='loading'?<SearchLoading/>:state==='error'?<div className="search-error"><ErrorText error={q.error}/><Button label="重试搜索" variant="secondary" size="sm" onClick={()=>void q.refetch()}/></div>:state==='ready'?<>

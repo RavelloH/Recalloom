@@ -13,6 +13,7 @@ import {loadPassageSources,type PassageReadBudget} from './search-source.js';
 import {planPassageSources,renderPassages,searchGranularities,type PassageEvidenceCache,type SearchCandidate,type SearchGranularity,type SearchHit} from './search-passage.js';
 import {searchLexical} from './search-lexical.js';
 import {workersAiReranker} from './search-rerank.js';
+import {defaultSearchSettings,readSearchSettings} from './search-settings.js';
 
 export {EMBEDDING_MODEL,EMBEDDING_DIMENSIONS,splitText,processIndexJobs} from './indexing.js';
 import {embed} from './indexing.js';
@@ -34,22 +35,39 @@ type SearchResult={
   partialResults?:{sourceBudget?:true;snippetBudget?:true};
   navigation?:{match:'exact'|'ambiguous'|'missing';candidateCount?:number};
 };
+type BoundedSearchResult=SearchResult&{appliedLimit:number;limitClamped?:true;searchSettingsUnavailable?:true};
 
 type PassagePreview={sources?:Awaited<ReturnType<typeof loadPassageSources>>;snippets:NonNullable<Parameters<typeof renderPassages>[9]>};
 type ObserveSearch=(stage:'sourceFetch'|'sourceRender',elapsedMs:number)=>void;
 
-export async function search(env:Env,input:SearchInput,observe?:ObserveSearch):Promise<SearchResult> {
-  const query=input.query.trim(),mode=input.mode??'auto',limit=input.limit??10;
+export async function search(env:Env,input:SearchInput,observe?:ObserveSearch):Promise<BoundedSearchResult> {
+  const query=input.query.trim(),mode=input.mode??'auto';
   const granularity=input.granularity??'document',groupLimit=input.passagesPerDocument??3;
-  const intentScore=prepareSemanticIntent(query);
-  const titleMatch=prepareTitleMatch(query);
   const minScore=input.minScore??DEFAULT_MIN_SEMANTIC_SCORE;
   if(!query)throw new StorageError('EMPTY_QUERY');
   if(query.length>4000)throw new StorageError('INVALID_QUERY');
-  if(!Number.isInteger(limit)||limit<1||limit>30)throw new StorageError('INVALID_LIMIT');
+  const requested=input.limit;
+  if(requested!==undefined&&(!Number.isInteger(requested)||requested<1||requested>30))throw new StorageError('INVALID_LIMIT');
   if(!searchGranularities.includes(granularity))throw new StorageError('INVALID_GRANULARITY');
   if(!Number.isInteger(groupLimit)||groupLimit<1||groupLimit>8)throw new StorageError('INVALID_PASSAGE_LIMIT');
   if(!Number.isFinite(minScore)||minScore<0||minScore>1)throw new StorageError('INVALID_MIN_SCORE');
+  let settingsUnavailable=false;
+  const settings=await readSearchSettings(env).catch(error=>{
+    console.warn('Search settings unavailable; applying default limits',error);
+    settingsUnavailable=true;
+    return defaultSearchSettings;
+  });
+  const desired=requested??settings.defaultResultLimit;
+  const limit=Math.min(desired,settings.maxResultLimit);
+  const result=await executeSearch(env,input,query,mode,granularity,groupLimit,minScore,limit,observe);
+  return {...result,appliedLimit:limit,...(desired>limit?{limitClamped:true}:{}),
+    ...(settingsUnavailable?{searchSettingsUnavailable:true}:{})};
+}
+
+async function executeSearch(env:Env,input:SearchInput,query:string,mode:SearchMode,granularity:SearchGranularity,
+  groupLimit:number,minScore:number,limit:number,observe?:ObserveSearch):Promise<SearchResult>{
+  const intentScore=prepareSemanticIntent(query);
+  const titleMatch=prepareTitleMatch(query);
   const metadata=mode!=='semantic';
   const mixed=mode==='hybrid'||mode==='auto';
   const passageHybrid=mixed&&env.SEARCH_V2_HYBRID!=='false';

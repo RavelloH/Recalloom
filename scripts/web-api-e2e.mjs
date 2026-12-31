@@ -106,6 +106,29 @@ async function main(){
   const session=await api('/api/auth/session');
   assertStatus(session,200,'session protected');
   const sessionId=session.data.session.id;
+  const settings='/api/search/settings';
+  const readSettings=()=>api(settings);
+  const saveSettings=(defaultResultLimit,maxResultLimit,extra={})=>api(settings,{
+    method:'PUT',body:JSON.stringify({defaultResultLimit,maxResultLimit}),...extra,
+  });
+  assertStatus(await api(settings,{headers:{cookie:''}}),401,'settings require owner session');
+  assertStatus(await saveSettings(10,30,{headers:{cookie:''}}),401,'settings writes require owner session');
+  assertStatus(await saveSettings(10,30,{headers:{origin:'https://attacker.test'}}),403,'settings CSRF');
+  assert.deepEqual((await readSettings()).data,{defaultResultLimit:10,maxResultLimit:10});
+  for(const pair of [[0,10],[15,10],[10,31],[5,7.5]])assertStatus(await saveSettings(...pair),400,'settings bounds');
+  const query='/api/search?query=limits+fixture&mode=metadata';
+  for(const limit of [1,5,10,30]){
+    const response=await api(query+'&limit='+limit);
+    assertStatus(response,200,'valid explicit search limit '+limit);
+    assert.equal(response.data.appliedLimit,Math.min(10,limit));
+    assert.equal(response.data.limitClamped,limit===30?true:undefined);
+  }
+  for(const limit of [0,-1,1.5,31])assertStatus(await api(query+'&limit='+limit),400,'invalid explicit limit');
+  assert.deepEqual((await saveSettings(15,30)).data,{defaultResultLimit:15,maxResultLimit:30});
+  assert.deepEqual((await readSettings()).data,{defaultResultLimit:15,maxResultLimit:30});
+  assert.equal((await api(query)).data.appliedLimit,15);
+  assert.equal((await api(query+'&limit=30')).data.appliedLimit,30);
+  assertStatus(await saveSettings(10,10),200,'restore default settings');
   const oauthList=await api('/api/auth/oauth-grants');
   assertStatus(oauthList,200,'owner may list OAuth grants');
   assert.ok(Array.isArray(oauthList.data.items));
