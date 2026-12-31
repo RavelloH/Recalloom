@@ -38,7 +38,7 @@ const TasksPage=lazyRouteComponent(importTasks,'TasksPage');
 const SearchPage=lazyRouteComponent(importSearch,'SearchPage');
 const ActivityPage=lazyRouteComponent(importActivity,'ActivityPage');
 const SettingsPage=lazyRouteComponent(importSettings,'SettingsPage');
-import {queryClient,recordQuery,loadRecord,folderQuery,folderPagesQuery,archivedRecordsQuery,tasksQuery,activityQuery,graphQuery,isSearchMode,type SearchMode} from './queries';
+import {queryClient,recordQuery,loadRecord,folderQuery,folderPagesQuery,archivedRecordsQuery,tasksQuery,activityQuery,graphQuery,searchQuery,isSearchMode,type SearchMode,type SearchGranularity} from './queries';
 import {preloadEditor} from './editor-chunks';
 import {taskListPages,taskPages,taskItemQuery,readTaskPreferences} from './tasks/data';
 const prepareTasks=(recordId?:string)=>{
@@ -80,11 +80,12 @@ const list=[
  createRoute({getParentRoute:()=>root,path:'/library',component:LibraryPage,loader:()=>ready(importLibrary(),queryClient.ensureInfiniteQueryData(folderPagesQuery(null)))}),
  createRoute({getParentRoute:()=>root,path:'/library/$folderId',component:LibraryPage,loader:({params})=>ready(importLibrary(),queryClient.ensureInfiniteQueryData(folderPagesQuery(params.folderId)),queryClient.ensureQueryData(folderQuery(params.folderId)))}),
  createRoute({getParentRoute:()=>root,path:'/records/$recordId',component:RecordPage,
-  validateSearch:(search:Record<string,unknown>):{mode?:'source';task?:string}=>({
+  validateSearch:(search:Record<string,unknown>):{mode?:'source';task?:string;evidence?:string}=>({
    ...(search.mode==='source'?{mode:'source' as const}:{}),
-   ...(typeof search.task==='string'&&/^[a-zA-Z0-9_-]{1,128}$/.test(search.task)?{task:search.task}:{})
+   ...(typeof search.task==='string'&&/^[a-zA-Z0-9_-]{1,128}$/.test(search.task)?{task:search.task}:{}),
+   ...(typeof search.evidence==='string'&&/^[1-9]\d{0,8}\.[1-9]\d{0,8}\.[1-9]\d{0,8}$/.test(search.evidence)?{evidence:search.evidence}:{})
   }),
-  loaderDeps:({search})=>({mode:search.mode,task:search.task}),
+  loaderDeps:({search})=>({mode:search.mode,task:search.task,evidence:search.evidence}),
   loader:async({params,deps,location})=>{
    const chunk=importRecord();
    // Exact task details load inside their panel; they must not hold up the
@@ -116,9 +117,10 @@ const list=[
   loader:({deps})=>ready(importGraph(),queryClient.ensureQueryData(graphQuery()),...(deps.focus?[queryClient.ensureQueryData(graphQuery(deps.focus))]:[])),
   validateSearch:(search:Record<string,unknown>):{focus?:string}=>typeof search.focus==='string'&&/^[0-9a-f]{8}-[0-9a-f-]{27,}$/.test(search.focus)?{focus:search.focus}:{}}),
  createRoute({getParentRoute:()=>root,path:'/search',component:SearchPage,
-  validateSearch:(search:Record<string,unknown>):{q?:string;mode?:SearchMode}=>({
+  validateSearch:(search:Record<string,unknown>):{q?:string;mode?:SearchMode;granularity?:SearchGranularity}=>({
    ...(typeof search.q==='string'&&search.q.trim()?{q:search.q.slice(0,4000)}:{}),
-   ...(isSearchMode(search.mode)&&search.mode!=='auto'?{mode:search.mode}:{})
+   ...(isSearchMode(search.mode)&&search.mode!=='auto'?{mode:search.mode}:{}),
+   ...(search.granularity==='passage'||search.granularity==='document'?{granularity:search.granularity}:{})
   }),
   loaderDeps:({search})=>({q:search.q,mode:search.mode}),
   // Search is interactive: commit query/mode changes immediately and let the
@@ -187,7 +189,8 @@ const resolveSharedLabel:ResolveSharedLabel=(kind,id,direction,source,location,k
   const query=location.search?.q,mode=location.search?.mode;
   if(typeof query!=='string'||!query)return undefined;
   const searchMode=typeof mode==='string'?mode as SearchMode:'auto';
-  const hits=queryClient.getQueryData<SearchResult>(['search',query,searchMode,30])?.items??[];
+  const granularity=(location.search?.granularity??'grouped') as SearchGranularity;
+  const hits=queryClient.getQueryData<SearchResult>(searchQuery(query,searchMode,undefined,granularity).queryKey)?.items??[];
   const item=hits.find((hit,index)=>hit.id===id&&key==='search:'+hit.id+':'+index);
   return item?labelForRecord(item.name,item.kind):undefined;
  }

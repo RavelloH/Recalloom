@@ -15,6 +15,7 @@ html[data-effective-theme="dark"] .search-highlight { background: var(--rk-searc
 .search-status-note { margin: 0 0 16px; line-height: 1.6; }
 .search-error { display: grid; gap: 12px; justify-items: start; margin-bottom: 16px; }
 .search-results { display: flex; flex-direction: column; gap: 14px; width: 100%; min-width: 0; }
+.search-result-group { display: grid; gap: 6px; min-width: 0; }
 .search-results .search-result-card { min-width: 0; border: 1px solid var(--rk-border-soft); border-radius: 12px; background: var(--rk-canvas); box-shadow: none; animation: data-row-fade-in 260ms var(--rk-ease-out,ease) both; }
 .search-result-card:nth-child(2) { animation-delay: 25ms; }
 .search-result-card:nth-child(3) { animation-delay: 50ms; }

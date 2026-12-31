@@ -45,6 +45,7 @@ const docs=[
 function fixture(similarities:Record<string,number>,lexicalMatches:string[]=[]){
   let dbCalls=0;
   const env={
+    SEARCH_V2_HYBRID:'false',
     AI:{run:async()=>({data:[{embedding:Array(512).fill(0)}]})},
     VECTORIZE:{query:async()=>({
       matches:Object.entries(similarities).map(([id,score])=>({

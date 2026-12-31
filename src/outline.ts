@@ -5,8 +5,8 @@ import { getRecord,revisionContent } from './storage.js';
 export type MarkdownHeading={level:number;title:string;lineStart:number;lineEnd:number};
 
 /** Extract structural Markdown headings without evaluating MDX, HTML or embedded code. */
-function* scanMarkdownHeadings(lines:string[]):Generator<Omit<MarkdownHeading,'lineEnd'>>{
-  let fenceChar='',fenceLength=0;
+export function* scanMarkdownHeadings(lines:string[]):Generator<Omit<MarkdownHeading,'lineEnd'>>{
+  let fenceChar='',fenceLength=0,math=false;
   let frontmatter=lines[0]?.trim()==='---';
   for(let i=0;i<lines.length;i++){
     const line=lines[i]!;
@@ -15,12 +15,14 @@ function* scanMarkdownHeadings(lines:string[]):Generator<Omit<MarkdownHeading,'l
       continue;
     }
     const fenced=line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-    if(fenced){
+    if(fenced&&!math){
       if(!fenceChar){fenceChar=fenced[1]![0]!;fenceLength=fenced[1]!.length;}
       else if(fenced[1]![0]===fenceChar&&fenced[1]!.length>=fenceLength&&fenced[2]!.trim()===''){fenceChar='';}
       continue;
     }
-    if(fenceChar||/^ {4}|^\t/.test(line))continue;
+    if(fenceChar)continue;
+    if(/^\s*\$\$/.test(line)&&!/^\s*\$\$.+\$\$\s*$/.test(line)){math=!math;continue;}
+    if(math||/^ {4}|^\t/.test(line))continue;
     const atx=line.match(/^ {0,3}(#{1,6})(?:[ \t]+|$)(.*)$/);
     if(atx){
       const title=atx[2]!.trim().replace(/[ \t]+#+[ \t]*$/,'').trim();

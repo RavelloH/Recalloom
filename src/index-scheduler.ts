@@ -3,6 +3,7 @@ import {processMemoryIndexJobs,collectMemoryVectorGarbage,memoryIndexDueDelay} f
 import {indexQueuePaused} from './background-controls.js';
 import type {Env} from './types.js';
 import {refreshNeighbors} from './neighbors.js';
+import {lexicalIndexDue,processLexicalIndex,retireLexicalChunks} from './search-lexical-index.js';
 
 export type IndexWakeMessage={token:string};
 const iso=()=>new Date().toISOString();
@@ -21,7 +22,8 @@ async function nextWakeDelay(env:Env){
  const knowledge=row?.due?Math.max(0,Math.ceil((Date.parse(row.due)-Date.now())/1000)):null;
  // Memory jobs share the wake lease only when the Memory index is bound.
  const memory=env.MEMORY_VECTORIZE?await memoryIndexDueDelay(env):null;
- const delays=[knowledge,memory].filter((d):d is number=>d!==null&&Number.isFinite(d));
+ const lexical=env.SEARCH_V2_LEXICAL_BACKGROUND!=='false'&&await lexicalIndexDue(env).catch(()=>false);
+ const delays=[knowledge,memory,lexical?1:null].filter((d):d is number=>d!==null&&Number.isFinite(d));
  const delay=delays.length?Math.min(...delays):null;
  // Long retry/lease recovery is still handled by Cron; no idle polling.
  return delay!==null&&delay<=60?delay:null;
@@ -35,7 +37,7 @@ async function releaseWake(env:Env,token:string){
  */
 export async function scheduleIndexWork(env:Env){
  if(env.INDEX_BACKGROUND_ENABLED==='false')return;
- if(!env.INDEX_QUEUE){await drainIndexJobs(env);await drainMemoryIndex(env);return;}
+ if(!env.INDEX_QUEUE){await drainLexicalIndex(env);await drainIndexJobs(env);await drainMemoryIndex(env);return;}
  // A live wake already guarantees another scheduling pass after consumption.
  // Avoid expensive due-work inspection for redundant producer notifications.
  const active=await env.DB.prepare("SELECT 1 AS active FROM index_wake WHERE id=1 AND state<>'idle' AND expires_at>?").bind(iso()).first();
@@ -52,7 +54,7 @@ export async function scheduleIndexWork(env:Env){
  }catch(error){
   await releaseWake(env,token);
   console.warn('Index queue unavailable; using bounded local drain',String(error).slice(0,200));
-  await drainIndexJobs(env);await drainMemoryIndex(env);
+  await drainLexicalIndex(env);await drainIndexJobs(env);await drainMemoryIndex(env);
  }
 }
 
@@ -63,6 +65,14 @@ export async function drainMemoryIndex(env:Env,budgetMs=MEMORY_SLICE_MS){
   await processMemoryIndexJobs(env,8,Date.now()+budgetMs);
   await collectMemoryVectorGarbage(env);
  }catch(error){console.error('Memory index slice failed',error);}
+}
+
+export async function drainLexicalIndex(env:Env,sweep=false){
+ if(env.INDEX_BACKGROUND_ENABLED==='false'||env.SEARCH_V2_LEXICAL_BACKGROUND==='false')return;
+ try{
+  await processLexicalIndex(env,2);
+  if(sweep)await retireLexicalChunks(env);
+ }catch(error){console.error('Lexical index slice failed',error);}
 }
 
 export async function consumeIndexWake(env:Env,message:unknown){
@@ -76,8 +86,8 @@ export async function consumeIndexWake(env:Env,message:unknown){
  // An expired notification can be replaced by a later wake; job leases protect
  // the actual work even if the old external request is still completing.
  try{
-  // Fair split: Knowledge first, then Memory with its own budget. A failure in one
-  // domain is logged and never blocks the other.
+  // Keep separate bounded slices so slow model work cannot block lexical writes.
+  await drainLexicalIndex(env,true);
   await processIndexJobs(env,2,undefined,Date.now()+CONSUMER_SLICE_MS).catch(e=>console.error('Knowledge index slice failed',e));
   await refreshNeighbors(env,8,Date.now()+5_000).catch(e=>console.error('Neighbour refresh failed',e));
   await drainMemoryIndex(env,MEMORY_SLICE_MS);

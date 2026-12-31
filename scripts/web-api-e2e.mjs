@@ -106,6 +106,29 @@ async function main(){
   const session=await api('/api/auth/session');
   assertStatus(session,200,'session protected');
   const sessionId=session.data.session.id;
+  const settings='/api/search/settings';
+  const readSettings=()=>api(settings);
+  const saveSettings=(defaultResultLimit,maxResultLimit,extra={})=>api(settings,{
+    method:'PUT',body:JSON.stringify({defaultResultLimit,maxResultLimit}),...extra,
+  });
+  assertStatus(await api(settings,{headers:{cookie:''}}),401,'settings require owner session');
+  assertStatus(await saveSettings(10,30,{headers:{cookie:''}}),401,'settings writes require owner session');
+  assertStatus(await saveSettings(10,30,{headers:{origin:'https://attacker.test'}}),403,'settings CSRF');
+  assert.deepEqual((await readSettings()).data,{defaultResultLimit:10,maxResultLimit:10});
+  for(const pair of [[0,10],[15,10],[10,31],[5,7.5]])assertStatus(await saveSettings(...pair),400,'settings bounds');
+  const query='/api/search?query=limits+fixture&mode=metadata';
+  for(const limit of [1,5,10,30]){
+    const response=await api(query+'&limit='+limit);
+    assertStatus(response,200,'valid explicit search limit '+limit);
+    assert.equal(response.data.appliedLimit,Math.min(10,limit));
+    assert.equal(response.data.limitClamped,limit===30?true:undefined);
+  }
+  for(const limit of [0,-1,1.5,31])assertStatus(await api(query+'&limit='+limit),400,'invalid explicit limit');
+  assert.deepEqual((await saveSettings(15,30)).data,{defaultResultLimit:15,maxResultLimit:30});
+  assert.deepEqual((await readSettings()).data,{defaultResultLimit:15,maxResultLimit:30});
+  assert.equal((await api(query)).data.appliedLimit,15);
+  assert.equal((await api(query+'&limit=30')).data.appliedLimit,30);
+  assertStatus(await saveSettings(10,10),200,'restore default settings');
   const oauthList=await api('/api/auth/oauth-grants');
   assertStatus(oauthList,200,'owner may list OAuth grants');
   assert.ok(Array.isArray(oauthList.data.items));
@@ -140,6 +163,40 @@ async function main(){
   const outline=await api('/api/records/'+id+'/outline');
   assertStatus(outline,200,'Markdown outline');
   assert.deepEqual(outline.data.headings.map(h=>h.title),['Web checkpoint']);
+  const evidenceText=['# Experiment','', 'The beacon calibration kept a 21 metre range.', '',
+    ...Array.from({length:55},(_,index)=>'Unrelated shipping record '+index+' listed a tray for the package.\n'),
+    'The second beacon calibration used a fixed ground mark.'].join('\n');
+  const evidenceRecord=await post('/api/records',{name:'beacon.md',kind:'document',folderId,content:evidenceText});
+  assertStatus(evidenceRecord,201,'create search evidence record');
+  const searchRoute='/api/search?mode=literal&query=beacon+calibration&folderId='+folderId;
+  const passageResult=await api(searchRoute+'&granularity=passage');
+  assertStatus(passageResult,200,'passage search');
+  assert.equal(passageResult.data.count,2);
+  assert.equal(passageResult.data.documentCount,1);
+  assert.ok(passageResult.data.items.every(hit=>hit.id===evidenceRecord.data.id &&
+    hit.revision===1 && evidenceText.slice(hit.sourceStart,hit.sourceEnd).includes('beacon calibration')));
+  const groupedResult=await api(searchRoute+'&granularity=grouped');
+  assertStatus(groupedResult,200,'grouped search');
+  assert.equal(groupedResult.data.count,1);
+  assert.equal(groupedResult.data.items[0].passages.length,2);
+  assert.equal((await api(searchRoute)).data.count,1,'implicit document compatibility');
+  const exactResult=await api('/api/search?granularity=passage&query='+evidenceRecord.data.id);
+  assertStatus(exactResult,200,'exact search');
+  assert.equal(exactResult.data.navigation.match,'exact');
+  assert.equal(exactResult.data.items[0].path,'/'+folderInfo.data.name+'/beacon.md');
+  const missing=await api('/api/search?granularity=passage&mode=literal&query=synthetic-no-match-98E0B');
+  assertStatus(missing,200,'missing literal query');
+  assert.equal(missing.data.count,0);
+  const lagging=await api('/api/search?granularity=passage&mode=lexical&query=beacon+calibration');
+  assertStatus(lagging,200,'lexical index lag');
+  assert.equal(lagging.data.lexicalIndexMayLag,true);
+  assert.equal(lagging.data.count,0);
+  console.log('PASS search example '+JSON.stringify({
+    passages:passageResult.data.items.map(({id,revision,lineStart,lineEnd,sourceStart,sourceEnd})=>({id,revision,lineStart,lineEnd,sourceStart,sourceEnd})),
+    grouped:{count:groupedResult.data.count,passageCount:groupedResult.data.passageCount},
+    exact:{match:exactResult.data.navigation.match,source:exactResult.data.items[0].source},
+    missing:missing.data.count,lagging:{count:lagging.data.count,lexicalIndexMayLag:lagging.data.lexicalIndexMayLag},
+  }));
   const overview=await api('/api/overview?folderId='+folderId);
   assertStatus(overview,200,'general knowledge overview');
   assert.equal(overview.data.folder.name,folder.data.name);

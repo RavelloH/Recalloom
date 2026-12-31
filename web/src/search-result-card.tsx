@@ -14,13 +14,17 @@ import type {SearchHit} from './queries';
 const SearchSnippet=lazy(()=>import('./search-snippet'));
 const SearchTaskPreview=lazy(()=>import('./search-task-preview'));
 
-export function SearchResultCard({result,index,query}:{result:SearchHit;index:number;query:string}){
+export function SearchResultCard({result,index,query,compact=false}:{result:SearchHit;index:number;query:string;compact?:boolean}){
  const titleId=useId(),excerptId=useId(),viewport=useRef<HTMLDivElement>(null),content=useRef<HTMLDivElement>(null);
  const [expanded,setExpanded]=useState(false),[preview,setPreview]=useState({overflow:false,offset:0});
  const reduced=useReducedMotion(),exact=result.source!=='semantic';
  const name=result.kind==='task_list'?result.name:documentDisplayName(result.name);
  const folder=result.path?.slice(0,result.path.lastIndexOf('/'))||result.folderName||(result.folderName===null?'知识库根目录':null);
  const source='search:'+result.id+':'+index;
+ const heading=result.headingPath?.at(-1);
+ const evidence=result.source!=='exact'&&result.passageId&&result.revision&&result.lineStart&&result.lineEnd
+  ?[result.revision,result.lineStart,result.lineEnd].join('.'):undefined;
+ const lineLabel=result.lineStart===result.lineEnd?'第 '+result.lineStart+' 行':'第 '+result.lineStart+'–'+result.lineEnd+' 行';
  useLayoutEffect(()=>{
   const host=viewport.current,body=content.current;
   if(!host||!body)return;
@@ -40,16 +44,19 @@ export function SearchResultCard({result,index,query}:{result:SearchHit;index:nu
  const cropped=!expanded&&offset>0;
 
  return <Card className="search-result-card" padding={0}>
-  <Link to="/records/$recordId" params={{recordId:result.id}} className="search-result" aria-labelledby={titleId} onClick={()=>markSharedNavigationSource(source)}>
+  <Link to="/records/$recordId" params={{recordId:result.id}} search={evidence?{evidence}:undefined} className="search-result" aria-labelledby={titleId} onClick={()=>markSharedNavigationSource(source)}>
    <div className="search-result-heading">
     <Icon name={result.kind==='task_list'?'taskList':'document'} size="md"/>
-    <strong className="rk-search-filename" id={titleId}><span className="rk-shared-text" {...sharedSourceAttributes('record',result.id,source)}><SearchHighlight text={name} query={query} enabled={exact}/></span>{result.kind!=='task_list'&&/\.md$/i.test(result.name)&&<span className="rk-shared-extension">{result.name.slice(-3)}</span>}</strong>
+    {compact?<strong id={titleId}><SearchHighlight text={heading??(evidence?lineLabel:name)} query={query} enabled={exact}/></strong>:
+     <strong className="rk-search-filename" id={titleId}><span className="rk-shared-text" {...sharedSourceAttributes('record',result.id,source)}><SearchHighlight text={name} query={query} enabled={exact}/></span>{result.kind!=='task_list'&&/\.md$/i.test(result.name)&&<span className="rk-shared-extension">{result.name.slice(-3)}</span>}</strong>}
    </div>
    <div className="search-result-meta muted small">
-    <span>{result.kind==='task_list'?'任务列表':'文稿'}</span>
+    {!compact&&<span>{result.kind==='task_list'?'任务列表':'文稿'}</span>}
     {result.source==='semantic'&&<span className="semantic-label">语义相关</span>}
     {result.source==='hybrid'&&<span className="semantic-label">关键词＋语义</span>}
-    {folder&&<span className="search-result-path" title={result.path??folder}>{folder}</span>}
+    {evidence&&(!compact||heading)&&<span>{lineLabel}</span>}
+    {!compact&&heading&&<span>{heading}</span>}
+    {!compact&&folder&&<span className="search-result-path" title={result.path??folder}>{folder}</span>}
    </div>
   </Link>
   {(result.description||result.snippet||result.kind==='task_list')&&<div className="search-preview">

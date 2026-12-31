@@ -6,7 +6,7 @@ import {handleMcpRequest,MCP_MAX_REQUEST_BODY_SIZE} from './mcp-http.js';
 import { processIndexJobs } from './search.js';
 import {cleanupIndexVectors} from './indexing.js';
 import {refreshNeighbors} from './neighbors.js';
-import {scheduleIndexWork,consumeIndexWake,drainMemoryIndex} from './index-scheduler.js';
+import {scheduleIndexWork,consumeIndexWake,drainMemoryIndex,drainLexicalIndex} from './index-scheduler.js';
 import {pruneIndexRuns} from './index-observability.js';
 import {processVectorDeleteJobs} from './lifecycle.js';
 import { webApi } from './web-api.js';
@@ -198,6 +198,7 @@ export default {
     ctx.waitUntil((env.INDEX_QUEUE?scheduleIndexWork(env):processIndexJobs(env,5)).catch(e=>console.error('Recalloom indexing failed',e)));
     // Cron is the recovery path for Memory index jobs and vector garbage.
     ctx.waitUntil(drainMemoryIndex(env));
+    ctx.waitUntil(drainLexicalIndex(env,true));
     ctx.waitUntil(refreshNeighbors(env).catch(e=>console.error('Neighbour refresh failed',e)));
     ctx.waitUntil(cleanupIndexVectors(env).catch(e=>console.error('Index maintenance failed',e)));
     const time=new Date(event.scheduledTime);

@@ -46,3 +46,9 @@
  .index-filters { width: 100%; }
  .index-filters > :first-child { flex: 1; min-width: 120px; }
 }
+
+.search-settings-card h3 { margin: 0; }
+.search-settings-card p { margin-block: 6px 0; }
+.search-settings-form { display: grid; gap: 12px; margin-top: 16px; }
+.search-settings-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,180px),1fr)); gap: 12px; }
+.search-settings-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 12px; }

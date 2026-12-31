@@ -106,6 +106,13 @@ export function paragraphChunkSpans(content:string,maxChars=1200,maxChunks=Infin
   const text=content.trim();
   if(!text)return [];
   const offset=content.length-content.trimStart().length;
+  return paragraphChunkPage(text,maxChars,maxChunks).chunks.map(chunk=>({
+    text:chunk.text,start:chunk.start+offset,end:chunk.end+offset
+  }));
+}
+
+/** The caller supplies a window starting at an already established chunk boundary. */
+export function paragraphChunkPage(text:string,maxChars:number,maxChunks:number,hasSuffix=false){
   const max=Math.max(160,Math.floor(maxChars));
   const overlap=Math.min(120,Math.floor(max/10));
   const chunks:Array<{text:string;start:number;end:number}>=[];
@@ -117,7 +124,10 @@ export function paragraphChunkSpans(content:string,maxChars=1200,maxChunks=Infin
   let start=0;
   while(start<text.length&&chunks.length<maxChunks){
     let end=Math.min(text.length,start+max);
-    if(end<text.length){
+    if(end<text.length || hasSuffix){
+      // The window must contain a full look-ahead before deciding a
+      // boundary when there is more source beyond its end.
+      if(start+max>=text.length && hasSuffix)break;
       const window=text.slice(start,end),minBreak=Math.floor(max*0.6);
       for(const delimiter of delimiters){
         const position=window.lastIndexOf(delimiter);
@@ -125,10 +135,10 @@ export function paragraphChunkSpans(content:string,maxChars=1200,maxChunks=Infin
       }
       if(splitsPair(end))end--;
     }
-    chunks.push({text:text.slice(start,end),start:start+offset,end:end+offset});
-    if(end===text.length)break;
+    chunks.push({text:text.slice(start,end),start,end});
+    if(end===text.length)return {chunks,next:null};
     start=Math.max(start+1,end-overlap);
     if(splitsPair(start))start--;
   }
-  return chunks;
+  return {chunks,next:start<text.length||hasSuffix?start:null};
 }

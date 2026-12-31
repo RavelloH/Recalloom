@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install pnpm
         uses: pnpm/action-setup@v4
@@ -55,7 +57,27 @@ jobs:
       - name: Enforce initial JS budget and route splitting
         run: pnpm bundle:check
 
-# Browser E2E requires a local-only auth fixture and an installed browser.
-# It must not run against the production Worker.
-# Migration replay uses isolated local Wrangler/D1 and remains an explicit
-# local command until its runtime is reliably bounded.
+      - name: Verify pinned search fixture
+        run: pnpm exec tsx scripts/search-eval/run.ts --validate
+
+      - name: Isolated Worker, MCP, API and search browser E2E
+        env:
+          CHROMIUM_PATH: /usr/bin/google-chrome
+        run: node scripts/run-editor-e2e.mjs --ephemeral-auth web-api-e2e.mjs oauth-flow-e2e.mjs search-v2-e2e.mjs
+
+  migrations:
+    name: D1 migration replay and old-data safety
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.1.3
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:migrations
