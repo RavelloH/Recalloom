@@ -289,10 +289,10 @@ async function releaseProfile(size:number){
    const clamped=variant.name==='api-clamped';
    const effective=raised?30:10;
    await single('UPDATE search_settings SET max_result_limit=? WHERE id=1',[effective]);
-   const pair=async(query:string,i:number,detailed:boolean,cap:boolean)=>{
+   const pair=async(query:string,i:number,detailed:boolean,cap:boolean,retry=false)=>{
     for(const route of shuffle(['baseline','candidate'])){
      const input={query,...(variant.limit===30?{limit:clamped&&route==='baseline'?10:30}:{}),...variant.options};
-     const started:ReleaseSample={size,cohort:variant.name+(detailed?'-diagnostic':cap?'-capped':''),route,
+     const started:ReleaseSample={size,cohort:variant.name+(detailed?'-diagnostic':cap?'-capped':retry?'-retry':''),route,
      protocol:variant.protocol,round:i,limit:variant.limit,query,sentAt:Date.now()};
      try{
       const {result,...sample}=await native(route,input,detailed,cap?`http://127.0.0.1:${cappedPort}`:base,variant.protocol);
@@ -308,9 +308,19 @@ async function releaseProfile(size:number){
     }
    };
    const order=shuffle(queries);
-   for(let i=0;i<order.length*3;i+=3){
-    await Promise.all(Array.from({length:3},(_,j)=>pair(order[(i+j)%order.length]!,i+j,false,false)));
-   }
+   const primary=async(retry=false)=>{
+    for(let i=0;i<order.length*3;i+=3){
+     await Promise.all(Array.from({length:3},(_,j)=>pair(order[(i+j)%order.length]!,i+j,false,false,retry)));
+    }
+   };
+   await primary();
+   const percentile=(route:string)=>{
+    const values=releaseSamples.filter(sample=>sample.cohort===variant.name&&sample.size===size&&sample.route===route)
+     .flatMap(sample=>sample.sample?[sample.sample.clientMs]:[]).sort((a,b)=>a-b);
+    return values[Math.ceil(values.length*.95)-1];
+   };
+   const prior=percentile('baseline'),candidate=percentile('candidate');
+   if(prior!==undefined&&candidate!==undefined&&candidate>prior*1.25)await primary(true);
    for(const [i,query] of order.slice(0,6).entries())await pair(query,i,true,false);
    if(cappedPort&&size===1000){
     for(const [i,query] of order.entries())await pair(query,i,false,true);
@@ -615,7 +625,7 @@ try{
  }
  // Drop only this run's validated names. Remove record/content triggers
  // before deleting the lexical tables they reference.
- for(const table of ['search_chunks','record_contents','records','folders',...scratchTables.filter(name=>name.startsWith('search_lexical_'))])
+ for(const table of ['search_chunks','record_contents','records','folders',...scratchTables.filter(name=>name.startsWith('search_lexical_')),'web_sessions','search_settings'])
   try{await single('DROP TABLE IF EXISTS '+table);}catch(error){failures.push(error);}
  if(failures.length){
   console.error(new AggregateError(failures,'Scratch cleanup needs verification'));
